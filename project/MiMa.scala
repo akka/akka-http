@@ -65,9 +65,13 @@ object MiMa extends AutoPlugin {
     "10.7.6"
   )
 
+  val `10.8-versions` = Set(
+    "10.8.0"
+  )
+
   val pre3Versions = `10.2-versions` ++ `10.4-versions`
 
-  val post3Versions = `10.6-versions` ++ `10.7-versions`
+  val post3Versions = `10.6-versions` ++ `10.7-versions` ++ `10.8-versions`
 
   lazy val latestVersion = pre3Versions.max(versionOrdering)
   lazy val latest102Version = `10.2-versions`.max(versionOrdering)
