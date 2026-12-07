@@ -491,8 +491,20 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         }
 
         "fail if more data is received than connection window allows" inAssertAllStagesStopped new WaitingForRequestData {
-          network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 100000)))
-          val (_, errorCode) = network.expectGOAWAY()
+          ByteString("0" * 100000).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
+          // Frames are limited to 16384 bytes, so the server accepts and acknowledges some data before it detects
+          // the overflow. Connection-level WINDOW_UPDATEs can make the stream-level window run out first.
+          var header = network.expectFrameHeader()
+          while (header.frameType == Http2Protocol.FrameType.WINDOW_UPDATE) {
+            network.expectBytes(header.payloadLength)
+            header = network.expectFrameHeader()
+          }
+          val payload = network.expectBytes(header.payloadLength)
+          val errorCode = header.frameType match {
+            case Http2Protocol.FrameType.GOAWAY     => ErrorCode.byId(payload.drop(4).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
+            case Http2Protocol.FrameType.RST_STREAM => ErrorCode.byId(payload.iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
+            case other                              => fail(s"Unexpected $other")
+          }
           errorCode shouldEqual ErrorCode.FLOW_CONTROL_ERROR
         }
         "fail if more data is received than stream-level window allows" inAssertAllStagesStopped new WaitingForRequestData {
@@ -501,7 +513,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           entityDataIn.expectUtf8EncodedString("0000")
           network.pollForWindowUpdates(500.millis) // window resize/update triggered
 
-          network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001))) // more than default `incoming-stream-level-buffer-size = 512kB`
+          ByteString("0" * 512001).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))) // more than default `incoming-stream-level-buffer-size = 512kB`
           network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
         }
         "fail stream if request entity is not fully pulled when connection dies" inAssertAllStagesStopped new WaitingForRequestData {
@@ -1304,7 +1316,19 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
     }
 
     "respect settings" should {
-      "initial MAX_FRAME_SIZE" in pending
+      "initial MAX_FRAME_SIZE" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        // we never advertise a SETTINGS_MAX_FRAME_SIZE above the initial one, so a larger frame is a connection error
+        network.sendFrame(FrameType.DATA, ByteFlag.Zero, 1, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize + 1)))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.FRAME_SIZE_ERROR)
+      }
+      "received WINDOW_UPDATE frame with a payload shorter than 4 octets (invalid 6_9)" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 0, ByteString.empty)
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.FRAME_SIZE_ERROR)
+      }
 
       "received non-zero length payload Settings with ACK flag (invalid 6.5)" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         /*

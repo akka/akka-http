@@ -171,17 +171,18 @@ private[http] object Http2Blueprint {
       Flow[ByteString]
     )
 
+  // Both framing flows limit incoming frames to the initial SETTINGS_MAX_FRAME_SIZE because we never advertise a larger one
   def framing(http2ServerSettings: Http2ServerSettings, log: LoggingAdapter): BidiFlow[FrameEvent, ByteString, ByteString, FrameEvent, NotUsed] =
     BidiFlow.fromFlows(
       Flow[FrameEvent].map(FrameRenderer.render),
-      Flow[ByteString].via(new Http2FrameParsing(shouldReadPreface = true, log))
+      Flow[ByteString].via(new Http2FrameParsing(shouldReadPreface = true, Http2Protocol.InitialMaxFrameSize, log))
         .via(new RSTFrameLimit(http2ServerSettings))
     )
 
   def framingClient(log: LoggingAdapter): BidiFlow[FrameEvent, ByteString, ByteString, FrameEvent, NotUsed] =
     BidiFlow.fromFlows(
       Flow[FrameEvent].map(FrameRenderer.render).prepend(Source.single(Http2Protocol.ClientConnectionPreface)),
-      Flow[ByteString].via(new Http2FrameParsing(shouldReadPreface = false, log)))
+      Flow[ByteString].via(new Http2FrameParsing(shouldReadPreface = false, Http2Protocol.InitialMaxFrameSize, log)))
 
   /**
    * Runs hpack encoding and decoding. Incoming frames that are processed are HEADERS and CONTINUATION.

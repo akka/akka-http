@@ -152,7 +152,7 @@ private[http] object Http2FrameParsing {
 
 /** INTERNAL API */
 @InternalApi
-private[http2] class Http2FrameParsing(shouldReadPreface: Boolean, log: LoggingAdapter) extends ByteStringParser[FrameEvent] {
+private[http2] class Http2FrameParsing(shouldReadPreface: Boolean, maxFrameSize: Int, log: LoggingAdapter) extends ByteStringParser[FrameEvent] {
   import ByteStringParser._
   import Http2FrameParsing._
 
@@ -181,10 +181,18 @@ private[http2] class Http2FrameParsing(shouldReadPreface: Boolean, log: LoggingA
           val flags = new ByteFlag(reader.readByte())
           val streamId = reader.readIntBE()
           // TODO: assert that reserved bit is 0 by checking if streamId > 0
+          // reject before buffering the payload
+          if (length > maxFrameSize)
+            throw new Http2Compliance.IllegalHttp2FrameSize(length, s"MUST be <= $maxFrameSize (SETTINGS_MAX_FRAME_SIZE)")
           val payload = reader.take(length)
           val maybeframe = FrameType.byId(tpe) match {
             case OptionVal.Some(ft) =>
-              Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              // payload is complete here, so running out of data means the frame is too short
+              try Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              catch {
+                case NeedMoreData =>
+                  throw new Http2Compliance.IllegalHttp2FrameSize(length, s"Payload too short for frame type $ft")
+              }
             case _ =>
               log.debug("Ignoring unknown frame type {}", tpe)
               None
