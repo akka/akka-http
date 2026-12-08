@@ -120,6 +120,31 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         val (_, errorCode) = network.expectGOAWAY(1) // since we have successfully started processing stream `1`
         errorCode should ===(ErrorCode.COMPRESSION_ERROR)
       }
+      "respond with 400 to malformed requests and keep the connection usable" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val valid = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        val malformed = Seq(
+          valid :+ (":unknown" -> "x"),
+          valid :+ ("X-Upper" -> "x"),
+          valid :+ ("content-length" -> "abc"),
+          valid :+ ("x-nul" -> "a\u0000b"),
+          valid :+ ("x bad" -> "x"),
+          valid :+ ("keep-alive" -> "timeout=5")
+        )
+        user.requestIn.request(1)
+        malformed.zipWithIndex.foreach {
+          case (headerPairs, idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendHEADERS(badStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = false).head should ===(":status" -> "400")
+            network.expectDATAFrame(badStream)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(valid))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
         import headers.`Cache-Control`

@@ -199,6 +199,81 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
             }
         }
 
+      Seq(
+        ("non-numeric content-length", Seq(":status" -> "200", "content-length" -> "abc"), "content-length"),
+        ("19 digit content-length", Seq(":status" -> "200", "content-length" -> ("9" * 19)), "content-length"),
+        ("non-numeric :status", Seq(":status" -> "abc"), "Invalid :status"),
+        ("too short :status", Seq(":status" -> "20"), "Invalid :status"),
+        ("too long :status", Seq(":status" -> "2000"), "Invalid :status"),
+        ("out of range :status", Seq(":status" -> "099"), "Illegal response status code"),
+        ("unknown pseudo-header", Seq(":status" -> "200", ":unknown" -> "x"), ":unknown"),
+        ("uppercase header name", Seq(":status" -> "200", "X-Upper" -> "x"), "X-Upper"),
+        ("connection header", Seq(":status" -> "200", "connection" -> "close"), "Connection"),
+        ("request pseudo-header", Seq(":status" -> "200", ":path" -> "/"), "':path'"),
+        ("missing :status", Seq("x-foo" -> "x"), "Mandatory pseudo-header ':status'")
+      ).foreach {
+          case (name, headerPairs, expectedMessage) =>
+            s"fail the connection with PROTOCOL_ERROR for malformed response ($name)" inAssertAllStagesStopped new TestSetup with NetProbes {
+              user.responseIn.request(1)
+              user.emitRequest(Get("/"))
+              network.expectDecodedHEADERS(1, endStream = true)
+              network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+              val error = user.responseIn.expectError()
+              error shouldBe a[Http2Compliance.Http2ProtocolException]
+              error.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+              error.getMessage should include(expectedMessage)
+              error.getMessage should startWith("Malformed response: ")
+              error.getMessage should not include "Malformed request"
+            }
+        }
+
+      Seq(200, 299, 520, 530).foreach { code =>
+        s"accept response with :status $code and a body" inAssertAllStagesStopped new TestSetup with NetProbes {
+          user.responseIn.request(1)
+          user.emitRequest(Get("/"))
+          network.expectDecodedHEADERS(1, endStream = true)
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> code.toString)))
+          val response = user.expectResponse()
+          response.status.intValue should ===(code)
+          network.sendDATA(1, endStream = true, ByteString("hello"))
+          ByteStringSinkProbe(response.entity.dataBytes).expectBytes(5)
+        }
+      }
+
+      "use custom status codes from the parser settings for unregistered codes" inAssertAllStagesStopped new TestSetup with NetProbes {
+        override def settings: ClientConnectionSettings =
+          super.settings.withParserSettings(
+            super.settings.parserSettings.withCustomStatusCodes(StatusCodes.custom(700, "Custom", "", isSuccess = true, allowsEntity = true)))
+
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "700")))
+        val status = user.expectResponse().status
+        status.intValue should ===(700)
+        status.reason should ===("Custom")
+      }
+
+      "prefer registered status codes over custom status codes from the parser settings" inAssertAllStagesStopped new TestSetup with NetProbes {
+        override def settings: ClientConnectionSettings =
+          super.settings.withParserSettings(
+            super.settings.parserSettings.withCustomStatusCodes(StatusCodes.custom(200, "Custom", "")))
+
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200")))
+        user.expectResponse().status.reason should ===("OK")
+      }
+
+      "report the cause when a response header is rejected during decompression" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "connection" -> "close")))
+        user.responseIn.expectError().getMessage should include("Header 'Connection' must not be used with HTTP/2")
+      }
+
       "GOAWAY when the response has headers mid stream" inAssertAllStagesStopped new TestSetup with NetProbes {
         val streamId = 0x1
         user.emitRequest(Get("/"))

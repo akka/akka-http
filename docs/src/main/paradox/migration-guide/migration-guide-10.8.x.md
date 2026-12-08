@@ -65,3 +65,19 @@ exceeded.
   alone does not protect an HTTP/2 server from a large body. To protect it, enable
   `akka.http.server.http2.limit-undeclared-length-entities` (and
   `akka.http.client.http2.limit-undeclared-length-entities` for responses), or apply `withSizeLimit` on the routes.
+
+## HTTP/2 header validation
+
+The HTTP/2 server and client now check header fields more strictly, as described in RFC 9113 sections 8.2 and 8.3.
+
+A request is answered with a `400 Bad Request` response on its stream, and the connection stays open, if it:
+
+* contains a pseudo-header other than `:method`, `:scheme`, `:authority` and `:path`
+* uses uppercase letters, or characters that are not allowed in an HTTP token, in a header name
+* has a header value containing NUL, CR or LF
+* contains a `keep-alive`, `proxy-connection` or `upgrade` header, in addition to `connection` and `transfer-encoding`, which were already rejected
+* has a `content-length` that is not a sequence of at most 18 digits
+
+The HTTP/2 client fails the connection with a protocol error if a response has the same problems or a `:status` that is not three digits. The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
+
+A non-numeric `content-length` or `:status` previously failed the connection with an `INTERNAL_ERROR`.

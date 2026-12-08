@@ -202,52 +202,5 @@ private[http2] object RequestParsing {
             else OkRequest(rec(incomingHeaders, 0))
         }
       } catch {
+        // the model ParsingException thrown by parseError
         case bre: ParsingException => BadRequest(bre.info, subStream.streamId, StatusCodes.BadRequest)
-      }
-    }
-  }
-
-  private[http2] def parseHeaderPair(httpHeaderParser: HttpHeaderParser, name: String, value: String): HttpHeader = {
-    // FIXME: later modify by adding HttpHeaderParser.parseHttp2Header that would use (name, value) pair directly
-    //        or use a separate, simpler, parser for Http2
-    // The odd-looking 'x' below is a by-product of how current parser and HTTP/1.1 work.
-    // Without '\r\n\x' (x being any additional byte) parsing will fail. See HttpHeaderParserSpec for examples.
-    val concHeaderLine = name + ": " + value + "\r\nx"
-    httpHeaderParser.parseHeaderLine(ByteString(concHeaderLine))()
-    httpHeaderParser.resultHeader
-  }
-
-  private[http2] def checkRequiredPseudoHeader(name: String, value: AnyRef): Unit =
-    if (value eq null) protocolError(s"Mandatory pseudo-header '$name' missing")
-  private[http2] def checkUniquePseudoHeader(name: String, value: AnyRef): Unit =
-    if (value ne null) protocolError(s"Pseudo-header '$name' must not occur more than once")
-  private[http2] def checkNoRegularHeadersBeforePseudoHeader(name: String, seenRegularHeader: Boolean): Unit =
-    if (seenRegularHeader) parseError(s"Pseudo-header field '$name' must not appear after a regular header", name)
-
-  private[http2] def validateHeader(httpHeader: HttpHeader) = httpHeader.lowercaseName match {
-    case "connection" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
-      parseError("Header 'Connection' must not be used with HTTP/2", "Connection")
-    case "transfer-encoding" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
-      parseError("Header 'Transfer-Encoding' must not be used with HTTP/2", "Transfer-encoding")
-    case "te" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
-      if (httpHeader.value.compareToIgnoreCase("trailers") != 0) parseError(s"Header 'TE' must not contain value other than 'trailers', value was '${httpHeader.value}", "TE")
-    case _ => // ok
-  }
-
-  // parse errors lead to BadRequest response while Protocol
-  private[http2] def protocolError(summary: String): Nothing =
-    throw new Http2Compliance.Http2ProtocolException(s"Malformed request: $summary")
-
-  private[http2] def parseError(summary: String, headerName: String): Nothing =
-    throw new ParsingException(ErrorInfo(s"Malformed request: $summary").withErrorHeaderName(headerName)) with NoStackTrace
-
-  private[http2] def uriTooLong(maxUriLength: Int): Nothing =
-    throw new UriTooLongException(ErrorInfo(s"URI length exceeds the configured limit of $maxUriLength characters")) with NoStackTrace
-
-  private def parseError(summary: String): Nothing =
-    throw new ParsingException(ErrorInfo(s"Malformed request: $summary")) with NoStackTrace
-
-}

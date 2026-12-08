@@ -130,7 +130,7 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
         forAll(pseudoHeaders.indices: Seq[Int]) { (insertPoint: Int) =>
           // Insert the Foo header so it occurs before at least one pseudo-header
           val (before, after) = pseudoHeaders.splitAt(insertPoint)
-          val modified = before ++ Vector("Foo" -> "bar") ++ after
+          val modified = before ++ Vector("foo" -> "bar") ++ after
           parseExpectError(modified)
         }
       }
@@ -146,8 +146,8 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
           ":method" -> "GET",
           ":scheme" -> "https",
           ":path" -> "/",
-          "Connection" -> "foo",
-          "Foo" -> "bar"
+          "connection" -> "foo",
+          "foo" -> "bar"
         ))
       }
 
@@ -160,7 +160,7 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
           ":method" -> "GET",
           ":scheme" -> "https",
           ":path" -> "/",
-          "TE" -> "chunked",
+          "te" -> "chunked",
         ))
 
       }
@@ -182,7 +182,7 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
           ":method" -> "GET",
           ":scheme" -> "https",
           ":path" -> "/",
-          "TE" -> "trailers",
+          "te" -> "trailers",
         ))
       }
 
@@ -652,6 +652,91 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
           "content-type" -> "text/json",
         ))
       info.summary should ===(s"Malformed request: HTTP message must not contain more than one content-type header")
+    }
+
+    "reject malformed header fields" should {
+      val basePseudo = Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/")
+
+      "reject unknown pseudo-headers" in {
+        val info = parseExpectError(basePseudo :+ (":foo" -> "bar"))
+        info.summary should ===("Malformed request: Unknown pseudo-header ':foo'")
+      }
+
+      "reject unknown pseudo-headers after regular headers" in {
+        parseExpectError((basePseudo :+ ("x-a" -> "b")) :+ (":foo" -> "bar"))
+      }
+
+      "reject a bare ':' header name" in {
+        parseExpectError(basePseudo :+ (":" -> "bar"))
+      }
+
+      "accept all token characters in header names" in {
+        val name = "a0z!#$%&'*+-.^_`|~"
+        val req = parseExpectOk(basePseudo :+ (name -> "v"))
+        req.headers.exists(_.lowercaseName == name) should ===(true)
+      }
+
+      "reject header names with uppercase letters" in {
+        val info = parseExpectError(basePseudo :+ ("X-Foo" -> "bar"))
+        info.summary should ===("Malformed request: Header name 'X-Foo' contains illegal characters")
+      }
+
+      "reject header names with illegal characters" in {
+        forAll(Seq("x foo", "x:foo", "x\u007ffoo", "x\tfoo", "x\u0000y")) { name =>
+          parseExpectError(basePseudo :+ (name -> "bar"))
+        }
+      }
+
+      "reject header values with NUL, CR or LF" in {
+        forAll(Seq("a\u0000b", "a\rb", "a\nb", "a\r\nx-injected: b")) { value =>
+          parseExpectError(basePseudo :+ ("x-foo" -> value))
+        }
+      }
+
+      "reject NUL, CR and LF in values of specially parsed headers" in {
+        forAll(Seq("\u0000", "\r", "\n")) { illegal =>
+          forAll(Seq("cookie", "content-type", "content-length")) { name =>
+            parseExpectError(basePseudo :+ (name -> s"a${illegal}b"))
+          }
+          forAll(Seq(":path", ":authority", ":method", ":scheme")) { name =>
+            parseExpectError(basePseudo.map { case (n, v) => if (n == name) n -> (v + illegal) else n -> v })
+          }
+        }
+      }
+
+      "reject header values with other control characters (via the HTTP/1 header parser)" in {
+        forAll(Seq("a\u0001b", "a\u001fb")) { value =>
+          parseExpectError(basePseudo :+ ("x-foo" -> value))
+        }
+      }
+
+      "reject connection-specific headers" in {
+        forAll(Seq("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")) { name =>
+          parseExpectError(basePseudo :+ (name -> "keep-alive"))
+        }
+        parseExpectError(basePseudo :+ ("te" -> "gzip"))
+      }
+
+      "accept 'te: trailers'" in {
+        parseExpectOk(basePseudo :+ ("te" -> "trailers")).headers.map(_.lowercaseName) should contain("te")
+      }
+
+      "reject requests with an invalid content-length" in {
+        forAll(Seq("abc", "-1", "+5", "", " 5", "5 ", "5, 5", "0x10", "99999999999999999999", "9" * 19)) { value =>
+          val info = parseExpectError(basePseudo :+ ("content-length" -> value))
+          info.summary should startWith("Malformed request: ")
+          info.summary should include("content-length")
+        }
+      }
+
+      "accept a content-length of 18 digits" in {
+        parseExpectOk(basePseudo :+ ("content-length" -> ("1" * 18)), data = Source.single(ByteString("x")))
+      }
+
+      "accept requests with a numeric content-length" in {
+        parseExpectOk(basePseudo :+ ("content-length" -> "0")).entity.isKnownEmpty should ===(true)
+        parseExpectOk(basePseudo :+ ("content-length" -> "12"), data = Source.single(ByteString("x" * 12))).entity.isKnownEmpty should ===(false)
+      }
     }
 
     "reject requests with too many headers" in {
