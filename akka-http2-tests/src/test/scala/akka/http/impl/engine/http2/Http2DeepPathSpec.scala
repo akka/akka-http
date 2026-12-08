@@ -41,16 +41,16 @@ class Http2DeepPathSpec extends AkkaSpecWithMaterializer("""
 
   "An HTTP/2 server" should {
     "handle a very deep :path with pathPrefix" in {
-      get("/a" * depth) should ===((StatusCodes.OK, "deep"))
+      get("/a".repeat(depth)) should ===((StatusCodes.OK, "deep"))
     }
     "handle a very deep :path with a trailing slash" in {
-      get("/a" * depth + "/") should ===((StatusCodes.OK, "deep"))
+      get("/a".repeat(depth) + "/") should ===((StatusCodes.OK, "deep"))
     }
     "handle a very deep :path with dot segments" in {
-      get("/." + "/a" * depth) should ===((StatusCodes.OK, "deep"))
+      get("/." + "/a".repeat(depth)) should ===((StatusCodes.OK, "deep"))
     }
     "handle a very deep :path with pathSuffix" in {
-      get("/b" * depth + "/zzz") should ===((StatusCodes.OK, "suffix"))
+      get("/b".repeat(depth) + "/zzz") should ===((StatusCodes.OK, "suffix"))
     }
     "still serve requests afterwards" in {
       get("/x") should ===((StatusCodes.OK, "x"))
