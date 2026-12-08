@@ -326,6 +326,23 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       }
     }
 
+    // identical bytes in both newline modes, so register once
+    if (mode == "CRLF") {
+      val pipelined = Map(
+        "without entity" -> "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "with strict entity" -> "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx",
+        "with only a last chunk" -> "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      pipelined.foreach {
+        case (name, request) =>
+          s"don't overflow the stack for large buffers of pipelined requests $name" in new Test {
+            override val awaitAtMost = 10000.millis.dilated
+
+            val numRequests = 10000
+            multiParse(newParser)(Seq(request * numRequests)).size shouldEqual numRequests
+          }
+      }
+    }
+
     "properly parse a chunked transfer encoding request" in new Test {
       """PATCH /data HTTP/1.1
         |Transfer-Encoding: chunked

@@ -161,12 +161,12 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
           // "A client MUST be able to parse one or more 1xx responses received prior to a final response,
           // even if the client does not expect one."
           // so we simply drop this interim response and start parsing the next one
-          startNewMessage(input, bodyStart)
+          startNextMessage(input, bodyStart)
         case _ =>
           emitResponseStart(emptyEntity(cth))
           setCompletionHandling(HttpMessageParser.CompletionOk)
           emit(MessageEnd)
-          startNewMessage(input, bodyStart)
+          startNextMessage(input, bodyStart)
       }
 
     if (statusCode.allowsEntity) {
@@ -178,7 +178,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
             }
             setCompletionHandling(HttpMessageParser.CompletionOk)
             emit(MessageEnd)
-            startNewMessage(input, bodyStart)
+            startNextMessage(input, bodyStart)
           case _ => finishEmptyResponse()
         }
         case HttpMethods.CONNECT =>
@@ -193,7 +193,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
                   emitResponseStart(strictEntity(cth, input, bodyStart, cl))
                   setCompletionHandling(HttpMessageParser.CompletionOk)
                   emit(MessageEnd)
-                  startNewMessage(input, bodyStart + cl)
+                  startNextMessage(input, bodyStart + cl)
                 } else {
                   emitResponseStart(defaultEntity(cth, contentLength))
                   parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)

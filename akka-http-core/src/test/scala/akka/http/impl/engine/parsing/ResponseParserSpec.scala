@@ -103,6 +103,17 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      // identical bytes in both newline modes, so register once
+      if (mode == "CRLF")
+        "don't overflow the stack for large buffers of 100 Continue responses" in new Test {
+          val numResponses = 20000
+          val input = "HTTP/1.1 100 Continue\r\n\r\n" * numResponses + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+          val responses = collectBlocking(rawParse(GET, input))
+          responses.size shouldEqual 1
+          responses.head.right.get.status shouldEqual StatusCodes.OK
+        }
+
       "a response with one header, a body, but no Content-Length header" in new Test {
         """HTTP/1.0 404 Not Found
           |Host: api.example.com

@@ -115,6 +115,11 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     catch { case NotEnoughDataException => continue(input, offset)(startNewMessage) }
   }
 
+  // Trampolines when more input follows, so many messages in one buffer don't grow the stack.
+  protected final def startNextMessage(input: ByteString, offset: Int): StateResult =
+    if (offset < input.length) Trampoline(_ => startNewMessage(input, offset))
+    else startNewMessage(input, offset)
+
   protected final def parseProtocol(input: ByteString, cursor: Int): Int = {
     def c(ix: Int) = byteChar(input, cursor + ix)
     if (c(0) == 'H' && c(1) == 'T' && c(2) == 'T' && c(3) == 'P' && c(4) == '/' && c(5) == '1' && c(6) == '.') {
@@ -249,7 +254,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             emit(MessageEnd)
             setCompletionHandling(CompletionOk)
             if (isLastMessage) terminate()
-            else startNewMessage(input, lineEnd)
+            else startNextMessage(input, lineEnd)
           case header if headerCount < settings.maxHeaderCount =>
             parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
           case _ => failEntityStream(s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
