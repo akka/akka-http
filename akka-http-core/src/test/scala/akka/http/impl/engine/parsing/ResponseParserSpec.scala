@@ -240,20 +240,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message chunk with and without extension" in new Test {
         Seq(
           start +
-            """3
-            |abc
-            |10;some=stuff;bla
-            |0123456789ABCDEF
-            |""",
+            crlf("""3
+              |abc
+              |10;some=stuff;bla
+              |0123456789ABCDEF
+              |"""),
           "10;foo=",
-          """bar
+          crlf("""bar
             |0123456789ABCDEF
             |10
-            |0123456789""",
-          """ABCDEF
+            |0123456789"""),
+          crlf("""ABCDEF
             |0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(`application/pdf`, source(
               Chunk(ByteString("abc")),
               Chunk(ByteString("0123456789ABCDEF"), "some=stuff;bla"),
@@ -265,9 +265,9 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message end" in new Test {
         Seq(
           start,
-          """0
+          crlf("""0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(`application/pdf`, source(LastChunk)))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
@@ -275,12 +275,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message end with extension, trailer and remaining content" in new Test {
         Seq(
           start,
-          """000;nice=true
-            |Foo: pip
+          "000;nice=true\r\n" +
+            crlf("""Foo: pip
             | apo
             |Bar: xyz
             |
-            |HT""") should generalMultiParseTo(
+            |HT""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(
               `application/pdf`,
               source(LastChunk("nice=true", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))),
@@ -357,6 +357,30 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       messageEnds shouldEqual 1
       // Copying the buffered chunk data on every piece would allocate more than a gigabyte.
       allocated should be < 64L * 1024 * 1024
+    }
+
+    "reject a chunked response with" should {
+      val responseStart = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/pdf\r\n\r\n"
+
+      Seq(
+        "a bare LF after the chunk size" -> ("5\nhello\r\n0\r\n\r\n", "Illegal chunk framing: bare LF after chunk size, CRLF required"),
+        "a bare LF after the chunk data" -> ("5\r\nhello\n0\r\n\r\n", "Illegal chunk termination: bare LF after chunk data, CRLF required"),
+        "a bare LF ending the trailer" -> ("0\r\n\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "whitespace between chunk size digits" -> ("1 0\r\n0123456789abcdef\r\n", "Illegal character '0' in chunk start"),
+        "an unterminated quoted extension" -> ("5;a=\"b\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
+        "an empty extension value" -> ("5;a=\r\nhello\r\n", "Illegal character '\\r' in chunk extension")).foreach {
+          case (name, (body, error)) =>
+            name in new Test {
+              Seq(responseStart, body) should generalRawMultiParseTo(
+                Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
+                Left(EntityStreamError(ErrorInfo(error))))
+            }
+            s"$name, delivered byte by byte" in new Test {
+              (responseStart +: body.map(_.toString)) should generalRawMultiParseTo(
+                Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
+                Left(EntityStreamError(ErrorInfo(error))))
+            }
+        }
     }
 
     "reject a response with" should {
@@ -455,6 +479,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           |Transfer-Encoding: fancy
           |
           |""" should parseToError(MessageStartError(BadRequest, ErrorInfo("Multiple Transfer-Encoding entries not supported")))
+      }
+
+      "a malformed Transfer-Encoding header is rejected instead of framing by Content-Length" should {
+        Seq("chunked,", ", chunked", "chunked,,", "chunked;q=1", "chunked ;x=y", "chunked chunked").foreach { value =>
+          s"[$value]" in new Test {
+            s"""HTTP/1.1 200 OK
+              |Transfer-Encoding: $value
+              |Content-Length: 5
+              |
+              |hello""" should parseToError(MessageStartError(BadRequest, ErrorInfo("Illegal Transfer-Encoding header")))
+          }
+        }
       }
 
       "transfer encoding chunked and a content length" in new Test {
@@ -589,7 +625,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         .fast.map(source(_: _*))
         .fast.recover { case _: NoSuchElementException => source() }
 
-    def prep(response: String) = response.stripMarginWithNewline(newLine)
+    def prep(response: String) = response.stripMargin.replaceAll("(?<!\r)\n", newLine)
+    def crlf(chunkFraming: String) = chunkFraming.stripMargin.replace("\n", "\r\n")
 
     def source[T](elems: T*): Source[T, NotUsed] = Source(elems.toList)
   }
