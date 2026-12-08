@@ -246,6 +246,10 @@ content-length. If the entity is transformed in a way that changes the content-l
 then the previous limit will be applied against the previous content-length.
 Generally this behavior should be in line with your expectations.
 
+With HTTP/2 the limit applies to entities that declare a `Content-Length`. It applies to all entities if
+`akka.http.server.http2.limit-undeclared-length-entities` (server-side) or
+`akka.http.client.http2.limit-undeclared-length-entities` (client-side) is enabled.
+
 > <a id="1" href="#^1">[1]</a> *akka.http.parsing.max-content-length* (applying to server- as well as client-side),
 *akka.http.server.parsing.max-content-length* (server-side only),
 *akka.http.client.parsing.max-content-length* (client-side only) or

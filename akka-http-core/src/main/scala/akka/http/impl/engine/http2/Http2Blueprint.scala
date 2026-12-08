@@ -48,12 +48,23 @@ private[http2] case class Http2SubStream(
     copy(correlationAttributes = newAttributes)
 
   /**
-   * Create the request entity (when we're the server) or response entity (when we're the client) for this substream
+   * Create the request entity (when we're the server) or response entity (when we're the client) for this substream.
+   *
+   * `maxContentLength` is applied if a content length is declared or if `limitUndeclaredLength` is set.
    */
-  def createEntity(contentLength: Long, contentTypeOption: OptionVal[ContentType]): RequestEntity = {
+  def createEntity(
+    contentLength:         Long,
+    contentTypeOption:     OptionVal[ContentType],
+    maxContentLength:      Long,
+    limitUndeclaredLength: Boolean
+  ): RequestEntity = {
     def contentType: ContentType = contentTypeOption.getOrElse(ContentTypes.`application/octet-stream`)
 
-    data match {
+    def limited(entity: RequestEntity): RequestEntity =
+      if (contentLength < 0 && !limitUndeclaredLength) entity
+      else entity.withSizeLimit(maxContentLength)
+
+    limited(data match {
       case Right(data) =>
         if (data == Source.empty || contentLength == 0 || !hasEntity) {
           if (contentTypeOption.isEmpty) HttpEntity.Empty
@@ -69,7 +80,7 @@ private[http2] case class Http2SubStream(
       case Left(dataBytes) =>
         if (dataBytes.isEmpty && contentTypeOption.isEmpty) HttpEntity.Empty
         else HttpEntity.Strict(contentType, dataBytes)
-    }
+    })
   }
 }
 @InternalApi
@@ -138,7 +149,7 @@ private[http] object Http2Blueprint {
 
       StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
         val headerParser = masterHttpHeaderParser.createShallowCopy()
-        stream => ResponseParsing.parseResponse(headerParser, settings.parserSettings, attrs)(stream)
+        stream => ResponseParsing.parseResponse(headerParser, settings, attrs)(stream)
       }
     )
 

@@ -41,3 +41,19 @@ A request header value longer than `akka.http.server.parsing.max-header-value-le
 The HTTP/2 client fails the connection when a response header value contains DEL or another control character, as it already does for other malformed responses. All requests in flight on that connection fail with the cause.
 A trailer block that contains such a value or a pseudo-header fails the entity stream of that response, after the data received before it.
 The HTTP/1 client fails a connection through a `CONNECT` proxy if the target host name contains a CR or LF character.
+
+## HTTP/2 `max-content-length`
+
+HTTP/2 now applies `max-content-length` to requests (server) and responses (client) that declare a `Content-Length`,
+as HTTP/1 does. Reading such an entity fails with an `EntityStreamSizeException` if the limit is exceeded.
+
+* The server default is `8m`. HTTP/2 requests that declare a larger `Content-Length` now fail when the entity is
+  read. A route that consumes the entity, for example with `entity(as[String])`, answers with `413 Content Too Large`.
+* To opt out, set `akka.http.server.parsing.max-content-length = infinite`, or call `withoutSizeLimit` on the
+  entity (or use the `withoutSizeLimit` directive) for individual requests.
+* The client default stays `infinite`, so only clients that configured `akka.http.client.parsing.max-content-length`
+  are affected.
+* Entities without a declared `Content-Length`, such as streaming or bidirectional (e.g. gRPC) bodies, are not limited.
+  To also apply `max-content-length` to those, enable `akka.http.server.http2.limit-undeclared-length-entities`
+  and `akka.http.client.http2.limit-undeclared-length-entities`.
+* When a request body is large and the client is still sending, the client may see a stream reset instead of a `413`.

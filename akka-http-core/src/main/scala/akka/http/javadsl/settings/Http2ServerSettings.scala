@@ -61,6 +61,9 @@ trait Http2ServerSettings { self: scaladsl.settings.Http2ServerSettings with akk
 
   def withGoawayGracePeriod(duration: Duration): Http2ServerSettings = copy(goawayGracePeriod = duration.toMillis.millis)
 
+  def getLimitUndeclaredLengthEntities: Boolean = limitUndeclaredLengthEntities
+  def withLimitUndeclaredLengthEntities(newValue: Boolean): Http2ServerSettings
+
 }
 object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
   def create(config: Config): Http2ServerSettings = scaladsl.settings.Http2ServerSettings(config)

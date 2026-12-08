@@ -105,7 +105,10 @@ private[http2] object RequestParsing {
 
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
 
-        val entity = subStream.createEntity(contentLength, contentType)
+        val entity = subStream.createEntity(
+          contentLength, contentType,
+          serverSettings.parserSettings.maxContentLength,
+          serverSettings.http2Settings.limitUndeclaredLengthEntities)
 
         val (path, rawQueryString) = pathAndRawQuery
         val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
