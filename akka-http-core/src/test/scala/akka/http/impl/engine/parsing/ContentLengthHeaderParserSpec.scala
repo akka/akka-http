@@ -36,6 +36,21 @@ abstract class ContentLengthHeaderParserSpec(mode: String, newLine: String) exte
     }
   }
 
+  s"specialized ContentLength parser strictness (mode: $mode)" should {
+    "accept surrounding whitespace" in {
+      parse(" 42") shouldEqual 42L
+      parse("42 ") shouldEqual 42L
+    }
+    "reject interior whitespace" in {
+      a[ParsingException] should be thrownBy parse("42 42")
+      a[ParsingException] should be thrownBy parse("4\t2")
+    }
+    "reject empty and whitespace-only values" in {
+      a[ParsingException] should be thrownBy parse("")
+      a[ParsingException] should be thrownBy parse("  ")
+    }
+  }
+
   def parse(bigint: String): Long = {
     val (`Content-Length`(length), _) = ContentLengthParser(null, ByteString(bigint + newLine).compact, 0, _ => ())
     length

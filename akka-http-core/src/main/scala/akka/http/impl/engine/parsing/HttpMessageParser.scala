@@ -199,6 +199,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             // only allow one 'chunked'
             failMessageStart("Multiple Transfer-Encoding entries not supported")
           }
+        case h: RawHeader if h.lowercaseName == "transfer-encoding" =>
+          failMessageStart("Illegal Transfer-Encoding header")
         case h: Connection => ch match {
           case None    => parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, Some(h), clh, cth, isChunked, e100c, hh)
           case Some(x) => parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(x append h.tokens), clh, cth, isChunked, e100c, hh)
@@ -239,13 +241,14 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   }
 
   protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult =
-    parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false)
+    parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false)
 
   // `sizeSoFar` and `sizeStarted` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
-  private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean): StateResult = {
+  private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean, sizeAfterWsp: Boolean): StateResult = {
     var awaitingChunkData = false
     var sizeCursor = offset
     var sizeValue = sizeSoFar
+    var sizeWsp = sizeAfterWsp
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
       if (chunkSize > 0) {
         val chunkBodyEnd = cursor + chunkSize
@@ -257,42 +260,62 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         awaitingChunkData = true
         byteChar(input, chunkBodyEnd) match {
           case '\r' if byteChar(input, chunkBodyEnd + 1) == '\n' => result(2)
-          case '\n' => result(1)
+          case '\n' => failEntityStream("Illegal chunk termination: bare LF after chunk data, CRLF required")
           case x => failEntityStream("Illegal chunk termination")
         }
       } else parseChunkTrailer(input, isLastMessage, extension, cursor)
 
-    @tailrec def parseChunkExtensions(chunkSize: Int, cursor: Int)(startIx: Int = cursor): StateResult =
+    // Validates RFC 9112 chunk-ext: *( BWS ";" BWS token [ BWS "=" BWS ( token / quoted-string ) ] )
+    @tailrec def parseChunkExtensions(chunkSize: Int, cursor: Int, startIx: Int, state: Int): StateResult =
       if (cursor - startIx <= settings.maxChunkExtLength) {
-        def extension = asciiString(input, startIx, cursor)
-        byteChar(input, cursor) match {
-          case '\r' if byteChar(input, cursor + 1) == '\n' => parseChunkBody(chunkSize, extension, cursor + 2)
-          case '\n' => parseChunkBody(chunkSize, extension, cursor + 1)
-          case _ => parseChunkExtensions(chunkSize, cursor + 1)(startIx)
+        import CharacterClasses.{ WSP, tchar }
+        val c = byteChar(input, cursor)
+        // after a complete name or value
+        def afterItem(ws: Int) =
+          if (WSP(c)) ws else if (c == ';') ExtNameStart else if (c == '\r') ExtEol else if (c == '\n') ExtBareLf else ExtIllegal
+        val nextState = state match {
+          case ExtNameStart  => if (WSP(c)) ExtNameStart else if (tchar(c)) ExtName else ExtIllegal
+          case ExtName       => if (tchar(c)) ExtName else if (c == '=') ExtValueStart else afterItem(ExtAfterName)
+          case ExtAfterName  => if (c == '=') ExtValueStart else afterItem(ExtAfterName)
+          case ExtValueStart => if (WSP(c)) ExtValueStart else if (c == '"') ExtQuoted else if (tchar(c)) ExtToken else ExtIllegal
+          case ExtToken      => if (tchar(c)) ExtToken else afterItem(ExtAfterValue)
+          case ExtAfterValue => afterItem(ExtAfterValue)
+          case ExtQuoted     => if (c == '"') ExtAfterValue else if (c == '\\') ExtEscaped else if (isQuotedChar(c)) ExtQuoted else ExtIllegal
+          case ExtEscaped    => if (isQuotedChar(c)) ExtQuoted else ExtIllegal
+        }
+        nextState match {
+          case ExtIllegal => failEntityStream(s"Illegal character '${escape(c)}' in chunk extension")
+          case ExtBareLf  => failEntityStream("Illegal chunk framing: bare LF after chunk extensions, CRLF required")
+          case ExtEol =>
+            if (byteChar(input, cursor + 1) == '\n') parseChunkBody(chunkSize, asciiString(input, startIx, cursor), cursor + 2)
+            else failEntityStream("Illegal character '\\r' in chunk extension")
+          case _ => parseChunkExtensions(chunkSize, cursor + 1, startIx, nextState)
         }
       } else failEntityStream(s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
 
     def started(cursor: Int) = sizeStarted || cursor > offset
 
-    @tailrec def parseSize(cursor: Int, size: Long): StateResult =
+    // whitespace is only tolerated after the size digits (issue #1812)
+    @tailrec def parseSize(cursor: Int, size: Long, afterWsp: Boolean): StateResult =
       if (size <= settings.maxChunkSize) {
         sizeCursor = cursor
         sizeValue = size
+        sizeWsp = afterWsp
         byteChar(input, cursor) match {
-          case c if CharacterClasses.HEXDIG(c) => parseSize(cursor + 1, size * 16 + CharUtils.hexValue(c))
-          case ';' if started(cursor) => parseChunkExtensions(size.toInt, cursor + 1)()
+          case c if CharacterClasses.HEXDIG(c) && !afterWsp => parseSize(cursor + 1, size * 16 + CharUtils.hexValue(c), afterWsp = false)
+          case ';' if started(cursor) => parseChunkExtensions(size.toInt, cursor + 1, cursor + 1, ExtNameStart)
           case '\r' if started(cursor) && byteChar(input, cursor + 1) == '\n' => parseChunkBody(size.toInt, "", cursor + 2)
-          case '\n' if started(cursor) => parseChunkBody(size.toInt, "", cursor + 1)
-          case c if CharacterClasses.WSP(c) => parseSize(cursor + 1, size) // illegal according to the spec but can happen, see issue #1812
+          case '\n' if started(cursor) => failEntityStream("Illegal chunk framing: bare LF after chunk size, CRLF required")
+          case c if started(cursor) && CharacterClasses.WSP(c) => parseSize(cursor + 1, size, afterWsp = true)
           case c => failEntityStream(s"Illegal character '${escape(c)}' in chunk start")
         }
       } else failEntityStream(s"HTTP chunk size exceeds the configured limit of ${settings.maxChunkSize} bytes")
 
-    try parseSize(offset, sizeSoFar)
+    try parseSize(offset, sizeSoFar, sizeAfterWsp)
     catch {
       case NotEnoughDataException =>
-        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted))
-        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor)))
+        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted, sizeAfterWsp))
+        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor), sizeWsp))
     }
   }
 
@@ -310,7 +333,9 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     if (needMoreData)
       continue(input, lineStart)(parseChunkTrailerAux(isLastMessage, extension, headers, headerCount))
     else if (errorInfo eq null) {
-      headerParser.resultHeader match {
+      if (!(byteChar(input, lineEnd - 2) == '\r' && byteChar(input, lineEnd - 1) == '\n'))
+        failEntityStream("Illegal chunk framing: bare LF in chunk trailer, CRLF required")
+      else headerParser.resultHeader match {
         case EmptyHeader =>
           val lastChunk =
             if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk else HttpEntity.LastChunk(extension, headers)
@@ -441,6 +466,20 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
 private[http] object HttpMessageParser {
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
   final case class Trampoline(f: ByteString => StateResult) extends StateResult
+
+  private final val ExtNameStart = 0
+  private final val ExtName = 1
+  private final val ExtAfterName = 2
+  private final val ExtValueStart = 3
+  private final val ExtToken = 4
+  private final val ExtAfterValue = 5
+  private final val ExtQuoted = 6
+  private final val ExtEscaped = 7
+  private final val ExtEol = 8
+  private final val ExtBareLf = 9
+  private final val ExtIllegal = 10
+
+  private def isQuotedChar(c: Char): Boolean = c == '\t' || c == ' ' || (c >= 0x21 && c <= 0x7e) || c >= 0x80
 
   type CompletionHandling = () => Option[ErrorOutput]
   val CompletionOk: CompletionHandling = () => None

@@ -131,3 +131,15 @@ Java
       }
     });
     ```
+
+## Stricter HTTP/1 parsing
+
+The HTTP/1 parser now follows RFC 9110 and RFC 9112 more closely. Well-formed peers are not affected. Input that was accepted before and is now rejected:
+
+* `Content-Length` values with whitespace between digits, such as `4 2`, and empty values. Whitespace around the value is still accepted.
+* A `Transfer-Encoding` header that cannot be parsed, such as `chunked,` or `chunked;q=1`. The message now fails, where it was framed by `Content-Length` before. This applies to requests and responses.
+* Chunked bodies that use a bare LF instead of CRLF. This covers the chunk size line, the end of the chunk data and the trailer section. A bare LF is still accepted in the start line and in header lines.
+* Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
+* Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
+
+A rejected request fails with `400 Bad Request`. A rejected chunk fails the entity stream. Fix the sending side to produce well-formed messages.
