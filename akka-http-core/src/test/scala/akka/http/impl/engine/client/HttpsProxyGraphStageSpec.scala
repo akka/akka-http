@@ -77,6 +77,11 @@ class HttpsProxyGraphStageSpec extends AkkaSpecWithMaterializer {
       }
     }
 
+    "reject a target host name containing CR or LF" in new Context {
+      an[IllegalArgumentException] should be thrownBy
+        HttpsProxyGraphStage("akka.io\r\nX-Injected: yes", targetPort, clientSettings, None)
+    }
+
     "treat any 2xx response for CONNECT message as successful" in new Context {
       testCase() { (source, flowInProbe, flowOutProbe, sink) =>
         source.sendNext(ByteString("anything"))

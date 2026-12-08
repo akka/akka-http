@@ -319,6 +319,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           400: StatusCode, ErrorInfo("Illegal response status code"))))
       }
 
+      "a DEL character in a header value" in new Test {
+        Seq("HTTP/1.1 200 OK\r\nX-Fancy: foo\u007Fbar\r\nContent-Length: 0\r\n\r\n") should generalMultiParseTo(Left(
+          MessageStartError(400: StatusCode, ErrorInfo("Illegal character '\\u007f' in header value"))))
+      }
+
+      "a malformed UTF-8 sequence in a header value" in new Test {
+        for (split <- Seq(false, true); v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb"))
+          withClue(s"split=$split value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
+            firstOutput(s"HTTP/1.1 200 OK${newLine}X-A: $v${newLine}X-B: b${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(_, ErrorInfo(summary, _)) if summary.startsWith("Illegal character") =>
+            }
+          }
+      }
+
       "a too-long response status reason" in new Test {
         Seq("HTTP/1.1 204 12345678", s"90123456789012${newLine}") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode, ErrorInfo("Response reason phrase exceeds the configured limit of 21 characters"))))
@@ -422,6 +436,14 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
             tail.runWith(Sink.ignore)
             Left(x)
         }.concatSubstreams
+
+    // input characters are sent as the bytes of the same ISO-8859-1 code points
+    def firstOutput(input: String, split: Boolean): ResponseOutput = {
+      val all = ByteString.fromArrayUnsafe(input.getBytes("ISO-8859-1"))
+      val chunks = if (split) all.toArray.toList.map(b => ByteString(b)) else List(all)
+      Source(chunks).map(SessionBytes(TLSPlacebo.dummySession, _)).via(newParserStage()).named("parser")
+        .runWith(Sink.head).awaitResult(awaitAtMost)
+    }
 
     def collectBlocking[T](source: Source[T, Any]): Seq[T] =
       Await.result(source.limit(100000).runWith(Sink.seq), 1000.millis.dilated)

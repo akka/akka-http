@@ -135,11 +135,17 @@ private[http] class HttpResponseRendererFactory(
           import ctx.response._
           val noEntity = entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD
 
+          def renderStatus(): Unit = {
+            requireNoCrLf(status.reason, "Status reason phrase")
+            r ~~ status
+          }
+
           def renderStatusLine(): Unit =
             protocol match {
-              case `HTTP/1.1` => if (status eq StatusCodes.OK) r ~~ DefaultStatusLineBytes else r ~~ StatusLineStartBytes ~~ status ~~ CrLf
-              case `HTTP/1.0` => r ~~ protocol ~~ ' ' ~~ status ~~ CrLf
-              case other      => throw new IllegalStateException(s"Unexpected protocol '$other'")
+              case `HTTP/1.1` => if (status eq StatusCodes.OK) r ~~ DefaultStatusLineBytes else { r ~~ StatusLineStartBytes; renderStatus(); r ~~ CrLf }
+              case `HTTP/1.0` =>
+                r ~~ protocol ~~ ' '; renderStatus(); r ~~ CrLf
+              case other => throw new IllegalStateException(s"Unexpected protocol '$other'")
             }
 
           def render(h: HttpHeader) = r ~~ h

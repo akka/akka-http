@@ -165,6 +165,18 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
 
       }
 
+      "not accept DEL or other control characters in header values" in {
+        for (c <- Seq('\u007F', '\u0000', '\u0001', '\u001F'))
+          withClue(f"char ${c.toInt}%02x: ") {
+            parseExpectError(Vector(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":path" -> "/",
+              "X-Fancy" -> s"foo${c}bar"
+            ))
+          }
+      }
+
       "accept TE with 'trailers' as value" in {
         parseExpectOk(Vector(
           ":method" -> "GET",

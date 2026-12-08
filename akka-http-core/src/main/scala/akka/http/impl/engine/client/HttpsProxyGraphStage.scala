@@ -9,6 +9,7 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.parsing.HttpMessageParser.StateResult
 import akka.http.impl.engine.parsing.ParserOutput.{ NeedMoreData, RemainingBytes, ResponseStart }
 import akka.http.impl.engine.parsing.{ HttpHeaderParser, HttpResponseParser, ParserOutput }
+import akka.http.impl.engine.rendering.RenderSupport
 import akka.http.impl.util.ByteStringRendering
 import akka.http.impl.util.Rendering.CrLf
 import akka.http.scaladsl.model.headers.{ HttpCredentials, `Proxy-Authorization` }
@@ -55,6 +56,7 @@ private final class HttpsProxyGraphStage(
   override def shape: BidiShape[ByteString, ByteString, ByteString, ByteString] = BidiShape.apply(sslIn, bytesOut, bytesIn, sslOut)
 
   private val connectMsg = {
+    RenderSupport.requireNoCrLf(targetHostName, "Proxy target host name")
     val r = new ByteStringRendering(256)
 
     r ~~ "CONNECT " ~~ targetHostName ~~ ':' ~~ targetPort ~~ " HTTP/1.1" ~~ CrLf

@@ -20,3 +20,20 @@ If your clients send longer URIs over HTTP/2, increase the limit:
 ```
 akka.http.server.parsing.max-uri-length = 8k
 ```
+
+## Header values with control characters
+
+The HTTP/1 parser for requests and responses now rejects the DEL character (0x7F) in header values, as it already did for NUL and the other control characters below 0x20 except horizontal tab.
+Such a message fails to parse like any other header value with an illegal character, which results in a `400 Bad Request` on the server side.
+With `akka.http.parsing.illegal-response-header-value-processing-mode` set to `ignore` or `warn`, a header value with DEL is accepted instead of rejected. The DEL character may remain in the value.
+
+The HTTP/1 renderers now fail the stream with an `IllegalArgumentException` instead of writing a CR or LF character taken from a chunk trailer header, a chunk extension, a status code reason phrase, a `Content-Type` value or the request line.
+
+The HTTP/1 header value parser no longer treats the bytes following a UTF-8 lead byte (0xC0 to 0xF7) as part of the character unless they are continuation bytes (0x80 to 0xBF).
+A lead byte followed by anything else, such as a line terminator or a byte below 0x80, is handled like any other illegal character, so the line terminator always ends the header line.
+Input like `X-A: a<0xC3>` followed by a line break previously produced one header that swallowed the next line. It is now rejected, or parsed as separate header lines when illegal characters are ignored.
+Header values with Latin-1 or other non-UTF-8 bytes, where a UTF-8 lead byte (0xC2 to 0xF4) is not followed by valid continuation bytes, such as a single 0xE9 (`é`), are therefore rejected with a `400 Bad Request` on the server side where they used to be copied through.
+Setting `akka.http.parsing.illegal-response-header-value-processing-mode` to `ignore` or `warn` accepts such values instead of rejecting them. The illegal byte may remain in the value, and the line terminator still ends the header. Despite its name the setting applies to parsed requests as well as responses.
+
+The HTTP/2 server answers a request whose header value contains DEL or another control character with `400 Bad Request` for that stream.
+The HTTP/1 client refuses a `CONNECT` proxy target host name that contains a CR or LF character.

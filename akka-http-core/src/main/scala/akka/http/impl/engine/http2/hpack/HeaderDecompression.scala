@@ -86,6 +86,9 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 // with the peer, so remember the first error rather than letting it abort decoding
                 if (parseError.isEmpty) parseError = Some(ex)
                 null // nothing is cached for this header, so a later reference to it fails again
+              case ex: akka.http.impl.engine.parsing.ParsingException =>
+                if (parseError.isEmpty) parseError = Some(ex.info)
+                null
             }
           }
         }

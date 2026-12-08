@@ -612,6 +612,27 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
       }
 
+      "with a DEL or NUL character in a header value" in new Test {
+        "GET / HTTP/1.1\r\nX-Fancy: foo\u007Fbar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
+        "GET / HTTP/1.1\r\nX-Fancy: foo\u0000bar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u0000' in header value"))
+      }
+
+      "with a malformed UTF-8 sequence in a header value" in new Test {
+        for (split <- Seq(false, true); v <- Seq("a\u00C3", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00E2", "a\u00E2\u0082", "a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb"))
+          withClue(s"split=$split value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
+            firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.startsWith("Illegal character") =>
+            }
+          }
+      }
+
+      "with a valid multi-byte UTF-8 sequence in a header value" in new Test {
+        for (split <- Seq(false, true))
+          firstOutput(s"GET / HTTP/1.1${newLine}X-A: \u00C3\u00A9 \u00E2\u0082\u00AC \u00F0\u009F\u0098\u0080${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+            case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(h => h.name -> h.value) == List("X-A" -> "\u00E9 \u20AC \uD83D\uDE00", "X-B" -> "b", "Host" -> "x") =>
+          }
+      }
+
       "with a too-long header name" in new Test {
         """|GET / HTTP/1.1
           |UserxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAgent: curl/7.19.7""" should parseToError(
@@ -772,6 +793,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       rawMultiParseTo(newParser, expected: _*)
     def rawMultiParseTo(parser: HttpRequestParser, expected: HttpRequest*): Matcher[Seq[String]] =
       generalRawMultiParseTo(parser, expected.map(Right(_)): _*)
+
+    // input characters are sent as the bytes of the same ISO-8859-1 code points
+    def firstOutput(input: String, split: Boolean): RequestOutput = {
+      val all = ByteString.fromArrayUnsafe(input.getBytes("ISO-8859-1"))
+      val chunks = if (split) all.toArray.toList.map(b => ByteString(b)) else List(all)
+      Source(chunks).map(SessionBytes(TLSPlacebo.dummySession, _)).via(newParser).named("parser")
+        .runWith(Sink.head).awaitResult(awaitAtMost)
+    }
 
     def parseToError(status: StatusCode, info: ErrorInfo): Matcher[String] =
       generalMultiParseTo(Left(MessageStartError(status, info))).compose(_ :: Nil)

@@ -196,6 +196,7 @@ private[http] trait Rendering {
 
   protected def mark: Int
   protected def check(mark: Int): Boolean
+  protected def hasCrLf(mark: Int): Boolean
   /**
    * Renders a header safely, i.e. checking that it does not contain any CR of LF characters. If it does
    * the header should be discarded.
@@ -206,6 +207,15 @@ private[http] trait Rendering {
     if (check(m)) this ~~ Rendering.CrLf
     else this
   }
+
+  private[http] def checkpoint: Int = mark
+
+  /**
+   * Throws an IllegalArgumentException if a CR or LF character was rendered since the given checkpoint.
+   * The message deliberately omits the rendered value.
+   */
+  private[http] def requireNoCrLfSince(checkpoint: Int, what: String): Unit =
+    if (hasCrLf(checkpoint)) throw new IllegalArgumentException(s"$what must not contain CR or LF characters")
 
   def ~~[T](value: T)(implicit ev: Renderer[T]): this.type = ev.render(this, value)
 
@@ -278,6 +288,11 @@ private[http] class StringRendering extends Rendering {
   def get: String = sb.toString
 
   override protected def mark: Int = sb.length()
+  override protected def hasCrLf(mark: Int): Boolean = {
+    var i = mark
+    while (i < sb.length() && sb.charAt(i) != '\r' && sb.charAt(i) != '\n') i += 1
+    i < sb.length()
+  }
   override protected def check(mark: Int): Boolean = {
     val origMark = mark
 
@@ -349,6 +364,11 @@ private[http] class ByteArrayRendering(sizeHint: Int, logDiscardedHeader: String
   def asByteString: ByteString = ByteString.ByteString1(array, 0, size)
 
   override protected def mark: Int = size
+  override protected def hasCrLf(mark: Int): Boolean = {
+    var i = mark
+    while (i < size && array(i) != '\r' && array(i) != '\n') i += 1
+    i < size
+  }
   override protected def check(mark: Int): Boolean = {
     val origMark = mark
 
@@ -393,6 +413,7 @@ private[http] class ByteStringRendering(sizeHint: Int, logDiscardedHeader: Strin
   }
 
   override protected def mark: Int = builder.length
+  override protected def hasCrLf(mark: Int): Boolean = builder.result().drop(mark).exists(b => b == '\r' || b == '\n')
   override protected def check(mark: Int): Boolean = {
     val origMark = mark
     val contents = builder.result()
@@ -464,6 +485,10 @@ private[http] class CustomCharsetByteStringRendering(nioCharset: Charset, sizeHi
   override protected def mark: Int = {
     flushCharBuffer()
     builder.length
+  }
+  override protected def hasCrLf(mark: Int): Boolean = {
+    flushCharBuffer()
+    builder.result().drop(mark).exists(b => b == '\r' || b == '\n')
   }
   override protected def check(mark: Int): Boolean = {
     flushCharBuffer()

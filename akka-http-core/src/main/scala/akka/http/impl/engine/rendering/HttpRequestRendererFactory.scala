@@ -40,6 +40,7 @@ private[http] class HttpRequestRendererFactory(
       r ~~ method ~~ ' '
       val rawRequestUriRendered = headers.exists {
         case `Raw-Request-URI`(rawUri) =>
+          requireNoCrLf(rawUri, "Raw-Request-URI")
           r ~~ rawUri; true
         case _ => false
       }
