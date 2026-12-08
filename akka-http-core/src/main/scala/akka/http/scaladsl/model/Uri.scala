@@ -614,13 +614,18 @@ object Uri {
       def head = '/'
       def startsWithSlash = true
       def isEmpty = false
-      def length: Int = tail.length + 1
-      def charCount: Int = tail.charCount + 1
+      def length: Int = lengthOf(this)
+      def charCount: Int = charCountOf(this)
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment, this)
-      def ++(suffix: Path) = Slash(tail ++ suffix)
-      def reverseAndPrependTo(prefix: Path) = tail.reverseAndPrependTo(Slash(prefix))
-      def startsWith(that: Path): Boolean = that.isEmpty || that.startsWithSlash && tail.startsWith(that.tail)
-      def dropChars(count: Int): Path = if (count < 1) this else tail.dropChars(count - 1)
+      def ++(suffix: Path): Slash = if (suffix.isEmpty) this else Slash(concat(tail, suffix))
+      override def equals(that: Any): Boolean = that match {
+        case p: Path => pathEquals(this, p)
+        case _       => false
+      }
+      override def hashCode: Int = pathHash(this)
+      def reverseAndPrependTo(prefix: Path) = reverseOnto(this, prefix)
+      def startsWith(that: Path): Boolean = startsWithImpl(this, that)
+      def dropChars(count: Int): Path = dropCharsImpl(this, count)
     }
     final case class Segment(head: String, tail: SlashOrEmpty) extends Path {
       if (head.isEmpty) throw new IllegalArgumentException("Path segment must not be empty")
@@ -628,19 +633,90 @@ object Uri {
       def isEmpty = false
       def startsWithSlash = false
       def startsWithSegment = true
-      def length: Int = tail.length + 1
-      def charCount: Int = head.length + tail.charCount
+      def length: Int = lengthOf(this)
+      def charCount: Int = charCountOf(this)
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment + head, tail)
-      def ++(suffix: Path) = head :: (tail ++ suffix)
-      def reverseAndPrependTo(prefix: Path): Path = tail.reverseAndPrependTo(head :: prefix)
-      def startsWith(that: Path): Boolean = that match {
-        case Segment(`head`, t) => tail.startsWith(t)
-        case Segment(h, Empty)  => head.startsWith(h)
-        case x                  => x.isEmpty
+      def ++(suffix: Path) = if (suffix.isEmpty) this else concat(this, suffix)
+      override def equals(that: Any): Boolean = that match {
+        case p: Path => pathEquals(this, p)
+        case _       => false
       }
-      def dropChars(count: Int): Path =
-        if (count < 1) this
-        else if (count >= head.length) tail.dropChars(count - head.length)
+      override def hashCode: Int = pathHash(this)
+      def reverseAndPrependTo(prefix: Path): Path = reverseOnto(this, prefix)
+      def startsWith(that: Path): Boolean = startsWithImpl(this, that)
+      def dropChars(count: Int): Path = dropCharsImpl(this, count)
+    }
+    @tailrec private def lengthOf(path: Path, acc: Int = 0): Int = path match {
+      case Empty            => acc
+      case Slash(tail)      => lengthOf(tail, acc + 1)
+      case Segment(_, tail) => lengthOf(tail, acc + 1)
+    }
+    @tailrec private def charCountOf(path: Path, acc: Int = 0): Int = path match {
+      case Empty               => acc
+      case Slash(tail)         => charCountOf(tail, acc + 1)
+      case Segment(head, tail) => charCountOf(tail, acc + head.length)
+    }
+    @tailrec private def reverseOnto(path: Path, prefix: Path): Path = path match {
+      case Empty               => prefix
+      case Slash(tail)         => reverseOnto(tail, Slash(prefix))
+      case Segment(head, tail) => reverseOnto(tail, head :: prefix)
+    }
+    @tailrec private def pathEquals(a: Path, b: Path): Boolean =
+      (a eq b) || (a match {
+        case Slash(x) =>
+          b match {
+            case Slash(y) => pathEquals(x, y)
+            case _        => false
+          }
+        case Segment(h1, x) =>
+          b match {
+            case Segment(h2, y) => h1 == h2 && pathEquals(x, y)
+            case _              => false
+          }
+        case Empty => false
+      })
+    // Same value as the case class generated hashCode, computed without recursion.
+    private def pathHash(path: Path): Int = {
+      import scala.util.hashing.MurmurHash3.{ finalizeHash, mix, productSeed }
+      val nodes = new Array[Path](lengthOf(path))
+      @tailrec def fill(p: Path, i: Int): Unit = p match {
+        case Empty => ()
+        case Slash(t) =>
+          nodes(i) = p
+          fill(t, i + 1)
+        case Segment(_, t) =>
+          nodes(i) = p
+          fill(t, i + 1)
+      }
+      fill(path, 0)
+      var h = Empty.hashCode
+      var i = nodes.length - 1
+      while (i >= 0) {
+        h = nodes(i) match {
+          case Segment(head, _) => finalizeHash(mix(mix(mix(productSeed, "Segment".hashCode), head.##), h), 2)
+          case _                => finalizeHash(mix(mix(productSeed, "Slash".hashCode), h), 1)
+        }
+        i -= 1
+      }
+      h
+    }
+    private def concat(path: Path, suffix: Path): Path = reverseOnto(reverseOnto(path, Empty), suffix)
+    @tailrec private def startsWithImpl(path: Path, that: Path): Boolean = path match {
+      case Slash(tail) => that.isEmpty || (that.startsWithSlash && startsWithImpl(tail, that.tail))
+      case Segment(head, tail) =>
+        that match {
+          case Segment(`head`, t) => startsWithImpl(tail, t)
+          case Segment(h, Empty)  => head.startsWith(h)
+          case x                  => x.isEmpty
+        }
+      case Empty => that.isEmpty
+    }
+    @tailrec private def dropCharsImpl(path: Path, count: Int): Path = path match {
+      case _ if count < 1 => path
+      case Empty          => path
+      case Slash(tail)    => dropCharsImpl(tail, count - 1)
+      case Segment(head, tail) =>
+        if (count >= head.length) dropCharsImpl(tail, count - head.length)
         else head.substring(count) :: tail
     }
     object ~ {

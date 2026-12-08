@@ -307,6 +307,58 @@ class UriSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "Uri.Path instances with very deep paths" should {
+    val depth = 200000
+    def deepSlashes: Path.SlashOrEmpty = (1 to depth).foldLeft[Path.SlashOrEmpty](Path.Empty)((p, _) => Path.Slash(p))
+    def deepSegments: Path = (1 to depth).foldLeft[Path](Path.Empty)((p, _) => Path.Slash("a" :: p))
+    def inSmallStack[T](body: => T): T = {
+      @volatile var result: Either[Throwable, T] = null
+      val t = new Thread(null, () => result = try Right(body) catch { case e: Throwable => Left(e) }, "small-stack", 512 * 1024)
+      t.start()
+      t.join()
+      result.fold(e => fail(s"Failed in small stack: $e", e), identity)
+    }
+    @scala.annotation.tailrec def count(p: Path, n: Int = 0): Int = if (p.isEmpty) n else count(p.tail, n + 1)
+
+    "support reverse" in inSmallStack { count(deepSegments.reverse) shouldEqual 2 * depth }
+    "support length" in inSmallStack { deepSegments.length shouldEqual 2 * depth }
+    "support charCount" in inSmallStack { deepSegments.charCount shouldEqual 2 * depth }
+    "support ++" in inSmallStack { count(deepSegments ++ deepSegments) shouldEqual 4 * depth }
+    "support ++ merging the last and first segment" in inSmallStack {
+      val joined = ("ab" :: Path.Empty).++("cd" :: Path.Empty)
+      joined.toString shouldEqual "abcd"
+      count(deepSegments ++ ("x" :: Path.Empty)) shouldEqual 2 * depth
+      (deepSegments ++ ("x" :: Path.Empty)).charCount shouldEqual 2 * depth + 1
+    }
+    "support startsWith" in inSmallStack { deepSegments.startsWith(deepSegments) shouldEqual true }
+    "support dropChars" in inSmallStack { count(deepSegments.dropChars(depth)) shouldEqual depth }
+    "support collapseDotSegments" in inSmallStack { count(collapseDotSegments(Path.Slash(Path.Segment(".", deepSlashes)))) shouldEqual depth }
+    "support equals" in inSmallStack {
+      (deepSegments == deepSegments) shouldEqual true
+      (deepSegments == (deepSegments ++ Path("/b"))) shouldEqual false
+      (deepSegments == (Path("/b") ++ deepSegments)) shouldEqual false
+      (Uri.Empty.withPath(deepSegments) == Uri.Empty.withPath(deepSegments)) shouldEqual true
+    }
+    "support hashCode" in inSmallStack {
+      deepSegments.hashCode shouldEqual deepSegments.hashCode
+      deepSegments.hashCode should not equal (deepSegments ++ Path("/b")).hashCode
+      Uri.Empty.withPath(deepSegments).hashCode shouldEqual Uri.Empty.withPath(deepSegments).hashCode
+    }
+    "keep the product hashCode for short paths" in {
+      import scala.util.hashing.MurmurHash3.{ finalizeHash, mix, productSeed }
+      def ref(p: Path): Int = p match {
+        case Path.Empty         => p.hashCode
+        case Path.Slash(t)      => finalizeHash(mix(mix(productSeed, "Slash".hashCode), ref(t)), 1)
+        case Path.Segment(h, t) => finalizeHash(mix(mix(mix(productSeed, "Segment".hashCode), h.##), ref(t)), 2)
+      }
+      Seq("", "/", "abc", "/abc/de//f/", "//a").foreach { s => Path(s).hashCode shouldEqual ref(Path(s)) }
+    }
+    "parse an HTTP/2 :path" in inSmallStack {
+      val (path, _) = Uri.parseHttp2PathPseudoHeader("/." + "/" * depth)
+      count(path) shouldEqual depth
+    }
+  }
+
   "Uri.Query instances" should {
     "be parsed correctly in strict mode" in {
       //#query-strict-definition
