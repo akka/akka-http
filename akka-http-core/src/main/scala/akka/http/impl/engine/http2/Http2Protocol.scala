@@ -363,7 +363,7 @@ private[http] object Http2Protocol {
     All.foreach(f => require(f == byId(f.id), s"ErrorCode $f with id ${f.id} must be found"))
 
     def byId(id: Int): ErrorCode =
-      if (id < All.size) All(id) else Unknown(id)
+      if (id >= 0 && id < All.size) All(id) else Unknown(id) // ids from 0x80000000 on are negative as Int
   }
 
   /**

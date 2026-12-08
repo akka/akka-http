@@ -471,11 +471,28 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
   }
 
-  "The HTTP/2 parser frame size checks" should {
-    def frameHeader(length: Int, tpe: Int, flags: Int = 0, streamId: Int = 0): ByteString =
-      ByteString(length >> 16, length >> 8, length, tpe, flags) ++
-        ByteString(streamId >> 24, streamId >> 16, streamId >> 8, streamId)
+  private def frameHeader(length: Int, tpe: Int, flags: Int = 0, streamId: Int = 0): ByteString =
+    ByteString(length >> 16, length >> 8, length, tpe, flags) ++
+      ByteString(streamId >> 24, streamId >> 16, streamId >> 8, streamId)
 
+  "The HTTP/2 parser error code handling" should {
+    // error codes are unsigned 32 bit, so values from 0x80000000 on are negative as Int
+    val unknownErrorCodes = Seq(14, 0x7fffffff, 0x80000000, 0xffffffff)
+    def intBytes(i: Int) = ByteString(i >> 24, i >> 16, i >> 8, i)
+
+    unknownErrorCodes.foreach { code =>
+      s"keep unknown error code 0x${code.toHexString} of a RST_STREAM frame" in {
+        val events = parseToEvents(Seq(frameHeader(4, tpe = 0x3, streamId = 1) ++ intBytes(code)))
+        events.collect { case RstStreamFrame(1, errorCode) => errorCode.id } shouldEqual Seq(code)
+      }
+      s"keep unknown error code 0x${code.toHexString} of a GOAWAY frame" in {
+        val events = parseToEvents(Seq(frameHeader(8, tpe = 0x7) ++ intBytes(1) ++ intBytes(code)))
+        events.collect { case GoAwayFrame(1, errorCode, _) => errorCode.id } shouldEqual Seq(code)
+      }
+    }
+  }
+
+  "The HTTP/2 parser frame size checks" should {
     // upstream stays open, as it does for a live connection
     def parseFailure(bytes: ByteString, maxFrameSize: Int): Throwable =
       Source.single(bytes).concat(Source.maybe[ByteString])
