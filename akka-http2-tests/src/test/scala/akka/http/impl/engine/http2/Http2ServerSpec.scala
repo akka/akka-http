@@ -491,20 +491,19 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         }
 
         "fail if more data is received than connection window allows" inAssertAllStagesStopped new WaitingForRequestData {
-          ByteString("0" * 100000).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
-          // Frames are limited to 16384 bytes, so the server accepts and acknowledges some data before it detects
-          // the overflow. Connection-level WINDOW_UPDATEs can make the stream-level window run out first.
+          // connection window stays at the initial size, so it overflows before the stream window can
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          ByteString(new Array[Byte](100000)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
+          // stream-level WINDOW_UPDATEs for the accepted frames can arrive before the GOAWAY
           var header = network.expectFrameHeader()
           while (header.frameType == Http2Protocol.FrameType.WINDOW_UPDATE) {
             network.expectBytes(header.payloadLength)
             header = network.expectFrameHeader()
           }
-          val payload = network.expectBytes(header.payloadLength)
-          val errorCode = header.frameType match {
-            case Http2Protocol.FrameType.GOAWAY     => ErrorCode.byId(payload.drop(4).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
-            case Http2Protocol.FrameType.RST_STREAM => ErrorCode.byId(payload.iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
-            case other                              => fail(s"Unexpected $other")
-          }
+          header.frameType shouldEqual Http2Protocol.FrameType.GOAWAY
+          val errorCode = ErrorCode.byId(network.expectBytes(header.payloadLength).drop(4).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
           errorCode shouldEqual ErrorCode.FLOW_CONTROL_ERROR
         }
         "fail if more data is received than stream-level window allows" inAssertAllStagesStopped new WaitingForRequestData {
@@ -513,7 +512,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           entityDataIn.expectUtf8EncodedString("0000")
           network.pollForWindowUpdates(500.millis) // window resize/update triggered
 
-          ByteString("0" * 512001).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))) // more than default `incoming-stream-level-buffer-size = 512kB`
+          ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))) // more than default `incoming-stream-level-buffer-size = 512kB`
           network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
         }
         "fail stream if request entity is not fully pulled when connection dies" inAssertAllStagesStopped new WaitingForRequestData {
@@ -1317,7 +1316,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
     "respect settings" should {
       "initial MAX_FRAME_SIZE" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
-        // we never advertise a SETTINGS_MAX_FRAME_SIZE above the initial one, so a larger frame is a connection error
+        // no SETTINGS_MAX_FRAME_SIZE above the initial one is advertised, so a larger frame is a connection error
         network.sendFrame(FrameType.DATA, ByteFlag.Zero, 1, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize + 1)))
 
         val (_, error) = network.expectGOAWAY()

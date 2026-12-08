@@ -171,7 +171,7 @@ private[http] object Http2Blueprint {
       Flow[ByteString]
     )
 
-  // Both framing flows limit incoming frames to the initial SETTINGS_MAX_FRAME_SIZE because we never advertise a larger one
+  // Incoming frames are limited to the initial SETTINGS_MAX_FRAME_SIZE because no larger value is advertised
   def framing(http2ServerSettings: Http2ServerSettings, log: LoggingAdapter): BidiFlow[FrameEvent, ByteString, ByteString, FrameEvent, NotUsed] =
     BidiFlow.fromFlows(
       Flow[FrameEvent].map(FrameRenderer.render),

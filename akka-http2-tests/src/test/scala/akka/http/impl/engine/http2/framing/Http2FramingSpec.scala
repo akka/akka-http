@@ -507,6 +507,9 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
       shouldFailWithFrameSizeError(frameHeader(0, tpe = 0x8))
       shouldFailWithFrameSizeError(frameHeader(3, tpe = 0x8) ++ ByteString(0, 0, 0))
     }
+    "reject a WINDOW_UPDATE with a payload longer than 4 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(5, tpe = 0x8) ++ ByteString(0, 0, 0, 1, 0))
+    }
     "reject a GOAWAY with a payload shorter than 8 bytes" in {
       shouldFailWithFrameSizeError(frameHeader(7, tpe = 0x7) ++ ByteString(0, 0, 0, 0, 0, 0, 0))
     }

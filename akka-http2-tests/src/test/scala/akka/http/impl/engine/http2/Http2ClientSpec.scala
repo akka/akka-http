@@ -127,6 +127,16 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         // TODO we'd expect an error response here I think? We don't get any reply though...
       }
 
+      "GOAWAY when the response has a frame larger than the max frame size" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(HttpRequest(uri = "http://www.example.com/"))
+        network.expect[HeadersFrame]()
+
+        network.sendFrame(FrameType.DATA, ByteFlag.Zero, 1, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize + 1)))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.FRAME_SIZE_ERROR)
+      }
+
       "GOAWAY when the response to a second request on different stream has an invalid headers frame" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         requestResponseRoundtrip(
           streamId = 1,
