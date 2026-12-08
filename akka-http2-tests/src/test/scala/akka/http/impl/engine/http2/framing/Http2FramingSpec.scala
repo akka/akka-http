@@ -471,6 +471,77 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
   }
 
+  private def frameHeader(length: Int, tpe: Int, flags: Int = 0, streamId: Int = 0): ByteString =
+    ByteString(length >> 16, length >> 8, length, tpe, flags) ++
+      ByteString(streamId >> 24, streamId >> 16, streamId >> 8, streamId)
+
+  "The HTTP/2 parser error code handling" should {
+    // error codes are unsigned 32 bit, so values from 0x80000000 on are negative as Int
+    val unknownErrorCodes = Seq(14, 0x7fffffff, 0x80000000, 0xffffffff)
+    def intBytes(i: Int) = ByteString(i >> 24, i >> 16, i >> 8, i)
+
+    unknownErrorCodes.foreach { code =>
+      s"keep unknown error code 0x${code.toHexString} of a RST_STREAM frame" in {
+        val events = parseToEvents(Seq(frameHeader(4, tpe = 0x3, streamId = 1) ++ intBytes(code)))
+        events.collect { case RstStreamFrame(1, errorCode) => errorCode.id } shouldEqual Seq(code)
+      }
+      s"keep unknown error code 0x${code.toHexString} of a GOAWAY frame" in {
+        val events = parseToEvents(Seq(frameHeader(8, tpe = 0x7) ++ intBytes(1) ++ intBytes(code)))
+        events.collect { case GoAwayFrame(1, errorCode, _) => errorCode.id } shouldEqual Seq(code)
+      }
+    }
+  }
+
+  "The HTTP/2 parser frame size checks" should {
+    // upstream stays open, as it does for a live connection
+    def parseFailure(bytes: ByteString, maxFrameSize: Int): Throwable =
+      Source.single(bytes).concat(Source.maybe[ByteString])
+        .via(new Http2FrameParsing(shouldReadPreface = false, maxFrameSize, Logging(system, classOf[Http2FramingSpec])))
+        .runWith(Sink.seq).failed.awaitResult(3.seconds.dilated)
+
+    def shouldFailWithFrameSizeError(bytes: ByteString, maxFrameSize: Int = Http2Protocol.InitialMaxFrameSize) =
+      parseFailure(bytes, maxFrameSize) should matchPattern {
+        case e: Http2Compliance.Http2ProtocolException if e.errorCode == ErrorCode.FRAME_SIZE_ERROR =>
+      }
+
+    "reject a frame larger than the advertised max frame size without waiting for the payload" in {
+      shouldFailWithFrameSizeError(frameHeader(Http2Protocol.InitialMaxFrameSize + 1, tpe = 0x4))
+    }
+    "use the configured max frame size" in {
+      shouldFailWithFrameSizeError(frameHeader(101, tpe = 0x4), maxFrameSize = 100)
+    }
+    "accept a frame of exactly the max frame size" in {
+      val payload = ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize))
+      val events = Source.single(frameHeader(payload.length, tpe = 0x0, streamId = 1) ++ payload)
+        .via(new Http2FrameParsing(shouldReadPreface = false, Http2Protocol.InitialMaxFrameSize, Logging(system, classOf[Http2FramingSpec])))
+        .runWith(Sink.seq).awaitResult(3.seconds.dilated)
+      events should have size 1
+    }
+    "reject an unknown frame type larger than the max frame size" in {
+      shouldFailWithFrameSizeError(frameHeader(Http2Protocol.InitialMaxFrameSize + 1, tpe = 0xee))
+    }
+    "reject a WINDOW_UPDATE with a payload shorter than 4 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(0, tpe = 0x8))
+      shouldFailWithFrameSizeError(frameHeader(3, tpe = 0x8) ++ ByteString(0, 0, 0))
+    }
+    "reject a WINDOW_UPDATE with a payload longer than 4 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(5, tpe = 0x8) ++ ByteString(0, 0, 0, 1, 0))
+    }
+    "reject a GOAWAY with a payload shorter than 8 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(7, tpe = 0x7) ++ ByteString(0, 0, 0, 0, 0, 0, 0))
+    }
+    "reject a PADDED DATA or HEADERS frame without payload" in {
+      shouldFailWithFrameSizeError(frameHeader(0, tpe = 0x0, flags = 0x8, streamId = 1))
+      shouldFailWithFrameSizeError(frameHeader(0, tpe = 0x1, flags = 0x8, streamId = 1))
+    }
+    "reject a HEADERS frame with PRIORITY flag and payload shorter than 5 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(4, tpe = 0x1, flags = 0x20, streamId = 1) ++ ByteString(0, 0, 0, 0))
+    }
+    "reject a PUSH_PROMISE with a payload shorter than 4 bytes" in {
+      shouldFailWithFrameSizeError(frameHeader(3, tpe = 0x5, streamId = 1) ++ ByteString(0, 0, 0))
+    }
+  }
+
   private def parseTo(events: FrameEvent*): Matcher[ByteString] =
     parseMultipleTo(events: _*).compose(Seq(_)) // TODO: try random chunkings
 
@@ -494,7 +565,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
 
   private def parseToEvents(bytes: Seq[ByteString]): immutable.Seq[FrameEvent] =
-    Source(bytes.toVector).via(new Http2FrameParsing(shouldReadPreface = false, Logging(system, classOf[Http2FramingSpec]))).runWith(Sink.seq)
+    Source(bytes.toVector).via(new Http2FrameParsing(shouldReadPreface = false, Http2Protocol.InitialMaxFrameSize, Logging(system, classOf[Http2FramingSpec]))).runWith(Sink.seq)
       .awaitResult(1.second.dilated)
   private def renderToByteString(events: immutable.Seq[FrameEvent]): ByteString =
     Source(events).map(FrameRenderer.render).runFold(ByteString.empty)(_ ++ _)

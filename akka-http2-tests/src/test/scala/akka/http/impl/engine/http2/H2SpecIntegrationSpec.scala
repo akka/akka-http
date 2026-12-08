@@ -90,7 +90,6 @@ class H2SpecIntegrationSpec extends AkkaSpec(
 
     /** Cases that are known to fail, but we haven't triaged yet */
     val pendingTestCases = Seq(
-      "4.2",
       "5.1",
       "5.1.1",
       "5.1.2",
@@ -98,7 +97,6 @@ class H2SpecIntegrationSpec extends AkkaSpec(
       "6.1",
       "6.5",
       "6.5.2",
-      "6.9",
       "6.9.1",
       "8.1",
       "8.1.2",

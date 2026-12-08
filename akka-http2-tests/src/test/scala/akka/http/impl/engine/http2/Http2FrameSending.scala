@@ -21,8 +21,14 @@ private[http2] trait Http2FrameSending {
     sendBytes(FrameRenderer.renderFrame(frameType, flags, streamId, payload))
 
   /** Can be overridden to also update windows */
-  def sendDATA(streamId: Int, endStream: Boolean, data: ByteString): Unit =
-    sendFrame(FrameType.DATA, Flags.END_STREAM.ifSet(endStream), streamId, data)
+  def sendDATA(streamId: Int, endStream: Boolean, data: ByteString): Unit = {
+    // frames above the advertised SETTINGS_MAX_FRAME_SIZE are rejected
+    val chunks = data.grouped(Http2Protocol.InitialMaxFrameSize).toVector
+    if (chunks.size <= 1) sendFrame(FrameType.DATA, Flags.END_STREAM.ifSet(endStream), streamId, data)
+    else chunks.zipWithIndex.foreach {
+      case (chunk, idx) => sendFrame(FrameType.DATA, Flags.END_STREAM.ifSet(endStream && idx == chunks.size - 1), streamId, chunk)
+    }
+  }
 
   def sendSETTING(identifier: SettingIdentifier, value: Int): Unit =
     sendFrame(SettingsFrame(Setting(identifier, value) :: Nil))
