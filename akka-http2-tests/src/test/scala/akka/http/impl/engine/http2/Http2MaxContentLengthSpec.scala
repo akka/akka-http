@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Lightbend Inc. <https://akka.io>
+ * Copyright (C) 2025 Lightbend Inc. <https://akka.io>
  */
 
 package akka.http.impl.engine.http2
