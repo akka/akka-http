@@ -115,7 +115,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     catch { case NotEnoughDataException => continue(input, offset)(startNewMessage) }
   }
 
-  // Trampolines when more input follows, so many messages in one buffer don't grow the stack.
+  // Trampolines when more input follows, so many messages in one buffer do not grow the stack.
   protected final def startNextMessage(input: ByteString, offset: Int): StateResult =
     if (offset < input.length) Trampoline(_ => startNewMessage(input, offset))
     else startNewMessage(input, offset)

@@ -32,6 +32,7 @@ import akka.testkit._
 
 abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpecWithMaterializer(
   """
+     akka.jvm-exit-on-fatal-error = off
      akka.http.parsing.max-response-reason-length = 21
   """
 ) {
@@ -105,9 +106,9 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
 
       // identical bytes in both newline modes, so register once
       if (mode == "CRLF")
-        "don't overflow the stack for large buffers of 100 Continue responses" in new Test {
+        "not overflow the stack for large buffers of 100 Continue responses" in new Test {
           val numResponses = 20000
-          val input = "HTTP/1.1 100 Continue\r\n\r\n" * numResponses + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+          val input = "HTTP/1.1 100 Continue\r\n\r\n".repeat(numResponses) + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 
           val responses = collectBlocking(rawParse(GET, input))
           responses.size shouldEqual 1

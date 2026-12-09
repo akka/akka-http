@@ -166,7 +166,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
           emitResponseStart(emptyEntity(cth))
           setCompletionHandling(HttpMessageParser.CompletionOk)
           emit(MessageEnd)
-          startNextMessage(input, bodyStart)
+          startNewMessage(input, bodyStart)
       }
 
     if (statusCode.allowsEntity) {
@@ -178,7 +178,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
             }
             setCompletionHandling(HttpMessageParser.CompletionOk)
             emit(MessageEnd)
-            startNextMessage(input, bodyStart)
+            startNewMessage(input, bodyStart)
           case _ => finishEmptyResponse()
         }
         case HttpMethods.CONNECT =>
@@ -193,7 +193,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
                   emitResponseStart(strictEntity(cth, input, bodyStart, cl))
                   setCompletionHandling(HttpMessageParser.CompletionOk)
                   emit(MessageEnd)
-                  startNextMessage(input, bodyStart + cl)
+                  startNewMessage(input, bodyStart + cl)
                 } else {
                   emitResponseStart(defaultEntity(cth, contentLength))
                   parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)
