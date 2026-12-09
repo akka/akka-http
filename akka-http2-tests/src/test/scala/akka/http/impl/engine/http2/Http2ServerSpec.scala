@@ -1478,6 +1478,66 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         errorCode should ===(ErrorCode.ENHANCE_YOUR_CALM)
       }
 
+      "accept a :path of exactly max-uri-length characters" in new TestSetup with RequestResponseProbes {
+        val path = "/" + "a".repeat(maxUriLength - 1)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders(path)))
+
+        user.expectRequest().uri.path.toString should ===(path)
+      }
+
+      "respond with 414 to a :path longer than max-uri-length and keep the connection" in new TestSetup with RequestResponseProbes {
+        val path = "/" + "a".repeat(maxUriLength)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders(path)))
+
+        user.requestIn.request(1) // rejected requests are only processed with downstream demand
+        val pairs = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = false).toMap
+        pairs should contain(":status" -> "414")
+        network.expectDATA(1, endStream = true, ByteString(s"URI length exceeds the configured limit of $maxUriLength characters"))
+
+        network.sendHEADERS(3, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders("/ok")))
+        user.expectRequest().uri.path.toString should ===("/ok")
+      }
+
+      "respond with 414 to a rejected :path again when it is referenced from the HPACK dynamic table" in new TestSetup with RequestResponseProbes {
+        val path = "/" + "a".repeat(maxUriLength + 1000)
+        def expect414(streamId: Int): Unit = {
+          val pairs = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap
+          pairs should contain(":status" -> "414")
+          network.expectDATA(streamId, endStream = true, ByteString(s"URI length exceeds the configured limit of $maxUriLength characters"))
+        }
+        user.requestIn.request(2) // rejected requests are only processed with downstream demand
+
+        val first = network.encodeHeaderPairs(requestPseudoHeaders(path))
+        network.sendHEADERS(1, endStream = true, endHeaders = true, first)
+        expect414(1)
+
+        val second = network.encodeHeaderPairs(requestPseudoHeaders(path))
+        second.length should be < 100 // :path is sent as an index into the dynamic table
+        network.sendHEADERS(3, endStream = true, endHeaders = true, second)
+        expect414(3)
+
+        network.sendHEADERS(5, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders("/ok")))
+        user.expectRequest().uri.path.toString should ===("/ok")
+      }
+
+      "respond with 414 to a :path longer than max-uri-length split over HEADERS and CONTINUATION frames" in new TestSetup with RequestResponseProbes {
+        val path = "/" + "a".repeat(maxUriLength + 1000)
+        val block = network.encodeHeaderPairs(requestPseudoHeaders(path))
+        block.length should be < settings.http2Settings.maxHeaderBlockSize
+        user.requestIn.request(1)
+
+        network.sendHEADERS(1, endStream = true, endHeaders = false, block.take(100))
+        network.sendCONTINUATION(1, endHeaders = false, block.slice(100, 700))
+        network.sendCONTINUATION(1, endHeaders = true, block.drop(700))
+
+        val pairs = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = false).toMap
+        pairs should contain(":status" -> "414")
+        network.expectDATA(1, endStream = true, ByteString(s"URI length exceeds the configured limit of $maxUriLength characters"))
+
+        network.sendHEADERS(3, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders("/ok")))
+        user.expectRequest().uri.path.toString should ===("/ok")
+      }
+
       "advertise max-header-list-size to the peer" in new TestSetupWithoutHandshake with RequestResponseProbes {
         override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxHeaderListSize(4711))
 
@@ -1966,6 +2026,8 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
     def handlerFlow: Flow[HttpRequest, HttpResponse, NotUsed]
 
+    def maxUriLength: Int = settings.parserSettings.maxUriLength
+
     // hook to modify server, for example add attributes
     def modifyServer(server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) = server
 
@@ -1985,6 +2047,9 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
     val network = new NetworkSide(fromNet, toNet, framesOut) with Http2FrameHpackSupport
   }
+
+  def requestPseudoHeaders(path: String): Seq[(String, String)] =
+    Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path)
 
   class NetworkSide(val fromNet: Probe[ByteString], val toNet: ByteStringSinkProbe, val framesOut: Http2FrameProbe) extends WindowTracking {
     override def frameProbeDelegate = framesOut

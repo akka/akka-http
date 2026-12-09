@@ -29,7 +29,14 @@ private[http2] object RequestParsing {
 
   sealed trait ParseRequestResult
   final case class OkRequest(request: HttpRequest) extends ParseRequestResult
-  final case class BadRequest(info: ErrorInfo, streamId: Int) extends ParseRequestResult
+  final case class BadRequest(info: ErrorInfo, streamId: Int, status: StatusCode) extends ParseRequestResult
+
+  private[http2] class UriTooLongException(info: ErrorInfo) extends ParsingException(info)
+
+  private def statusFor(ex: ParsingException): StatusCode = ex match {
+    case _: UriTooLongException => StatusCodes.UriTooLong
+    case _                      => StatusCodes.BadRequest
+  }
 
   @nowarn("msg=use remote-address-attribute instead")
   def parseRequest(httpHeaderParser: HttpHeaderParser, serverSettings: ServerSettings, streamAttributes: Attributes): Http2SubStream => ParseRequestResult = {
@@ -178,9 +185,9 @@ private[http2] object RequestParsing {
 
       try {
         subStream.initialHeaders.headerParseErrorDetails match {
-          case Some(details) =>
+          case Some(error) =>
             // header errors already found in decompression
-            BadRequest(details, subStream.streamId)
+            BadRequest(error.info, subStream.streamId, statusFor(error))
           case None =>
             val incomingHeaders = subStream.initialHeaders.keyValuePairs.toIndexedSeq
             if (incomingHeaders.size > serverSettings.parserSettings.maxHeaderCount)
@@ -188,7 +195,7 @@ private[http2] object RequestParsing {
             else OkRequest(rec(incomingHeaders, 0))
         }
       } catch {
-        case bre: ParsingException => BadRequest(bre.info, subStream.streamId)
+        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, statusFor(bre))
       }
     }
   }
@@ -229,6 +236,9 @@ private[http2] object RequestParsing {
 
   private[http2] def parseError(summary: String, headerName: String): Nothing =
     throw new ParsingException(ErrorInfo(s"Malformed request: $summary").withErrorHeaderName(headerName)) with NoStackTrace
+
+  private[http2] def uriTooLong(maxUriLength: Int): Nothing =
+    throw new UriTooLongException(ErrorInfo(s"URI length exceeds the configured limit of $maxUriLength characters")) with NoStackTrace
 
   private def parseError(summary: String): Nothing =
     throw new ParsingException(ErrorInfo(s"Malformed request: $summary")) with NoStackTrace

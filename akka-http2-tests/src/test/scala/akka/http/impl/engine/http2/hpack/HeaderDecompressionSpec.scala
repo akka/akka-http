@@ -43,7 +43,7 @@ class HeaderDecompressionSpec extends AkkaSpecWithMaterializer {
 
       val Seq(first, second) = decompress(ServerSettings(system), rejected, accepted)
 
-      first.headerParseErrorDetails.map(_.summary) shouldBe
+      first.headerParseErrorDetails.map(_.info.summary) shouldBe
         Some("Malformed request: Header 'Connection' must not be used with HTTP/2")
 
       second.headerParseErrorDetails shouldBe empty
@@ -63,7 +63,7 @@ class HeaderDecompressionSpec extends AkkaSpecWithMaterializer {
 
       val Seq(first, second) = decompress(ServerSettings(system), rejected, accepted)
 
-      first.headerParseErrorDetails.map(_.summary) shouldBe
+      first.headerParseErrorDetails.map(_.info.summary) shouldBe
         Some("Malformed request: Header 'Connection' must not be used with HTTP/2")
 
       // the dynamic table still reflects every header of the rejected block, including the ones after
@@ -87,7 +87,7 @@ class HeaderDecompressionSpec extends AkkaSpecWithMaterializer {
 
       val Seq(first, second) = decompress(settings, rejected, accepted)
 
-      first.headerParseErrorDetails.map(_.summary) shouldBe Some("Malformed request: Header 'Connection' must not be used with HTTP/2")
+      first.headerParseErrorDetails.map(_.info.summary) shouldBe Some("Malformed request: Header 'Connection' must not be used with HTTP/2")
       second.headerParseErrorDetails shouldBe empty
       second.keyValuePairs.collectFirst { case (":path", (path, _)) => path.toString } shouldBe Some("/two")
     }

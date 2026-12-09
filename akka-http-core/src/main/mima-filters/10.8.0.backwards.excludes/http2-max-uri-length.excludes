@@ -1,0 +1,7 @@
+# internal api, the HTTP/2 :path length check reports a status together with the parse error
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.FrameEvent#ParsedHeadersFrame.*")
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.FrameEvent#ParsedHeadersFrame$.*")
+ProblemFilters.exclude[DirectMissingMethodProblem]("akka.http.impl.engine.http2.RequestParsing#BadRequest.*")
+ProblemFilters.exclude[DirectMissingMethodProblem]("akka.http.impl.engine.http2.RequestParsing#BadRequest$.*")
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.RequestParsing#BadRequest.unapply")
+ProblemFilters.exclude[MissingTypesProblem]("akka.http.impl.engine.http2.RequestParsing$BadRequest$")
