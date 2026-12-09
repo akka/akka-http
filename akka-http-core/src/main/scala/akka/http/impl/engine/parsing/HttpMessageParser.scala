@@ -315,12 +315,17 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     case _ => throw new IllegalArgumentException("Unexpected output") // compiler completeness check pleaser
   }
 
+  private final val maxCompactedLeftover = 65536
+
   protected final def continue(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult = {
     state =
       math.signum(offset - input.length) match {
         case -1 =>
           val remaining = input.drop(offset)
-          more => next(remaining ++ more, 0)
+          // Leftovers up to maxCompactedLeftover stay flat so appending small pieces builds no long ByteString chain.
+          // Larger buffered data (a chunk body) is not copied on every arrival.
+          val buffered = if (remaining.length <= maxCompactedLeftover) remaining.compact else remaining
+          more => next(buffered ++ more, 0)
         case 0 => next(_, 0)
         case 1 => throw new IllegalStateException
       }
