@@ -1,0 +1,4 @@
+# internal api, the HTTP/2 stream state machine tracks the declared content-length
+ProblemFilters.exclude[DirectMissingMethodProblem]("akka.http.impl.engine.http2.Http2StreamHandling#*")
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.Http2StreamHandling#*")
+ProblemFilters.exclude[MissingTypesProblem]("akka.http.impl.engine.http2.Http2StreamHandling$*")

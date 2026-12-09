@@ -91,3 +91,9 @@ The settings `illegal-response-header-name-processing-mode` and `illegal-respons
 The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
 
 A non-numeric `content-length` or `:status` previously failed the connection with an `INTERNAL_ERROR`.
+
+## HTTP/2 content-length checks
+
+Since Akka HTTP 10.8.1, an HTTP/2 request or response with a `content-length` header must carry exactly that many bytes of DATA, as RFC 9113 section 8.1.1 requires. The padding of DATA frames is not counted.
+A message where the length differs, for example `content-length: 0` followed by DATA, is malformed. Akka HTTP then resets the stream with `PROTOCOL_ERROR` and fails the entity stream with an exception. This applies on the server for requests and on the client for responses.
+The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `304` responses, or to messages without a `content-length` header.

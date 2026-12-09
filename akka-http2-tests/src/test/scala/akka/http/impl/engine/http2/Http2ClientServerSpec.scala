@@ -182,6 +182,23 @@ class Http2ClientServerSpec extends AkkaSpecWithMaterializer(
       ok.attribute(requestIdAttr).get.id shouldBe "good"
       Unmarshal(ok.entity).to[String].futureValue shouldBe "pong"
     }
+
+    "fail the response entity if less data than the content-length arrives" in new TestSetup {
+      sendClientRequest(HttpRequest())
+      expectServerRequest().sendResponse(HttpResponse(entity = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 10, Source.single(ByteString("abc")))))
+
+      val response = expectClientResponse()
+      response.entity.dataBytes.runWith(Sink.ignore).failed.futureValue.getMessage should include("content-length")
+    }
+
+    "accept a response to a HEAD request that has a content-length" in new TestSetup {
+      sendClientRequest(HttpRequest(HttpMethods.HEAD))
+      expectServerRequest().sendResponse(HttpResponse(entity = "pong"))
+
+      val response = expectClientResponse()
+      response.status should be(StatusCodes.OK)
+      response.entity.dataBytes.runWith(Sink.ignore).futureValue
+    }
   }
 
   case class ServerRequest(request: HttpRequest, promise: Promise[HttpResponse]) {

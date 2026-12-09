@@ -112,15 +112,37 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       multiplexer.pushControlFrame(stream.initialHeaders)
 
       if (stream.initialHeaders.endStream) {
-        updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes), "handleOutgoingCreatedAndFinished")
+        updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreatedAndFinished")
       } else {
         val outStream = OutStream(stream)
-        updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes), "handleOutgoingCreated")
+        updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreated")
       }
     } else
       // stream was cancelled by peer before our response was ready
       stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
 
+  }
+
+  private def isHeadRequest(stream: Http2SubStream): Boolean =
+    !isServer && stream.initialHeaders.keyValuePairs.exists { case (":method", "HEAD") => true; case _ => false }
+
+  /**
+   * The content-length that the received DATA has to add up to (RFC 9113 section 8.1.1), or -1 if it is not checked.
+   * Not checked for responses that have no body, where content-length describes the body that would have been sent.
+   */
+  private def declaredContentLength(headers: ParsedHeadersFrame, headResponse: Boolean): Long = {
+    val lengths = headers.keyValuePairs.collect { case ("content-length", value: String) => value }
+    def noBody = headResponse || headers.keyValuePairs.exists {
+      case (":status", status: String) => status.startsWith("1") || status == "204" || status == "304"
+      case _                           => false
+    }
+    if (lengths.size != 1 || (!isServer && noBody)) -1L
+    else lengths.head.toLongOption.filter(_ >= 0).getOrElse(-1L)
+  }
+
+  private def resetMalformed(streamId: Int): StreamState = {
+    multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+    Closed
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
@@ -243,12 +265,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def stateName: String = productPrefix
 
     /** Called when we receive a user-created stream (that is open for more data) */
-    def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _]): StreamState = {
+    def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = {
       warning(s"handleOutgoingCreated received unexpectedly in state $stateName. This indicates a bug in Akka HTTP, please report it to the issue tracker.")
       this
     }
     /** Called when we receive a user-created stream that is already closed */
-    def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _]): StreamState = {
+    def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = {
       warning(s"handleOutgoingCreatedAndFinished received unexpectedly in state $stateName. This indicates a bug in Akka HTTP, please report it to the issue tracker.")
       this
     }
@@ -271,16 +293,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       event:                 StreamFrameEvent,
       nextStateEmpty:        StreamState,
       nextStateStream:       IncomingStreamBuffer => StreamState,
-      correlationAttributes: Map[AttributeKey[_], _]             = Map.empty): StreamState =
+      correlationAttributes: Map[AttributeKey[_], _]             = Map.empty,
+      headRequest:           Boolean                             = false): StreamState =
       event match {
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
+          val declaredLength = declaredContentLength(frame, headRequest)
           if (endStream) {
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
-            nextStateEmpty
+            if (declaredLength > 0) resetMalformed(streamId)
+            else {
+              dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+              nextStateEmpty
+            }
           } else if (settings.minCollectStrictEntitySize > 0)
-            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
+            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
           else
-            dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream)
+            dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream, declaredLength)
 
         case x => receivedUnexpectedFrame(x)
       }
@@ -290,9 +317,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       headers:               ParsedHeadersFrame,
       initialData:           ByteString,
       correlationAttributes: Map[AttributeKey[_], _],
-      nextStateStream:       IncomingStreamBuffer => StreamState): StreamState = {
+      nextStateStream:       IncomingStreamBuffer => StreamState,
+      declaredLength:        Long): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource)
+      val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength)
       if (initialData.nonEmpty) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData)) // fabricate frame
       dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
       nextStateStream(buffer)
@@ -315,25 +343,29 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       } else
         expectIncomingStream(event, HalfClosedRemoteWaitingForOutgoingStream(0), OpenReceivingDataFirst(_, 0))
 
-    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _]): StreamState = OpenSendingData(outStream, correlationAttributes)
-    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _]): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
+    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = OpenSendingData(outStream, correlationAttributes, headRequest)
+    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes, headRequest)
   }
   /** Special state that allows collecting some incoming data before dispatching it either as strict or streamed entity */
   case class CollectingIncomingData(
     headers:               ParsedHeadersFrame,
     correlationAttributes: Map[AttributeKey[_], _],
     collectedData:         ByteString,
-    extraInitialWindow:    Int) extends ReceivingData {
+    extraInitialWindow:    Int,
+    declaredLength:        Long) extends ReceivingData {
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
 
-      if (dataFrame.endStream) {
+      if (declaredLength >= 0 && (newData.length > declaredLength || (dataFrame.endStream && newData.length != declaredLength))) {
+        totalBufferedData -= newData.length
+        resetMalformed(dataFrame.streamId)
+      } else if (dataFrame.endStream) {
         totalBufferedData -= newData.length
         dispatchSubstream(headers, Left(newData), correlationAttributes)
         HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
       } else if (newData.length >= settings.minCollectStrictEntitySize)
-        dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow))
+        dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
       else
         copy(collectedData = newData)
     }
@@ -348,7 +380,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {} // nothing to do here
   }
   case class OpenReceivingDataFirst(buffer: IncomingStreamBuffer, extraInitialWindow: Int = 0) extends ReceivingDataWithBuffer(HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)) {
-    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _]): StreamState =
+    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState =
       if (outStream.increaseWindow(extraInitialWindow)) Open(buffer, outStream)
       else {
         outStream.cancelStream()
@@ -356,7 +388,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
         Closed
       }
-    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _]): StreamState = HalfClosedLocal(buffer)
+    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = HalfClosedLocal(buffer)
     override def handleOutgoingEnded(): StreamState = Closed
 
     override def incrementWindow(delta: Int): StreamState =
@@ -409,10 +441,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  case class OpenSendingData(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _]) extends StreamState with Sending {
+  case class OpenSendingData(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean) extends StreamState with Sending {
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: ParsedHeadersFrame =>
-        expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes)
+        expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes, headRequest)
       case w: WindowUpdateFrame =>
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
@@ -423,15 +455,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         receivedUnexpectedFrame(event)
     }
 
-    override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
+    override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes, headRequest)
   }
-  case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[_], _]) extends StreamState {
+  case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean) extends StreamState {
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
       case _ =>
-        expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes)
+        expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes, headRequest)
     }
   }
   sealed abstract class ReceivingData extends StreamState { self: Product =>
@@ -483,6 +515,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       afterBufferEvent
     }
 
+    protected def cancelOutgoing(): Unit = ()
+
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = buffer.onRstStreamFrame(rstStreamFrame)
 
     override def incomingStreamPulled(): StreamState = {
@@ -497,7 +531,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     def incrementWindow(delta: Int): StreamState
 
-    def afterBufferEvent: StreamState = if (buffer.isDone) afterEndStreamReceived else this
+    def afterBufferEvent: StreamState =
+      if (buffer.contentLengthMismatch) {
+        cancelOutgoing()
+        resetMalformed(buffer.streamId)
+      } else if (buffer.isDone) afterEndStreamReceived
+      else this
   }
 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
@@ -508,6 +547,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       super.onRstStreamFrame(rstStreamFrame)
       outStream.cancelStream()
     }
+    override protected def cancelOutgoing(): Unit = outStream.cancelStream()
     override def incrementWindow(delta: Int): StreamState =
       if (outStream.increaseWindow(delta)) this
       else {
@@ -536,14 +576,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _ => receivedUnexpectedFrame(event)
     }
 
-    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _]): StreamState =
+    override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState =
       if (outStream.increaseWindow(extraInitialWindow)) HalfClosedRemoteSendingData(outStream)
       else {
         outStream.cancelStream()
         multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
         Closed
       }
-    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _]): StreamState = Closed
+    override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = Closed
   }
   /**
    * They have closed the incoming stream, but the outgoing stream is still going.
@@ -579,8 +619,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
+  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any], declaredLength: Long) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
+    private var receivedLength: Long = 0
+    private var _contentLengthMismatch = false
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
@@ -600,6 +642,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     def isDone: Boolean = outlet.isClosed
 
+    /** True after DATA did not add up to the declared content-length, the entity stream has been failed then. */
+    def contentLengthMismatch: Boolean = _contentLengthMismatch
+
     def onDataFrame(data: DataFrame): Unit =
       if (wasClosed) {
         shutdown()
@@ -613,12 +658,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
           // also close response delivery if that has already started
           multiplexer.closeStream(streamId)
+        } else if (declaredLength >= 0 && exceedsOrMissesDeclaredLength(data)) {
+          totalBufferedData -= buffer.length + data.payload.length // the frame was already counted
+          buffer = ByteString.empty
+          trailingHeaders = None
+          wasClosed = true
+          _contentLengthMismatch = true
+          val comparison = if (receivedLength > declaredLength) "more than" else s"only $receivedLength bytes, fewer than"
+          if (!outlet.isClosed)
+            outlet.fail(new IllegalStateException(s"Received $comparison the content-length of $declaredLength bytes declared for stream [$streamId]") with NoStackTrace)
         } else {
           buffer ++= data.payload
           debug(s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
           dispatchNextChunk()
         }
       }
+    private def exceedsOrMissesDeclaredLength(data: DataFrame): Boolean = {
+      receivedLength += data.payload.length
+      receivedLength > declaredLength || (data.endStream && receivedLength != declaredLength)
+    }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
       try trailingHeaders = wrapTrailingHeaders(headers)
       catch { case NonFatal(ex) => trailerFailure = ex } // the entity fails once buffered data is consumed

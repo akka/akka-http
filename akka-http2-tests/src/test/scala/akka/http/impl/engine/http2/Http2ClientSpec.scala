@@ -554,6 +554,86 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendDATA(TheStreamId, endStream = false, ByteString("ijklmnop"))
         entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
       }
+      abstract class WaitingForResponseWithContentLength(contentLength: Long, request: HttpRequest = Get("/")) extends TestSetup with NetProbes {
+        user.emitRequest(request)
+        val TheStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", contentLength.toString)))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+
+        def expectResetSkippingWindowUpdates(): Unit = {
+          var header = network.expectFrameHeader()
+          while (header.frameType == FrameType.WINDOW_UPDATE) {
+            network.expectBytes(header.payloadLength)
+            header = network.expectFrameHeader()
+          }
+          header.frameType shouldEqual FrameType.RST_STREAM
+          ErrorCode.byId(network.expectBytes(header.payloadLength).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN)) shouldEqual ErrorCode.PROTOCOL_ERROR
+        }
+      }
+      "reset the stream if less data than the content-length is received" inAssertAllStagesStopped new WaitingForResponseWithContentLength(5) {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abc"))
+        network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+        entityDataIn.expectError().getMessage should include("content-length")
+      }
+      "reset the stream if more data than the content-length is received" inAssertAllStagesStopped new WaitingForResponseWithContentLength(3) {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcde"))
+        network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+        entityDataIn.expectError().getMessage should include("content-length")
+      }
+      "reset the stream as soon as the data exceeds the content-length" inAssertAllStagesStopped new WaitingForResponseWithContentLength(3) {
+        network.sendDATA(TheStreamId, endStream = false, ByteString("ab"))
+        network.sendDATA(TheStreamId, endStream = false, ByteString("cd"))
+        expectResetSkippingWindowUpdates()
+      }
+      "reset the stream if content-length is 0 but DATA is received" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "0")))
+        user.expectResponse()
+        network.sendDATA(streamId, endStream = true, ByteString("a"))
+        network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
+      }
+      "reset the stream if content-length is positive but the response has no body" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5")))
+        network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectNoMessage(100.millis)
+      }
+      "accept data matching the content-length" inAssertAllStagesStopped new WaitingForResponseWithContentLength(5) {
+        network.sendDATA(TheStreamId, endStream = false, ByteString("ab"))
+        network.sendDATA(TheStreamId, endStream = true, ByteString("cde"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        entityDataIn.expectBytes(ByteString("cde"))
+        entityDataIn.expectComplete()
+      }
+      "accept padded data matching the content-length without counting the padding" inAssertAllStagesStopped new WaitingForResponseWithContentLength(3) {
+        network.sendFrame(FrameType.DATA, new ByteFlag(0x8), TheStreamId, ByteString(4, 'a'.toInt, 'b'.toInt, 'c'.toInt, 0, 0, 0, 0))
+        network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
+        entityDataIn.expectBytes(ByteString("abc"))
+        entityDataIn.expectComplete()
+      }
+      "accept a response to a HEAD request with content-length and no data" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(HttpRequest(HttpMethods.HEAD, "/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "1234")))
+        user.expectResponse().status should ===(StatusCodes.OK)
+        connectionShouldStillBeUsable()
+      }
+      "accept a 304 response with content-length and no data" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "304"), RawHeader("content-length", "1234")))
+        user.expectResponse().status should ===(StatusCodes.NotModified)
+        connectionShouldStillBeUsable()
+      }
+      "accept a response without content-length and with data" inAssertAllStagesStopped new WaitingForResponseData {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+        entityDataIn.expectBytes(ByteString("abcdef"))
+        entityDataIn.expectComplete()
+      }
       "fail entity stream if peer sends RST_STREAM frame" inAssertAllStagesStopped new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)
@@ -649,7 +729,6 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
         chunksIn.expectComplete()
       }
-      "fail entity stream if advertised content-length doesn't match" in pending
     }
 
     "support streaming for sending request entity data" should {
