@@ -168,17 +168,19 @@ private[http] final class BodyPartParser(
             else if (doubleDash(input, ix)) setShouldTerminate()
             else fail("Illegal multipart boundary in message content")
 
-          case EmptyHeader => parseEntity(headers.toList, contentType)(input, lineEnd)
+          case EmptyHeader                      => parseEntity(headers.toList, contentType)(input, lineEnd)
+
+          case h: `Content-Type` if cth.isEmpty => parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(h))
+
+          case _ if headerCount >= maxHeaderCount =>
+            fail(s"multipart part contains more than the configured limit of $maxHeaderCount headers")
 
           case h: `Content-Type` =>
-            if (cth.isEmpty) parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(h))
-            else if (cth.get == h) parseHeaderLines(input, lineEnd, headers, headerCount, cth)
+            if (cth.get == h) parseHeaderLines(input, lineEnd, headers, headerCount + 1, cth)
             else fail("multipart part must not contain more than one Content-Type header")
 
-          case h if headerCount < maxHeaderCount =>
+          case h =>
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, cth)
-
-          case _ => fail(s"multipart part contains more than the configured limit of $maxHeaderCount headers")
         }
       }
 

@@ -600,6 +600,53 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("URI length exceeds the configured limit of 40 characters"))
       }
 
+      "more header lines than max-header-count" - {
+        val max = ParserSettings(system).maxHeaderCount
+        def tooMany = ErrorInfo(s"HTTP message contains more than the configured limit of $max headers")
+        def request(headerLine: String, count: Int) =
+          "GET / HTTP/1.1\nHost: x\n" + (headerLine + "\n").repeat(count) + "\n"
+
+        "repeated identical Content-Length headers" in new Test {
+          request("Content-Length: 0", max + 1) should parseToError(BadRequest, tooMany)
+        }
+        "repeated identical Content-Type headers" in new Test {
+          request("Content-Type: text/plain", max + 1) should parseToError(BadRequest, tooMany)
+        }
+        "repeated Connection headers" in new Test {
+          request("Connection: keep-alive", max + 1) should parseToError(BadRequest, tooMany)
+        }
+        "repeated other headers" in new Test {
+          request("X-Foo: bar", max + 1) should parseToError(BadRequest, tooMany)
+        }
+        "a large number of repeated Content-Length headers" in new Test {
+          request("Content-Length: 0", 10000) should parseToError(BadRequest, tooMany)
+        }
+        "exactly max-header-count header lines including Host, with repeated Content-Length" in new Test {
+          request("Content-Length: 0", max - 1) should parseToError(BadRequest, tooMany)
+        }
+        "exactly max-header-count header lines including Host, with repeated Content-Type" in new Test {
+          request("Content-Type: text/plain", max - 1) should parseToError(BadRequest, tooMany)
+        }
+        "exactly max-header-count header lines including Host, with repeated Connection" in new Test {
+          request("Connection: keep-alive", max - 1) should parseToError(BadRequest, tooMany)
+        }
+        "still accepts max-header-count - 1 headers" in new Test {
+          request("X-Foo: bar", max - 2) should parseTo(
+            HttpRequest(headers = Host("x") :: List.fill(max - 2)(RawHeader("X-Foo", "bar"))))
+        }
+        "still accepts max-header-count - 1 identical Content-Length headers" in new Test {
+          request("Content-Length: 0", max - 2) should parseTo(HttpRequest(headers = List(Host("x"))))
+        }
+        "still accepts max-header-count - 1 identical Content-Type headers" in new Test {
+          request("Content-Type: text/plain; charset=UTF-8", max - 2) should parseTo(
+            HttpRequest(headers = List(Host("x")), entity = HttpEntity.empty(`text/plain(UTF-8)`)))
+        }
+        "still accepts max-header-count - 1 Connection headers" in new Test {
+          request("Connection: keep-alive", max - 2) should parseTo(
+            HttpRequest(headers = List(Host("x"), Connection("keep-alive"))))
+        }
+      }
+
       "HTTP version 1.2" in new Test {
         """GET / HTTP/1.2
           |""" should parseToError(
