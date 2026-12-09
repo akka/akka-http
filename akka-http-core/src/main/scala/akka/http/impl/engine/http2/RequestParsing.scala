@@ -33,9 +33,13 @@ private[http2] object RequestParsing {
 
   private[http2] class UriTooLongException(info: ErrorInfo) extends ParsingException(info)
 
+  /** A parse error from the HTTP/1 header parser, keeping the status it would answer with */
+  private[http2] class HeaderParsingException(info: ErrorInfo, val status: StatusCode) extends ParsingException(info)
+
   private def statusFor(ex: ParsingException): StatusCode = ex match {
-    case _: UriTooLongException => StatusCodes.UriTooLong
-    case _                      => StatusCodes.BadRequest
+    case _: UriTooLongException     => StatusCodes.UriTooLong
+    case ex: HeaderParsingException => ex.status
+    case _                          => StatusCodes.BadRequest
   }
 
   @nowarn("msg=use remote-address-attribute instead")

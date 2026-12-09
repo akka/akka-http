@@ -64,8 +64,12 @@ private[http] object RenderSupport {
     else if (ct eq `text/xml(UTF-8)`) r ~~ TextXmlContentType
     else if (ct eq `text/html(UTF-8)`) r ~~ TextHtmlContentType
     else if (ct eq `text/csv(UTF-8)`) r ~~ TextCsvContentType
-    else
-      r ~~ headers.`Content-Type` ~~ ct ~~ CrLf
+    else {
+      val cp = r.checkpoint
+      r ~~ headers.`Content-Type` ~~ ct
+      r.requireNoCrLfSince(cp, "Content-Type")
+      r ~~ CrLf
+    }
   }
 
   object ChunkTransformer {
@@ -144,12 +148,22 @@ private[http] object RenderSupport {
         2 + 2
     val r = new ByteStringRendering(renderedSize)
     r ~~% data.length
-    if (extension.nonEmpty) r ~~ ';' ~~ extension
+    if (extension.nonEmpty) {
+      val cp = r.checkpoint
+      r ~~ ';' ~~ extension
+      r.requireNoCrLfSince(cp, "Chunk extension")
+    }
     r ~~ CrLf
     chunk match {
-      case HttpEntity.Chunk(data, _)        => r ~~ data
-      case HttpEntity.LastChunk(_, Nil)     => // nothing to do
-      case HttpEntity.LastChunk(_, trailer) => r ~~ trailer ~~ CrLf
+      case HttpEntity.Chunk(data, _)    => r ~~ data
+      case HttpEntity.LastChunk(_, Nil) => // nothing to do
+      case HttpEntity.LastChunk(_, trailer) =>
+        trailer.foreach { h =>
+          val cp = r.checkpoint
+          h.render(r)
+          r.requireNoCrLfSince(cp, "Chunk trailer header")
+          r ~~ CrLf
+        }
     }
     r ~~ CrLf
     r.get

@@ -31,6 +31,7 @@ import akka.util.ByteString
 import org.scalatest.Inside
 
 import scala.annotation.tailrec
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
 import scala.util.Random
@@ -995,6 +996,73 @@ class HttpServerSpec extends AkkaSpec(
       EventFilter.error("Rendering of response failed because response entity stream materialization failed with 'Banana recharging not (yet) supported'. Sending out 500 response instead.", occurrences = 1).intercept {
         responses.sendNext(HttpResponse(entity = outEntity))
       }
+
+      expectResponseWithWipedDate(
+        """HTTP/1.1 500 Internal Server Error
+          |Server: akka-http/test
+          |Date: XXXX
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 35
+          |
+          |There was an internal server error.""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "log error and render a 500 response when the response cannot be rendered, keeping the connection usable" in assertAllStagesStopped(new TestSetup {
+      send("""GET /bad HTTP/1.1
+             |Host: example.com
+             |
+             |""".stripMarginWithNewline("\r\n"))
+      expectRequest()
+
+      EventFilter.error("Rendering of response failed with 'Status reason phrase must not contain CR or LF characters'. Sending out 500 response instead.", occurrences = 1).intercept {
+        responses.sendNext(HttpResponse(StatusCodes.custom(299, "x\u010D\u010AInjected: yes")))
+      }
+
+      expectResponseWithWipedDate(
+        """HTTP/1.1 500 Internal Server Error
+          |Server: akka-http/test
+          |Date: XXXX
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 35
+          |
+          |There was an internal server error.""")
+
+      send("""GET /good HTTP/1.1
+             |Host: example.com
+             |
+             |""".stripMarginWithNewline("\r\n"))
+      expectRequest()
+      responses.sendNext(HttpResponse())
+      expectResponseWithWipedDate(
+        """HTTP/1.1 200 OK
+          |Server: akka-http/test
+          |Date: XXXX
+          |Content-Length: 0
+          |
+          |""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "cancel the streamed entity of a response that cannot be rendered" in assertAllStagesStopped(new TestSetup {
+      send("""GET /bad HTTP/1.1
+             |Host: example.com
+             |
+             |""".stripMarginWithNewline("\r\n"))
+      expectRequest()
+
+      val entityCancelled = Promise[Unit]()
+      val entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, Source.maybe[ByteString].watchTermination() { (_, done) =>
+        done.onComplete(_ => entityCancelled.trySuccess(()))(system.dispatcher)
+      })
+      EventFilter.error("Rendering of response failed with 'Status reason phrase must not contain CR or LF characters'. Sending out 500 response instead.", occurrences = 1).intercept {
+        responses.sendNext(HttpResponse(StatusCodes.custom(299, "x\u010D\u010AInjected: yes"), entity = entity))
+      }
+      Await.result(entityCancelled.future, 3.seconds)
 
       expectResponseWithWipedDate(
         """HTTP/1.1 500 Internal Server Error

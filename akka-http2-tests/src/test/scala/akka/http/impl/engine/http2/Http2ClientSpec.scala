@@ -158,6 +158,47 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         errorCode should ===(ErrorCode.COMPRESSION_ERROR)
       }
 
+      "fail the response with the cause when a response header value contains DEL" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "x-note" -> "a\u007Fb")))
+        val error = user.responseIn.expectError()
+        error.getMessage should include("Illegal character")
+        error.getMessage should not include ":status"
+      }
+
+      abstract class WaitingForChunkedResponse extends TestSetup with NetProbes {
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "content-type" -> "application/octet-stream")))
+        val chunksIn = user.expectResponse().entity.asInstanceOf[Chunked].chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+        network.sendDATA(1, endStream = false, ByteString("abc"))
+        chunksIn.request(3)
+        chunksIn.expectNext() should be(Chunk(ByteString("abc")))
+      }
+
+      "deliver the trailers of a valid trailer block" inAssertAllStagesStopped new WaitingForChunkedResponse {
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq("grpc-status" -> "0", "x-trace" -> "1")))
+        chunksIn.expectNext().asInstanceOf[LastChunk].trailer.map(h => h.name -> h.value) should ===(List("grpc-status" -> "0", "x-trace" -> "1"))
+        chunksIn.expectComplete()
+      }
+
+      Seq(
+        ("DEL in value", Seq("grpc-status" -> "0", "x-note" -> "a\u007Fb"), "Illegal character"),
+        ("pseudo-header", Seq("grpc-status" -> "0", ":status" -> "200"), ":status")
+      ).foreach {
+          case (name, headerPairs, expectedMessage) =>
+            s"fail the entity stream with the cause for a malformed trailer block ($name)" inAssertAllStagesStopped new WaitingForChunkedResponse {
+              network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+              val error = chunksIn.expectError()
+              error shouldBe a[Http2Compliance.Http2ProtocolException]
+              error.getMessage should startWith("Malformed response trailer: ")
+              error.getMessage should include(expectedMessage)
+            }
+        }
+
       "GOAWAY when the response has headers mid stream" inAssertAllStagesStopped new TestSetup with NetProbes {
         val streamId = 0x1
         user.emitRequest(Get("/"))
@@ -417,7 +458,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendDATA(TheStreamId, endStream = false, data1)
         entityDataIn.expectBytes(data1)
 
-        network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":grpc-status", "0")))
+        network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
         // This '.request(1)' can be removed when we move to Akka 2.6, since that has
         // https://github.com/akka/akka-core/pull/28467
         entityDataIn.request(1)

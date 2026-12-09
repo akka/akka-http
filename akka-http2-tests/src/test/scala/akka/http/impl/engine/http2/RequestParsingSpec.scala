@@ -165,6 +165,18 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
 
       }
 
+      "not accept DEL or other control characters in header values" in {
+        for (c <- Seq('\u007F', '\u0000', '\u0001', '\u001F'))
+          withClue(f"char ${c.toInt}%02x: ") {
+            parseExpectError(Vector(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":path" -> "/",
+              "X-Fancy" -> s"foo${c}bar"
+            ))
+          }
+      }
+
       "accept TE with 'trailers' as value" in {
         parseExpectOk(Vector(
           ":method" -> "GET",
@@ -662,6 +674,19 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
         case bad: RequestParsing.BadRequest =>
           bad.status should ===(StatusCodes.UriTooLong)
           bad.info.summary should ===(s"URI length exceeds the configured limit of $maxUriLength characters")
+      }
+    }
+
+    "answer a header value longer than max-header-value-length with 431" in {
+      val value = "a".repeat(ServerSettings(system).parserSettings.maxHeaderValueLength + 1)
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "x-long" -> value), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.RequestHeaderFieldsTooLarge)
+      }
+    }
+
+    "answer a header value with an illegal character with 400" in {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "x-fancy" -> "foo\u007Fbar"), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.BadRequest)
       }
     }
 

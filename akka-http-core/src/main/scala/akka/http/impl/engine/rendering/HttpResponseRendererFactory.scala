@@ -58,8 +58,19 @@ private[http] class HttpResponseRendererFactory(
         var transferSink: Option[SubSinkInlet[ByteString]] = None
         def transferring: Boolean = transferSink.isDefined
 
-        override def onPush(): Unit =
-          render(grab(in)) match {
+        override def onPush(): Unit = {
+          val ctx = grab(in)
+          val savedCloseMode = closeMode
+          val rendered =
+            try render(ctx)
+            catch {
+              case NonFatal(e) =>
+                log.error(e, s"Rendering of response failed with '${e.getMessage}'. Sending out 500 response instead.")
+                closeMode = savedCloseMode
+                ctx.response.entity.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer)
+                render(ctx.copy(response = HttpResponse(500, entity = StatusCodes.InternalServerError.defaultMessage)))
+            }
+          rendered match {
             case Strict(outElement) =>
               push(out, outElement)
               if (close) completeStage()
@@ -71,6 +82,7 @@ private[http] class HttpResponseRendererFactory(
                   push(out, render(ResponseRenderingContext(HttpResponse(500, entity = StatusCodes.InternalServerError.defaultMessage))).asInstanceOf[Strict].bytes)
               }
           }
+        }
 
         override def onUpstreamFinish(): Unit =
           if (transferring) closeMode = CloseConnection
@@ -135,11 +147,18 @@ private[http] class HttpResponseRendererFactory(
           import ctx.response._
           val noEntity = entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD
 
+          def renderStatus(): Unit = {
+            val cp = r.checkpoint
+            r ~~ status
+            r.requireNoCrLfSince(cp, "Status reason phrase")
+          }
+
           def renderStatusLine(): Unit =
             protocol match {
-              case `HTTP/1.1` => if (status eq StatusCodes.OK) r ~~ DefaultStatusLineBytes else r ~~ StatusLineStartBytes ~~ status ~~ CrLf
-              case `HTTP/1.0` => r ~~ protocol ~~ ' ' ~~ status ~~ CrLf
-              case other      => throw new IllegalStateException(s"Unexpected protocol '$other'")
+              case `HTTP/1.1` => if (status eq StatusCodes.OK) r ~~ DefaultStatusLineBytes else { r ~~ StatusLineStartBytes; renderStatus(); r ~~ CrLf }
+              case `HTTP/1.0` =>
+                r ~~ protocol ~~ ' '; renderStatus(); r ~~ CrLf
+              case other => throw new IllegalStateException(s"Unexpected protocol '$other'")
             }
 
           def render(h: HttpHeader) = r ~~ h

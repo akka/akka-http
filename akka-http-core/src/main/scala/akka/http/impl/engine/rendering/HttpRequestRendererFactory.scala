@@ -40,7 +40,10 @@ private[http] class HttpRequestRendererFactory(
       r ~~ method ~~ ' '
       val rawRequestUriRendered = headers.exists {
         case `Raw-Request-URI`(rawUri) =>
-          r ~~ rawUri; true
+          val cp = r.checkpoint
+          r ~~ rawUri
+          r.requireNoCrLfSince(cp, "Raw-Request-URI")
+          true
         case _ => false
       }
       if (!rawRequestUriRendered) UriRendering.renderUriWithoutFragment(r, uri, UTF8)

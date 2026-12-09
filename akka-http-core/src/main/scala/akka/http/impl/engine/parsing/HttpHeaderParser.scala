@@ -586,8 +586,15 @@ private[http] object HttpHeaderParser {
         case c =>
           var nix = ix + 1
           val nsb =
-            if (' ' <= c && c <= '\u007F') if (sb != null) sb.append(c) else null // legal 7-Bit ASCII
-            else if ((c & 0xE0) == 0xC0) { // 2-byte UTF-8 sequence?
+            if (' ' <= c && c <= '\u007E') if (sb != null) sb.append(c) else null // legal 7-Bit ASCII, excluding DEL
+            else if (incompleteUtf8(input, ix, c)) { // lead byte without enough continuation bytes: keep as is, never consume line terminators
+              nix = ix + 1 + continuationBytes(input, ix + 1, utf8Length(c) - 1)
+              if (sb != null) {
+                var i = ix
+                while (i < nix) { sb.append(byteChar(input, i)); i += 1 }
+                sb
+              } else null
+            } else if ((c & 0xE0) == 0xC0) { // 2-byte UTF-8 sequence?
               hhp.byteBuffer.put(c.toByte)
               hhp.byteBuffer.put(byteAt(input, ix + 1))
               nix = ix + 2
@@ -631,6 +638,21 @@ private[http] object HttpHeaderParser {
           scanHeaderValue(hhp, input, start, limit, log, mode)(nsb, nix)
       }
     else fail(s"HTTP header value exceeds the configured limit of ${limit - start - 2} characters", StatusCodes.RequestHeaderFieldsTooLarge)
+  }
+
+  private def utf8Length(c: Char): Int =
+    if ((c & 0xE0) == 0xC0) 2 else if ((c & 0xF0) == 0xE0) 3 else if ((c & 0xF8) == 0xF0) 4 else 0
+
+  // number of consecutive UTF-8 continuation bytes (10xxxxxx) starting at `ix`, at most `max`
+  private def continuationBytes(input: ByteString, ix: Int, max: Int): Int = {
+    var i = 0
+    while (i < max && (byteAt(input, ix + i) & 0xC0) == 0x80) i += 1
+    i
+  }
+
+  private def incompleteUtf8(input: ByteString, ix: Int, lead: Char): Boolean = {
+    val len = utf8Length(lead)
+    len > 0 && continuationBytes(input, ix + 1, len - 1) < len - 1
   }
 
   def fail(summary: String, status: StatusCode = StatusCodes.BadRequest) = throw new ParsingException(status, ErrorInfo(summary))

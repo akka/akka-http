@@ -8,7 +8,7 @@ package client
 import akka.annotation.InternalApi
 import akka.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
 import akka.http.impl.engine.http2.RequestParsing._
-import akka.http.impl.engine.parsing.HttpHeaderParser
+import akka.http.impl.engine.parsing.{ HttpHeaderParser, ParsingException => InternalParsingException }
 import akka.http.impl.engine.server.HttpAttributes
 import akka.http.scaladsl.model
 import akka.http.scaladsl.model._
@@ -98,15 +98,24 @@ private[http2] object ResponseParsing {
           rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader = true, headers += httpHeader)
 
         case (name, value: String) =>
-          val httpHeader = parseHeaderPair(httpHeaderParser, name, value)
+          val httpHeader = parseResponseHeaderPair(httpHeaderParser, name, value, "response")
           validateHeader(httpHeader)
           rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader = true, headers += httpHeader)
 
         case _ => throw new IllegalStateException("Unexpected remaining header") // compiler completeness check pleaser
       }
 
+    subStream.initialHeaders.headerParseErrorDetails.foreach(details => malformedResponse(details.info.summary.stripPrefix("Malformed request: ")))
     rec(subStream.initialHeaders.keyValuePairs)
   }
+
+  /** Parses a header field, reporting failures as the protocol error the client otherwise throws. */
+  private[http2] def parseResponseHeaderPair(httpHeaderParser: HttpHeaderParser, name: String, value: String, what: String): HttpHeader =
+    try parseHeaderPair(httpHeaderParser, name, value)
+    catch {
+      case e: ParsingException         => throw new Http2ProtocolException(s"Malformed $what: ${e.info.summary.stripPrefix("Malformed request: ")}")
+      case e: InternalParsingException => throw new Http2ProtocolException(s"Malformed $what: ${e.info.summary.stripPrefix("Malformed request: ")}")
+    }
 
   private def malformedResponse(msg: String): Nothing =
     throw throw new Http2ProtocolException(s"Malformed response: $msg")
