@@ -53,7 +53,7 @@ private[http2] sealed abstract class PullFrameResult
 @InternalApi
 private[http2] object PullFrameResult {
   final case class SendFrame(frame: DataFrame, hasMore: Boolean) extends PullFrameResult
-  final case class SendFrameAndTrailer(frame: DataFrame, trailer: FrameEvent) extends PullFrameResult
+  final case class SendFrameAndControlFrames(frame: DataFrame, controlFrames: List[FrameEvent]) extends PullFrameResult
 }
 
 /**
@@ -188,9 +188,9 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
                 if (sendableOutstreams.isEmpty) Idle
                 else WaitingForNetworkToSendData
               }
-            case PullFrameResult.SendFrameAndTrailer(frame, trailer) =>
+            case PullFrameResult.SendFrameAndControlFrames(frame, controlFrames) =>
               send(frame)
-              controlFrameBuffer += trailer
+              controlFrameBuffer ++= controlFrames
               WaitingForNetworkToSendControlFrames
           }
         }

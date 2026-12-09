@@ -1,0 +1,2 @@
+ProblemFilters.exclude[MissingClassProblem]("akka.http.impl.engine.http2.PullFrameResult$SendFrameAndTrailer")
+ProblemFilters.exclude[MissingClassProblem]("akka.http.impl.engine.http2.PullFrameResult$SendFrameAndTrailer$")

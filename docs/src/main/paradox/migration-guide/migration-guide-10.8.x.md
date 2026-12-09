@@ -49,12 +49,9 @@ a `Content-Length`, as HTTP/1 does. Reading such an entity fails with an `Entity
 exceeded.
 
 * The server default is `8m`. Reading an HTTP/2 request that declares a larger `Content-Length` now fails.
-  A route that consumes the entity, for example with `entity(as[String])`, then cancels the request stream. If the body
-  is still being received when the route reads the chunk that crosses the limit, the server resets the stream
-  (`RST_STREAM` with `CANCEL`). The client sees a stream reset and does not receive the `413 Content Too Large`
-  response. A chunk is at most `request-entity-chunk-size` (64 KiB by default) and can span several DATA frames.
-  The `413` reaches the client only when the whole body has already arrived at that point, which is
-  unlikely for bodies larger than the limit by more than one chunk.
+  A route that consumes the entity, for example with `entity(as[String])`, then cancels the request stream and
+  the server responds with `413 Content Too Large`. If the client is still sending the body, the server discards the
+  rest of it and resets the stream with `RST_STREAM` (`NO_ERROR`) after the response, so that the client stops sending.
 * To restore the 10.8.0 behavior for individual routes, use `withoutSizeLimit` (entity method or directive) on the
   routes that accept large uploads. Setting `akka.http.server.parsing.max-content-length = infinite` also lifts the
   HTTP/1 limit. There is no HTTP/2-only setting.

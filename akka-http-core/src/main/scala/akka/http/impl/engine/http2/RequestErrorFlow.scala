@@ -14,6 +14,7 @@ import akka.stream.BidiShape
 import akka.stream.Inlet
 import akka.stream.Outlet
 import akka.stream.scaladsl.BidiFlow
+import akka.stream.scaladsl.Sink
 import akka.stream.stage.GraphStage
 import akka.stream.stage.GraphStageLogic
 import akka.stream.stage.InHandler
@@ -49,6 +50,8 @@ private[http2] final class RequestErrorFlow extends GraphStage[BidiShape[HttpRes
         grab(requestIn) match {
           case RequestParsing.OkRequest(request) => push(requestOut, request)
           case notOk: RequestParsing.BadRequest =>
+            // the rejected request is not passed on, so nobody else will read or cancel its entity
+            notOk.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
             emit(responseOut, HttpResponse(notOk.status, entity = notOk.info.summary).addAttribute(Http2.streamId, notOk.streamId))
             pull(requestIn)
         }
