@@ -82,7 +82,7 @@ A client fails the connection with a protocol error if a response has the same p
 
 If a trailer block of a response has any of these problems, the client fails the response entity stream with a protocol error after it delivered the data received before. Trailers with `keep-alive`, `proxy-connection` or `upgrade` are dropped.
 
-The server and client no longer send `keep-alive`, `proxy-connection` or `upgrade` header fields, in addition to `connection` and `transfer-encoding`. This applies to trailers as well, which also drop a `te` field with a value other than `trailers`. Trailer names are rendered in lowercase.
+The server and client no longer send `keep-alive`, `proxy-connection` or `upgrade` header fields, in addition to `connection` and `transfer-encoding`. This applies to trailers as well, both the `Trailer` attribute and the trailers of a streamed entity (`LastChunk`). Trailers also drop a `te` field with a value other than `trailers`. Trailer names are rendered in lowercase.
 
 A server still answers a request that carries one of these fields with `400 Bad Request`, because RFC 9113 requires it.
 

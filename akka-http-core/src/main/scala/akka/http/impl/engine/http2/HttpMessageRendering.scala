@@ -103,12 +103,15 @@ private[http2] object HttpMessageRendering {
     entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
   }
 
-  /** Lowercases the names and drops the connection-specific fields, which HTTP/2 forbids in trailers as well. */
+  /** Connection-specific fields, which HTTP/2 forbids in trailers; `te` is only allowed with the value `trailers`. */
+  def isDroppedFromTrailer(lowercaseName: String, value: String): Boolean =
+    lowercaseName == "connection" || lowercaseName == "transfer-encoding" || RequestParsing.isLegacyConnectionField(lowercaseName) ||
+      (lowercaseName == "te" && value.trim.compareToIgnoreCase("trailers") != 0)
+
+  /** Lowercases the names and drops the fields that `isDroppedFromTrailer` rejects. */
   def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
     trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filterNot {
-      case (name, value) =>
-        name == "connection" || name == "transfer-encoding" || RequestParsing.isLegacyConnectionField(name) ||
-          (name == "te" && value.trim.compareToIgnoreCase("trailers") != 0)
+      case (name, value) => isDroppedFromTrailer(name, value)
     }.toVector
 
   def renderHeaders(

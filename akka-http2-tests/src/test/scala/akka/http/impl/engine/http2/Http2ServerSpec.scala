@@ -1119,6 +1119,30 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         chunkQueue.complete()
         network.expectDecodedHEADERS(streamId = TheStreamId).headers should be(immutable.Seq(RawHeader("status", "grpc-status 10")))
       }
+      "not send connection-specific fields in the trailing headers of a streamed response" inAssertAllStagesStopped new WaitingForResponseSetup {
+        val queuePromise = Promise[SourceQueueWithComplete[HttpEntity.ChunkStreamPart]]()
+
+        val response = HttpResponse(entity = HttpEntity.Chunked(
+          ContentTypes.`application/octet-stream`,
+          Source.queue[HttpEntity.ChunkStreamPart](100, OverflowStrategy.fail)
+            .mapMaterializedValue(queuePromise.success(_))
+        ))
+        user.emitResponse(TheStreamId, response)
+        val chunkQueue = Await.result(queuePromise.future, 10.seconds)
+
+        chunkQueue.offer(HttpEntity.Chunk("foo"))
+        network.expectDecodedHEADERS(streamId = TheStreamId, endStream = false)
+        network.expectDATA(TheStreamId, endStream = false, ByteString("foo"))
+
+        chunkQueue.offer(HttpEntity.LastChunk(trailer = immutable.Seq[HttpHeader](
+          RawHeader("Connection", "close"),
+          RawHeader("Keep-Alive", "timeout=5"),
+          RawHeader("TE", "gzip"),
+          RawHeader("TE", "trailers"),
+          RawHeader("grpc-status", "0"))))
+        chunkQueue.complete()
+        network.expectDecodedResponseHEADERSPairs(TheStreamId) should ===(Seq("te" -> "trailers", "grpc-status" -> "0"))
+      }
       "send the trailing headers immediately, even when the stream window is depleted" inAssertAllStagesStopped new WaitingForResponseSetup {
         val queuePromise = Promise[SourceQueueWithComplete[HttpEntity.ChunkStreamPart]]()
 
