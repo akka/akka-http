@@ -25,6 +25,11 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
   "The MultipartUnmarshallers." should {
 
     "multipartGeneralUnmarshaller should correctly unmarshal 'multipart/*' content with" should {
+      "as many identical Content-Type headers as max-header-count" in {
+        val max = akka.http.scaladsl.settings.ParserSettings(system).maxHeaderCount
+        Unmarshal(multipartWithHeaderLines("Content-Type: text/plain; charset=UTF-8", max)).to[Multipart.General] should haveParts(
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "content")))
+      }
       "an empty part" in {
         val entity = HttpEntity(
           `multipart/mixed` withBoundary "XYZABC",
@@ -251,6 +256,24 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
           .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
           "multipart part must not contain more than one Content-Type header"
       }
+      "more identical Content-Type headers than max-header-count" in {
+        val max = akka.http.scaladsl.settings.ParserSettings(system).maxHeaderCount
+        Await.result(Unmarshal(multipartWithHeaderLines("Content-Type: text/plain; charset=UTF-8", max + 1))
+          .to[Multipart.General].failed, 5.seconds.dilated).getMessage shouldEqual
+          s"multipart part contains more than the configured limit of $max headers"
+      }
+      "a very large number of identical Content-Type headers" in {
+        val max = akka.http.scaladsl.settings.ParserSettings(system).maxHeaderCount
+        Await.result(Unmarshal(multipartWithHeaderLines("Content-Type: text/plain; charset=UTF-8", 20000))
+          .to[Multipart.General].failed, 5.seconds.dilated).getMessage shouldEqual
+          s"multipart part contains more than the configured limit of $max headers"
+      }
+      "more other headers than max-header-count" in {
+        val max = akka.http.scaladsl.settings.ParserSettings(system).maxHeaderCount
+        Await.result(Unmarshal(multipartWithHeaderLines("X-Foo: bar", max + 1))
+          .to[Multipart.General].failed, 5.seconds.dilated).getMessage shouldEqual
+          s"multipart part contains more than the configured limit of $max headers"
+      }
       "a missing header-separating CRLF (in Strict entity)" in {
         Await.result(Unmarshal(HttpEntity(
           `multipart/form-data` withBoundary "-",
@@ -390,6 +413,11 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
       //      }
     }
   }
+
+  def multipartWithHeaderLines(headerLine: String, count: Int): HttpEntity.Strict =
+    HttpEntity(
+      `multipart/mixed` withBoundary "XYZABC",
+      ByteString(("--XYZABC\n" + (headerLine + "\n").repeat(count) + "\ncontent\n--XYZABC--").replace("\n", lineFeed)))
 
   def haveParts[T <: Multipart](parts: Multipart.BodyPart.Strict*): Matcher[Future[T]] =
     equal(parts).matcher[Seq[Multipart.BodyPart.Strict]] compose { x =>

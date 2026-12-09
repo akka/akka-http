@@ -345,6 +345,34 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           MessageStartError(400: StatusCode, ErrorInfo("Response reason phrase exceeds the configured limit of 21 characters"))))
       }
 
+      "more header lines than max-header-count" should {
+        val max = ParserSettings(system).maxHeaderCount
+        def tooMany = MessageStartError(400: StatusCode, ErrorInfo(s"HTTP message contains more than the configured limit of $max headers"))
+        def response(headerLine: String, count: Int, terminator: String = "") =
+          "HTTP/1.1 200 OK\n" + (headerLine + "\n").repeat(count) + terminator + "\n"
+
+        "repeated identical Content-Length headers" in new Test {
+          response("Content-Length: 0", max + 1) should parseToError(tooMany)
+        }
+        "repeated identical Content-Type headers" in new Test {
+          response("Content-Type: text/plain", max + 1) should parseToError(tooMany)
+        }
+        "repeated Connection headers" in new Test {
+          response("Connection: keep-alive", max + 1) should parseToError(tooMany)
+        }
+        "still accepts max-header-count - 1 identical Content-Length headers" in new Test {
+          response("Content-Length: 0", max - 1) should parseTo(HttpResponse())
+        }
+        "still accepts max-header-count - 1 identical Content-Type headers" in new Test {
+          response("Content-Type: text/plain; charset=UTF-8", max - 2, "Content-Length: 0\n") should parseTo(
+            HttpResponse(entity = HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)))
+        }
+        "still accepts max-header-count - 1 Connection headers" in new Test {
+          response("Connection: keep-alive", max - 2, "Content-Length: 0\n") should parseTo(
+            HttpResponse(headers = List(Connection("keep-alive"))))
+        }
+      }
+
       "conflicting Content-Type headers" in new Test {
         """HTTP/1.1 200 OK
           |Content-Type: text/plain; charset=UTF-8
