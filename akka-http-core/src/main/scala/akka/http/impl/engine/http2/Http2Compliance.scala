@@ -60,6 +60,9 @@ private[http2] object Http2Compliance {
   final def requireFrameSize(size: Int, max: Int): Unit =
     if (size != max) throw new IllegalHttp2FrameSize(size, s"MUST BE == $max.")
 
+  final def requirePaddingLength(paddingLength: Int, remainingSize: Int): Unit =
+    if (paddingLength > remainingSize) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, s"Padding length [$paddingLength] exceeds remaining frame payload [$remainingSize]")
+
   final def requireNoSelfDependency(id: Int, dependency: Int): Unit =
     if (id == dependency) throw new IllegalHttp2StreamDependency(id)
 }
