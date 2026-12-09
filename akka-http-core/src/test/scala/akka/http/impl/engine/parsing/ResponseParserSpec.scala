@@ -381,8 +381,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         "whitespace between chunk size digits" -> ("1 0\r\n0123456789abcdef\r\n", "Illegal character '0' in chunk start"),
         "an unterminated quoted extension" -> ("5;a=\"b\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
         "an empty extension value" -> ("5;a=\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
-        "too many leading zeros in the chunk size" -> ("0".repeat(256) + "5\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds configured limit of 256 characters"),
-        "too much whitespace after the chunk size" -> ("5" + " ".repeat(256) + "\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds configured limit of 256 characters")).foreach {
+        "too many leading zeros in the chunk size" -> ("0".repeat(256) + "5\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        "too much whitespace after the chunk size" -> ("5" + " ".repeat(256) + "\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters")).foreach {
           case (name, (body, error)) =>
             name in new Test {
               Seq(responseStart, body) should generalRawMultiParseTo(

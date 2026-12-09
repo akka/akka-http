@@ -301,7 +301,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     // whitespace is only tolerated after the size digits (issue #1812)
     @tailrec def parseSize(cursor: Int, size: Long, afterWsp: Boolean): StateResult =
       if (sizeLineLength + cursor - offset > maxSizeLineLength)
-        failEntityStream(s"HTTP chunk size line exceeds configured limit of $maxSizeLineLength characters")
+        failEntityStream(s"HTTP chunk size line exceeds the limit of $maxSizeLineLength characters")
       else if (size <= settings.maxChunkSize) {
         sizeCursor = cursor
         sizeValue = size
