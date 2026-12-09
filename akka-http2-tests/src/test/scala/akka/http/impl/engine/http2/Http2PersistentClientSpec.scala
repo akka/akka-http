@@ -12,6 +12,7 @@ import akka.http.impl.engine.ws.ByteStringSinkProbe
 import akka.http.impl.util.{ AkkaSpecWithMaterializer, ExampleHttpContexts }
 import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
 import akka.http.scaladsl.model.headers.{ HttpEncodings, RawHeader }
+import akka.http.scaladsl.model.http2.{ Http2AttributeKeys, PeerClosedStreamException }
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.http.scaladsl.unmarshalling.Unmarshal
@@ -383,6 +384,94 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    "when the server resets a stream before the response headers" should {
+      class RawSetup extends TestSetup(tls) {
+        val connectionProbe = TestProbe()
+        @volatile var connections = Seq.empty[RawHttp2Connection]
+
+        override def clientSettings: ClientConnectionSettings =
+          ClientConnectionSettings(system)
+            .mapHttp2Settings(_.withMaxPersistentAttempts(5).withBaseConnectionBackoff(Duration.Zero))
+            .withTransport(new ClientTransport {
+              override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+                Flow.fromMaterializer { (_, _) =>
+                  val connection = new RawHttp2Connection()
+                  connections :+= connection
+                  connectionProbe.ref ! connection
+                  connection.toClientFlow
+                }.mapMaterializedValue(_.flatten)
+            })
+
+        override def shutdown(): Unit = {
+          client.requestsOut.sendComplete()
+          connections.foreach(_.close())
+        }
+
+        def sendGet(id: String): Unit = {
+          client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+          client.responsesIn.request(1)
+        }
+      }
+
+      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode): Unit = {
+        response.status shouldBe StatusCodes.BadGateway
+        response.attribute(requestIdAttr).get.id shouldBe id
+        Unmarshal(response.entity).to[String].futureValue shouldBe "The server closed the connection before delivering a response."
+        val cause = response.attribute(Http2AttributeKeys.peerClosedStream).get
+        cause.numericErrorCode shouldBe code.id
+        cause.errorCode shouldBe code.toString
+      }
+
+      "answer every request in flight with a 502 that carries the cause" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+
+          conn1.sendRST_STREAM(streamId1, ErrorCode.REFUSED_STREAM)
+
+          expect502WithCause(client.expectResponse(), "req1", ErrorCode.REFUSED_STREAM)
+          expect502WithCause(client.expectResponse(), "req2", ErrorCode.REFUSED_STREAM)
+
+          // the next request uses a new connection
+          sendGet("req3")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId3 = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId3, endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().status shouldBe StatusCodes.OK
+          streamId2 should not be streamId1
+        }
+      }
+
+      "fail a streaming response entity of another request" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val (response1, entity1) = client.expectResponseWithStream()
+          response1.status shouldBe StatusCodes.OK
+          entity1.ensureSubscription()
+
+          sendGet("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          conn1.sendRST_STREAM(streamId2, ErrorCode.REFUSED_STREAM)
+
+          expect502WithCause(client.expectResponse(), "req2", ErrorCode.REFUSED_STREAM)
+          val error = entity1.expectError()
+          error shouldBe a[PeerClosedStreamException]
+          error.getMessage should include("REFUSED_STREAM")
+        }
+      }
+    }
+
     "not hammer the service with reconnects when backoff is enabled" in new TestSetup(tls) {
       val probe = TestProbe()
       override def clientSettings: ClientConnectionSettings =
@@ -577,6 +666,17 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       sendFrame(SettingsFrame(Nil))
       // Note: client may send request HEADERS before SETTINGS ACK when a request
       // is already queued at connection time, so we don't assert SETTINGS ACK here.
+    }
+
+    /** Stream id of the next HEADERS frame, skipping SETTINGS acks and window updates */
+    def expectHeadersStreamId(): Int = {
+      var header = frameProbe.expectFrameHeader()
+      while (header.frameType != Http2Protocol.FrameType.HEADERS) {
+        frameProbe.expectBytes(header.payloadLength)
+        header = frameProbe.expectFrameHeader()
+      }
+      frameProbe.expectBytes(header.payloadLength)
+      header.streamId
     }
 
     def close(): Unit = {

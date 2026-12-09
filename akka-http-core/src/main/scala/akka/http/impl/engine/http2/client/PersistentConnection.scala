@@ -8,6 +8,7 @@ import akka.NotUsed
 import akka.annotation.InternalApi
 import akka.http.scaladsl.Http.OutgoingConnection
 import akka.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import akka.http.scaladsl.model.http2.{ Http2AttributeKeys, PeerClosedStreamException }
 import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.stream.scaladsl.{ Flow, Keep, Source }
 import akka.stream.stage.TimerGraphStageLogic
@@ -243,7 +244,7 @@ private[http2] object PersistentConnection {
               else dispatchRequest(grab(requestIn))
             }
 
-          override def onDownstreamFinish(cause: Throwable): Unit = onDisconnected()
+          override def onDownstreamFinish(cause: Throwable): Unit = onDisconnected(None)
         })
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = {
@@ -258,18 +259,22 @@ private[http2] object PersistentConnection {
 
           override def onUpstreamFinish(): Unit = {
             log.debug("HTTP/2 persistent connection closed by peer")
-            onDisconnected()
+            onDisconnected(None)
           }
           override def onUpstreamFailure(ex: Throwable): Unit = {
             log.debug("HTTP/2 persistent connection upstream failed, will reconnect on next request: {}", ex.toString)
-            onDisconnected()
+            onDisconnected(Some(ex))
           }
         })
-        def onDisconnected(): Unit = {
+        def onDisconnected(cause: Option[Throwable]): Unit = {
           // Cancel pending recycle / per-request-timeout timers so they don't fire on a later state.
           if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
           if (requestTimeout > Duration.Zero) ongoingRequests.keysIterator.foreach(tag => cancelTimer(RequestTimedOut(tag)))
-          emitMultiple[HttpResponse](responseOut, ongoingRequests.values.map(errorResponse.withAttributes(_)).toVector, () => setHandler(responseOut, Unconnected))
+          val failedResponse = cause match {
+            case Some(e: PeerClosedStreamException) => errorResponse.addAttribute(Http2AttributeKeys.peerClosedStream, e)
+            case _                                  => errorResponse
+          }
+          emitMultiple[HttpResponse](responseOut, ongoingRequests.values.map(attrs => failedResponse.withAttributes(failedResponse.attributes ++ attrs)).toVector, () => setHandler(responseOut, Unconnected))
           responseIn.cancel()
           requestOut.fail(new ConnectionBrokenException)
 
@@ -306,7 +311,7 @@ private[http2] object PersistentConnection {
             case Some(attrs) =>
               log.warning("HTTP/2 persistent connection request timed out after {}, closing connection", PrettyDuration.format(requestTimeout))
               ongoingRequests -= tag
-              emit(responseOut, timeoutResponse.withAttributes(attrs), () => onDisconnected())
+              emit(responseOut, timeoutResponse.withAttributes(attrs), () => onDisconnected(None))
             case None =>
             // already completed via response, ignore
           }
@@ -320,7 +325,7 @@ private[http2] object PersistentConnection {
 
         def recycleNow(): Unit = {
           log.debug("HTTP/2 persistent connection recycling after {} requests", requestsServed)
-          onDisconnected()
+          onDisconnected(None)
         }
 
         override def onPush(): Unit = dispatchRequest(grab(requestIn))

@@ -336,7 +336,14 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           abortConnectionCallback.invoke(new Http2Compliance.Http2ProtocolException(errorCode, s"HTTP/2 connection closed after sending GOAWAY with $errorCode: $debug"))
       }
 
-      override def failConnection(cause: Throwable): Unit = abortConnectionCallback.invoke(cause)
+      override def failConnection(cause: Throwable): Unit = {
+        // RFC 9113 section 6.8: say goodbye before closing the connection
+        pushGOAWAY(ErrorCode.NO_ERROR, cause.getMessage)
+        abortConnectionCallback.invoke(cause)
+      }
+
+      override protected def streamShutdownCause: Throwable =
+        if (connectionAborted ne null) connectionAborted else Http2StreamHandling.ConnectionWasAbortedException
 
       private var connectionAborted: Throwable = null
       private val abortConnectionCallback = getAsyncCallback[Throwable](abortConnection)

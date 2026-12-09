@@ -105,5 +105,20 @@ The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `3
 Since Akka HTTP 10.8.1, the HTTP/2 client no longer sends `GOAWAY(PROTOCOL_ERROR)` when the server resets a stream with
 `RST_STREAM` before it sent the response headers, for example with `REFUSED_STREAM`. The client now fails the connection
 stream with a `PeerClosedStreamException` that names the error code, and closes the connection. Other requests in flight on that
-connection fail as well. The connection pool retries idempotent requests that failed this way.
+connection fail as well. The host connection pool does not use the HTTP/2 client, so only users of the plain `http2()` connection flow see
+the `PeerClosedStreamException`. The client sends `GOAWAY(NO_ERROR)` before it closes the connection.
 A reset after the response headers still fails the response entity only.
+
+A managed persistent connection (`managedPersistentHttp2`) does not retry. It answers every request in flight with
+the `502 Bad Gateway` response and reconnects on the next request. When the cause is a stream that the server reset, the response has
+the `Http2AttributeKeys.peerClosedStream` attribute with the `PeerClosedStreamException`. An error code of `REFUSED_STREAM`
+means the server did not process the request, so it is safe to retry (RFC 9113 section 8.7):
+
+```scala
+response.attribute(Http2AttributeKeys.peerClosedStream) match {
+  case Some(e) if e.errorCode == "REFUSED_STREAM" => // safe to send the request again
+  case _                                          => // the request may have been processed
+}
+```
+
+Response entities of other requests that are still streaming fail with the same `PeerClosedStreamException`.
