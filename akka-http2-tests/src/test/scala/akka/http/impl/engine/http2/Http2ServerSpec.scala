@@ -1398,6 +1398,42 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         error should ===(ErrorCode.PROTOCOL_ERROR)
       }
 
+      "accept padded DATA with padding filling the rest of the payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abc")), endStream = false)
+        network.sendFrame(FrameType.DATA, new ByteFlag(0x9), 1, ByteString(2, 0, 0))
+
+        user.expectRequest().entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+      }
+      "accept padded DATA with zero padding" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abc")), endStream = false)
+        network.sendFrame(FrameType.DATA, new ByteFlag(0x9), 1, ByteString(0, 'a'.toInt, 'b'.toInt, 'c'.toInt))
+
+        user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abc"
+      }
+      "close the connection with PROTOCOL_ERROR for padded DATA with padding one byte longer than the content" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+        network.sendFrame(FrameType.DATA, new ByteFlag(0x8), 1, ByteString(3, 0, 0))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "accept padded HEADERS with PRIORITY and padding filling the rest of the payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val priority = ByteString(0, 0, 0, 0, 16)
+        val padding = ByteString(0, 0, 0)
+        // END_STREAM | END_HEADERS | PADDED | PRIORITY
+        network.sendFrame(FrameType.HEADERS, new ByteFlag(0x2d), 1, ByteString(padding.size) ++ priority ++ HPackSpecExamples.C41FirstRequestWithHuffman ++ padding)
+
+        user.expectRequest().uri.path.toString shouldBe "/"
+      }
+      "close the connection with PROTOCOL_ERROR for padded HEADERS with PRIORITY and padding one byte longer than the header block" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val priority = ByteString(0, 0, 0, 0, 16)
+        val block = HPackSpecExamples.C41FirstRequestWithHuffman
+        network.sendFrame(FrameType.HEADERS, new ByteFlag(0x2d), 1, ByteString(block.size + 1) ++ priority ++ block)
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+
       "not limit response streams even when the client send a SETTINGS_MAX_CONCURRENT_STREAMS" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
       ) with RequestResponseProbes {
