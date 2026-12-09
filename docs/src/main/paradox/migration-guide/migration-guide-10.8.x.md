@@ -37,6 +37,7 @@ A lead byte without enough continuation bytes, such as a single 0xE9 (`é` in La
 A byte in the range 0x80 to 0xBF that does not follow a lead byte, or a byte in the range 0xF8 to 0xFF, is still rejected as an illegal character, unless `akka.http.parsing.illegal-response-header-value-processing-mode` is set to `ignore` or `warn`.
 
 The HTTP/2 server answers a request whose header value contains DEL or another control character with `400 Bad Request` for that stream.
+A request header value longer than `akka.http.server.parsing.max-header-value-length` is answered with `431 Request Header Fields Too Large`, as in HTTP/1.
 The HTTP/2 client fails the connection when a response header value contains DEL or another control character, as it already does for other malformed responses. All requests in flight on that connection fail with the cause.
 A trailer block that contains such a value or a pseudo-header fails the entity stream of that response, after the data received before it.
 The HTTP/1 client fails a connection through a `CONNECT` proxy if the target host name contains a CR or LF character.

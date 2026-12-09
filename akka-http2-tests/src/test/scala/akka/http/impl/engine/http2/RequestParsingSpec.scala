@@ -677,6 +677,19 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       }
     }
 
+    "answer a header value longer than max-header-value-length with 431" in {
+      val value = "a".repeat(ServerSettings(system).parserSettings.maxHeaderValueLength + 1)
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "x-long" -> value), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.RequestHeaderFieldsTooLarge)
+      }
+    }
+
+    "answer a header value with an illegal character with 400" in {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "x-fancy" -> "foo\u007Fbar"), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.BadRequest)
+      }
+    }
+
     "answer other malformed requests with 400" in {
       inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "content-type" -> "bogus"), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
         case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.BadRequest)

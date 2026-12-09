@@ -87,7 +87,7 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 if (parseError.isEmpty) parseError = Some(ex)
                 null // nothing is cached for this header, so a later reference to it fails again
               case ex: InternalParsingException => // thrown by the HTTP/1 header value parser
-                if (parseError.isEmpty) parseError = Some(ParsingException(ex.info))
+                if (parseError.isEmpty) parseError = Some(new RequestParsing.HeaderParsingException(ex.info, ex.status))
                 null
             }
           }
