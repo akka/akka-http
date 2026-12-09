@@ -387,6 +387,68 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.expectBytes(2000)
         entityDataIn.expectComplete()
       }
+      def withMaxContentLength(settings: ClientConnectionSettings, max: Long = 10) = settings.withParserSettings(settings.parserSettings.withMaxContentLength(max))
+      abstract class WaitingForResponseWithLength(length: Long) extends WaitingForResponse {
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(
+          RawHeader(":status", "200"),
+          `Content-Type`(ContentTypes.`application/octet-stream`),
+          `Content-Length`(length)
+        ))
+        val response = user.expectResponse()
+      }
+      "fail entity stream when declared content-length exceeds max-content-length" inAssertAllStagesStopped new WaitingForResponseWithLength(100) {
+        override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        network.sendDATA(TheStreamId, endStream = false, ByteString("x" * 50))
+        entityDataIn.request(1)
+        entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
+      }
+      "accept entity with declared content-length within max-content-length" inAssertAllStagesStopped new WaitingForResponseWithLength(10) {
+        override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+        network.sendDATA(TheStreamId, endStream = true, ByteString("x" * 10))
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        entityDataIn.expectBytes(10)
+        entityDataIn.expectComplete()
+      }
+      "fail entity stream when body exceeds the declared content-length and max-content-length" inAssertAllStagesStopped new WaitingForResponseWithLength(5) {
+        override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("abcdefgh"))
+        network.sendDATA(TheStreamId, endStream = false, ByteString("ijklmnop"))
+        entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
+      }
+      Seq(200 -> "HEAD-style", 204 -> "204", 304 -> "304").foreach {
+        case (status, name) =>
+          s"not fail a $name response without body that declares a content-length over max-content-length" inAssertAllStagesStopped new WaitingForResponse {
+            override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+            network.sendHEADERS(TheStreamId, endStream = true, Seq(
+              RawHeader(":status", status.toString),
+              `Content-Length`(100)
+            ))
+            val response = user.expectResponse()
+            response.status.intValue shouldBe status
+            response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          }
+      }
+      "not limit entities without declared content-length by default" inAssertAllStagesStopped new WaitingForResponseData {
+        override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+        val chunk = ByteString("abcdefgh")
+        (1 to 3).foreach { _ =>
+          network.sendDATA(TheStreamId, endStream = false, chunk)
+          entityDataIn.expectBytes(chunk)
+        }
+        network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
+        entityDataIn.expectComplete()
+      }
+      "fail entities without declared content-length when limit-undeclared-length-entities is enabled" inAssertAllStagesStopped new WaitingForResponseData {
+        override def settings: ClientConnectionSettings =
+          withMaxContentLength(super.settings).mapHttp2Settings(_.withLimitUndeclaredLengthEntities(true))
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("abcdefgh"))
+        network.sendDATA(TheStreamId, endStream = false, ByteString("ijklmnop"))
+        entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
+      }
       "fail entity stream if peer sends RST_STREAM frame" inAssertAllStagesStopped new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)

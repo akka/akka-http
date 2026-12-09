@@ -40,6 +40,8 @@ private[http] trait Http2CommonSettings {
   def pingTimeout: FiniteDuration
 
   def goawayGracePeriod: FiniteDuration
+
+  def limitUndeclaredLengthEntities: Boolean
 }
 
 /**
@@ -114,6 +116,9 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
   def goawayGracePeriod: FiniteDuration
   def withGoawayGracePeriod(duration: FiniteDuration): Http2ServerSettings = copy(goawayGracePeriod = duration)
 
+  def limitUndeclaredLengthEntities: Boolean
+  override def withLimitUndeclaredLengthEntities(newValue: Boolean): Http2ServerSettings = copy(limitUndeclaredLengthEntities = newValue)
+
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalServerSettings]
   @InternalApi
@@ -142,6 +147,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     maxResets:                         Int,
     maxResetsInterval:                 FiniteDuration,
     goawayGracePeriod:                 FiniteDuration,
+    limitUndeclaredLengthEntities:     Boolean,
     internalSettings:                  Option[Http2InternalServerSettings]
   )
     extends Http2ServerSettings {
@@ -176,6 +182,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       maxResets = c.getInt("max-resets"),
       maxResetsInterval = c.getFiniteDuration("max-resets-interval"),
       goawayGracePeriod = c.getFiniteDuration("goaway-grace-period"),
+      limitUndeclaredLengthEntities = c.getBoolean("limit-undeclared-length-entities"),
       internalSettings = None, // no possibility to configure internal settings with config
     )
   }
@@ -235,6 +242,9 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   def goawayGracePeriod: FiniteDuration
   def withGoawayGracePeriod(duration: FiniteDuration): Http2ClientSettings = copy(goawayGracePeriod = duration)
 
+  def limitUndeclaredLengthEntities: Boolean
+  override def withLimitUndeclaredLengthEntities(newValue: Boolean): Http2ClientSettings = copy(limitUndeclaredLengthEntities = newValue)
+
   def baseConnectionBackoff: FiniteDuration
   def withBaseConnectionBackoff(backoff: FiniteDuration): Http2ClientSettings = copy(baseConnectionBackoff = backoff)
 
@@ -279,6 +289,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
     baseConnectionBackoff:              FiniteDuration,
     maxConnectionBackoff:               FiniteDuration,
     goawayGracePeriod:                  FiniteDuration,
+    limitUndeclaredLengthEntities:      Boolean,
     persistentConnectionRequestTimeout: FiniteDuration,
     persistentConnectionMaxAge:         FiniteDuration,
     persistentConnectionMaxRequests:    Int,
@@ -319,6 +330,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       baseConnectionBackoff = c.getFiniteDuration("base-connection-backoff"),
       maxConnectionBackoff = c.getFiniteDuration("max-connection-backoff"),
       goawayGracePeriod = c.getFiniteDuration("goaway-grace-period"),
+      limitUndeclaredLengthEntities = c.getBoolean("limit-undeclared-length-entities"),
       persistentConnectionRequestTimeout = c.getFiniteDuration("persistent-connection-request-timeout"),
       persistentConnectionMaxAge = c.getFiniteDuration("persistent-connection-max-age"),
       persistentConnectionMaxRequests = c.getInt("persistent-connection-max-requests"),

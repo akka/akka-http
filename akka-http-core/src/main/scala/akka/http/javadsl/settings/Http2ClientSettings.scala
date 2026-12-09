@@ -58,6 +58,9 @@ trait Http2ClientSettings { self: scaladsl.settings.Http2ClientSettings.Http2Cli
   def getGoawayGracePeriod: Duration = Duration.ofMillis(goawayGracePeriod.toMillis)
   def withGoawayGracePeriod(duration: Duration): Http2ClientSettings = copy(goawayGracePeriod = duration.toMillis.millis)
 
+  def getLimitUndeclaredLengthEntities: Boolean = limitUndeclaredLengthEntities
+  def withLimitUndeclaredLengthEntities(newValue: Boolean): Http2ClientSettings = copy(limitUndeclaredLengthEntities = newValue)
+
   def getPersistentConnectionRequestTimeout: Duration = Duration.ofMillis(persistentConnectionRequestTimeout.toMillis)
   def withPersistentConnectionRequestTimeout(timeout: Duration): Http2ClientSettings = copy(persistentConnectionRequestTimeout = timeout.toMillis.millis)
 

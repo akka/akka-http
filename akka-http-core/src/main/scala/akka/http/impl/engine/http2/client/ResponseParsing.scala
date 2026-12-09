@@ -13,7 +13,7 @@ import akka.http.impl.engine.server.HttpAttributes
 import akka.http.scaladsl.model
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.model.headers.`Tls-Session-Info`
-import akka.http.scaladsl.settings.ParserSettings
+import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.stream.Attributes
 import akka.util.OptionVal
 
@@ -23,16 +23,16 @@ import scala.collection.immutable.VectorBuilder
 
 @InternalApi
 private[http2] object ResponseParsing {
-  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ParserSettings, attributes: Attributes): Http2SubStream => HttpResponse = { subStream =>
+  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, attributes: Attributes): Http2SubStream => HttpResponse = { subStream =>
 
     val tlsSessionInfoHeader: Option[`Tls-Session-Info`] =
-      if (settings.includeTlsSessionInfoHeader) {
+      if (settings.parserSettings.includeTlsSessionInfoHeader) {
         attributes.get[HttpAttributes.TLSSessionInfo].map(sslSessionInfo =>
           model.headers.`Tls-Session-Info`(sslSessionInfo.session))
       } else None
 
     val sslSessionAttribute: Option[SSLSession] =
-      if (settings.includeSslSessionAttribute)
+      if (settings.parserSettings.includeSslSessionAttribute)
         attributes.get[HttpAttributes.TLSSessionInfo].map(_.session)
       else
         None
@@ -50,7 +50,10 @@ private[http2] object ResponseParsing {
         // https://httpwg.org/specs/rfc7540.html#rfc.section.8.1.2.4: these pseudo header fields are mandatory for a response
         checkRequiredPseudoHeader(":status", status)
 
-        val entity = subStream.createEntity(contentLength, contentType)
+        val entity = subStream.createEntity(
+          contentLength, contentType,
+          settings.parserSettings.maxContentLength,
+          settings.http2Settings.limitUndeclaredLengthEntities)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
