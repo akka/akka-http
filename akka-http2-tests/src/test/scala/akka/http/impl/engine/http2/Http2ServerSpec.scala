@@ -526,6 +526,30 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.statusOf(frames) should ===(Some("200"))
           frames.last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
         }
+        "not give the peer stream-level credit for request data that is discarded" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.cancel()
+          val streamWindowBefore = network.remainingWindowForIncomingData(TheStreamId)
+          network.sendDATAInFrames(TheStreamId, 60000)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          network.remainingWindowForIncomingData(TheStreamId) should ===(streamWindowBefore - 60000)
+        }
+        "ignore trailing HEADERS that arrive after RST_STREAM was sent" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.cancel()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
+
+          // trailers that the client sent before it saw the reset
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          network.expectNoBytes(200.millis)
+        }
         "count request data that arrives after RST_STREAM was sent toward the connection window" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
             super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -1019,6 +1043,24 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
         handleEarlyWindowUpdateCorrectly(endStreamSeen = false)
         handleEarlyWindowUpdateCorrectly(endStreamSeen = true)
+      }
+    }
+
+    "collecting request data for a strict entity" should {
+      "return credit for the collected data when the peer resets the stream" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1).withMinCollectStrictEntitySize(50000))
+
+        val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)
+        // the data stays below min-collect-strict-entity-size, so the request is never dispatched
+        (0 until 5).foreach { i =>
+          val streamId = 1 + i * 2
+          network.sendRequestHEADERS(streamId, request, endStream = false)
+          network.sendDATAInFrames(streamId, 40000)
+          network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
       }
     }
 

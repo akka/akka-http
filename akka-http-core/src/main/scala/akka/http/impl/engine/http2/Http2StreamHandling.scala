@@ -145,7 +145,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   private def resetMalformed(streamId: Int): StreamState = {
     debug(s"Resetting stream [$streamId] with PROTOCOL_ERROR because its DATA does not match the declared content-length")
-    multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+    sendReset(streamId, ErrorCode.PROTOCOL_ERROR)
     Closed
   }
 
@@ -191,9 +191,27 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // Asks the peer to stop sending the rest of a request after the response was completed (RFC 9113, section 8.1)
   private def resetWithNoError(streamId: Int): StreamState = {
     val reset = RstStreamFrame(streamId, ErrorCode.NO_ERROR)
-    if (pullingFrame) resetAfterFrame = reset
-    else multiplexer.pushControlFrame(reset)
+    if (pullingFrame) {
+      rememberReset(streamId)
+      resetAfterFrame = reset
+    } else sendReset(streamId, ErrorCode.NO_ERROR)
     Closed
+  }
+
+  // Frames that the peer sent before it saw our RST_STREAM are ignored (RFC 9113, section 5.1), so remember recent resets.
+  private val MaxRememberedResets = 1000
+  private val streamsResetByUs = new java.util.LinkedHashSet[Int]
+  private def rememberReset(streamId: Int): Unit = {
+    streamsResetByUs.add(streamId)
+    if (streamsResetByUs.size > MaxRememberedResets) {
+      val oldest = streamsResetByUs.iterator()
+      oldest.next()
+      oldest.remove()
+    }
+  }
+  private def sendReset(streamId: Int, errorCode: ErrorCode): Unit = {
+    rememberReset(streamId)
+    multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
   }
 
   private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
@@ -262,7 +280,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def resetStream(streamId: Int, errorCode: ErrorCode): Unit = {
     updateState(streamId, _ => Closed, "resetStream") // force stream to be closed
-    multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+    sendReset(streamId, errorCode)
   }
 
   /**
@@ -389,7 +407,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (event.isInstanceOf[ParsedHeadersFrame] && activeStreamCount() > settings.maxConcurrentStreams) {
         // When trying to open a new Stream, if that op would exceed the maxConcurrentStreams, then refuse the op
         debug("Peer trying to open stream that would exceed `maxConcurrentStreams`, refusing stream")
-        multiplexer.pushControlFrame(RstStreamFrame(event.streamId, ErrorCode.REFUSED_STREAM))
+        sendReset(event.streamId, ErrorCode.REFUSED_STREAM)
         Closed
       } else
         expectIncomingStream(event, HalfClosedRemoteWaitingForOutgoingStream(0), OpenReceivingDataFirst(_, 0))
@@ -428,10 +446,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
-        multiplexer.pushControlFrame(RstStreamFrame(headers.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(headers.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {} // nothing to do here
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
+      totalBufferedData -= collectedData.length
+      creditConnectionWindow()
+    }
   }
   case class OpenReceivingDataFirst(buffer: IncomingStreamBuffer, extraInitialWindow: Int = 0) extends ReceivingDataWithBuffer(HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)) {
     override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState =
@@ -439,7 +460,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       else {
         outStream.cancelStream()
         shutdown()
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = halfClosedLocal(buffer)
@@ -449,7 +470,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
         shutdown()
-        multiplexer.pushControlFrame(RstStreamFrame(buffer.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(buffer.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
   }
@@ -478,7 +499,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (outStream.increaseWindow(windowUpdate.windowSizeIncrement)) this
       else {
         outStream.cancelStream()
-        multiplexer.pushControlFrame(RstStreamFrame(windowUpdate.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(windowUpdate.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       }
 
@@ -609,7 +630,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (outStream.increaseWindow(delta)) this
       else {
         shutdown()
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       }
   }
@@ -632,7 +653,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case w: WindowUpdateFrame =>
         // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
         if (extraInitialWindow.toLong + w.windowSizeIncrement > Int.MaxValue) {
-          multiplexer.pushControlFrame(RstStreamFrame(w.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+          sendReset(w.streamId, ErrorCode.FLOW_CONTROL_ERROR)
           Closed
         } else copy(extraInitialWindow = extraInitialWindow + w.windowSizeIncrement)
       case _ => receivedUnexpectedFrame(event)
@@ -642,7 +663,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (outStream.increaseWindow(extraInitialWindow)) HalfClosedRemoteSendingData(outStream)
       else {
         outStream.cancelStream()
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = Closed
@@ -677,6 +698,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
         else creditConnectionWindow()
         this
+      case _ if streamsResetByUs.contains(event.streamId) => this
       case _ =>
         receivedUnexpectedFrame(event)
     }
@@ -699,7 +721,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         incomingStreamCancelled(streamId)
       } else {
         debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-        multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+        sendReset(streamId, ErrorCode.CANCEL)
         // FIXME: go through state machine and don't manipulate vars directly here
         streamStates.remove(streamId)
         wasClosed = true
@@ -740,7 +762,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         outstandingStreamWindow -= data.sizeInWindow
         if (outstandingStreamWindow < 0) {
           shutdown()
-          multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+          sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
           multiplexer.closeStream(streamId)
           if (discarding) wasClosed = true
@@ -754,8 +776,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           if (!outlet.isClosed)
             outlet.fail(contentLengthException(streamId, s"Received $comparison the content-length of $declaredLength bytes declared for stream [$streamId]"))
         } else if (discarding) {
+          // only the connection window is credited (by the caller), so the peer stops sending on this stream
           totalBufferedData -= data.payload.length
-          updateWindows()
         } else {
           buffer ++= data.payload
           debug(s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
@@ -1002,10 +1024,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case pcse: PeerClosedStreamException if pcse.numericErrorCode == Http2Protocol.ErrorCode.NO_ERROR.id =>
           // peer aborted transmission gracefully (NO_ERROR), cancel the stream rather than treating it as an error
           streamFailureLog.debug(s"$streamKind stream for [stream $streamId] was cancelled with NO_ERROR. Cancelling stream.")
-          multiplexer.pushControlFrame(RstStreamFrame(streamId, Http2Protocol.ErrorCode.CANCEL))
+          sendReset(streamId, Http2Protocol.ErrorCode.CANCEL)
         case _ =>
           streamFailureLog.warning(ex, s"$streamKind stream for [stream $streamId] failed with '${ex.getMessage}'. Resetting stream.")
-          multiplexer.pushControlFrame(RstStreamFrame(streamId, Http2Protocol.ErrorCode.INTERNAL_ERROR))
+          sendReset(streamId, Http2Protocol.ErrorCode.INTERNAL_ERROR)
       }
       handleOutgoingFailed(streamId, ex)
       cleanupStream()
