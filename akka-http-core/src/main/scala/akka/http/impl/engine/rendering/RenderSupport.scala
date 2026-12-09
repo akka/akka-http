@@ -55,10 +55,6 @@ private[http] object RenderSupport {
       SourceShape(frst.out)
     })
 
-  def requireNoCrLf(s: String, what: String): Unit =
-    if (s.indexOf('\r') >= 0 || s.indexOf('\n') >= 0)
-      throw new IllegalArgumentException(s"$what must not contain CR or LF characters")
-
   def renderEntityContentType(r: Rendering, entity: HttpEntity): r.type = {
     val ct = entity.contentType
 

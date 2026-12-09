@@ -1009,6 +1009,44 @@ class HttpServerSpec extends AkkaSpec(
       netOut.expectComplete()
     })
 
+    "log error and render a 500 response when the response cannot be rendered, keeping the connection usable" in assertAllStagesStopped(new TestSetup {
+      send("""GET /bad HTTP/1.1
+             |Host: example.com
+             |
+             |""".stripMarginWithNewline("\r\n"))
+      expectRequest()
+
+      EventFilter.error("Rendering of response failed with 'Status reason phrase must not contain CR or LF characters'. Sending out 500 response instead.", occurrences = 1).intercept {
+        responses.sendNext(HttpResponse(StatusCodes.custom(299, "x\u010D\u010AInjected: yes")))
+      }
+
+      expectResponseWithWipedDate(
+        """HTTP/1.1 500 Internal Server Error
+          |Server: akka-http/test
+          |Date: XXXX
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 35
+          |
+          |There was an internal server error.""")
+
+      send("""GET /good HTTP/1.1
+             |Host: example.com
+             |
+             |""".stripMarginWithNewline("\r\n"))
+      expectRequest()
+      responses.sendNext(HttpResponse())
+      expectResponseWithWipedDate(
+        """HTTP/1.1 200 OK
+          |Server: akka-http/test
+          |Date: XXXX
+          |Content-Length: 0
+          |
+          |""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
     "correctly consume and render large requests and responses" in assertAllStagesStopped(new TestSetup {
       send("""POST / HTTP/1.1
              |Host: example.com

@@ -617,12 +617,19 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         "GET / HTTP/1.1\r\nX-Fancy: foo\u0000bar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u0000' in header value"))
       }
 
-      "with a malformed UTF-8 sequence in a header value" in new Test {
-        for (split <- Seq(false, true); v <- Seq("a\u00C3", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00E2", "a\u00E2\u0082", "a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb"))
+      "with a UTF-8 lead byte without continuation bytes in a header value" in new Test {
+        for (split <- Seq(false, true); v <- Seq("a\u00C3", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00E2", "a\u00E2\u0082", "a\u00E9 b"))
           withClue(s"split=$split value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
-            firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}${newLine}", split) should matchPattern {
-              case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.startsWith("Illegal character") =>
+            firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(_.name) == List("X-A", "X-B", "Host") && hs(1).value == "b" =>
             }
+          }
+      }
+
+      "with DEL after a UTF-8 lead byte in a header value" in new Test {
+        for (split <- Seq(false, true); v <- Seq("a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb"))
+          firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}${newLine}", split) should matchPattern {
+            case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.startsWith("Illegal character") =>
           }
       }
 

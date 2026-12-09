@@ -5,6 +5,8 @@
 package akka.http.impl.engine.client
 
 import akka.http.impl.util.AkkaSpecWithMaterializer
+import akka.http.scaladsl.ClientTransport
+import akka.stream.scaladsl.Tcp
 import akka.http.impl.util.EnhancedString
 import akka.http.scaladsl.model.headers.{ BasicHttpCredentials, HttpCredentials }
 import akka.http.scaladsl.settings.ClientConnectionSettings
@@ -13,6 +15,7 @@ import akka.stream.testkit.scaladsl.{ TestSink, TestSource }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber, Utils }
 import akka.util.ByteString
 
+import org.scalatest.concurrent.PatienceConfiguration.Timeout
 import scala.concurrent.duration._
 
 class HttpsProxyGraphStageSpec extends AkkaSpecWithMaterializer {
@@ -77,9 +80,25 @@ class HttpsProxyGraphStageSpec extends AkkaSpecWithMaterializer {
       }
     }
 
-    "reject a target host name containing CR or LF" in new Context {
-      an[IllegalArgumentException] should be thrownBy
-        HttpsProxyGraphStage("akka.io\r\nX-Injected: yes", targetPort, clientSettings, None)
+    "fail the stream for a target host name containing CR or LF" in new Context {
+      // the host name is written as bytes, so chars with a CR or LF low byte count as well
+      for (host <- Seq("akka.io\r\nX-Injected: yes", "akka.io\nX-Injected: yes", "akka.io\u010D\u010AX-Injected: yes")) {
+        val proxyFlow = Flow.fromSinkAndSource(Sink.ignore, Source.maybe[ByteString])
+        val sink = TestSource[ByteString]()
+          .via(HttpsProxyGraphStage(host, targetPort, clientSettings, None).join(proxyFlow))
+          .runWith(TestSink())
+        sink.request(1)
+        sink.expectError() shouldBe an[IllegalArgumentException]
+      }
+    }
+
+    "fail the connection of the proxy transport for a target host name containing CR or LF" in new Context {
+      val proxy = Tcp(system).bind("127.0.0.1", 0).to(Sink.foreach[Tcp.IncomingConnection](_.handleWith(Flow[ByteString].drop(1000)))).run().futureValue
+      try {
+        val flow = ClientTransport.httpsProxy(proxy.localAddress).connectTo("akka.io\u010D\u010AX-Injected: yes", 443, clientSettings)
+        val result = Source.maybe[ByteString].via(flow).runWith(Sink.head)
+        result.failed.futureValue(Timeout(10.seconds)) shouldBe an[IllegalArgumentException]
+      } finally proxy.unbind().futureValue
     }
 
     "treat any 2xx response for CONNECT message as successful" in new Context {

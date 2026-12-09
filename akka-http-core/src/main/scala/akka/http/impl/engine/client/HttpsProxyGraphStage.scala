@@ -9,7 +9,6 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.parsing.HttpMessageParser.StateResult
 import akka.http.impl.engine.parsing.ParserOutput.{ NeedMoreData, RemainingBytes, ResponseStart }
 import akka.http.impl.engine.parsing.{ HttpHeaderParser, HttpResponseParser, ParserOutput }
-import akka.http.impl.engine.rendering.RenderSupport
 import akka.http.impl.util.ByteStringRendering
 import akka.http.impl.util.Rendering.CrLf
 import akka.http.scaladsl.model.headers.{ HttpCredentials, `Proxy-Authorization` }
@@ -19,6 +18,8 @@ import akka.stream.scaladsl.BidiFlow
 import akka.stream.stage._
 import akka.stream.{ Attributes, BidiShape, Inlet, Outlet }
 import akka.util.ByteString
+
+import scala.util.Try
 
 /** INTERNAL API */
 @InternalApi
@@ -55,12 +56,16 @@ private final class HttpsProxyGraphStage(
 
   override def shape: BidiShape[ByteString, ByteString, ByteString, ByteString] = BidiShape.apply(sslIn, bytesOut, bytesIn, sslOut)
 
-  private val connectMsg = {
-    RenderSupport.requireNoCrLf(targetHostName, "Proxy target host name")
-    val r = new ByteStringRendering(256)
+  private def renderConnectMsg(): ByteString = {
+    val hostRendering = new ByteStringRendering(64)
+    val cp = hostRendering.checkpoint
+    hostRendering ~~ targetHostName
+    hostRendering.requireNoCrLfSince(cp, "Proxy target host name")
+    val host = hostRendering.get
 
-    r ~~ "CONNECT " ~~ targetHostName ~~ ':' ~~ targetPort ~~ " HTTP/1.1" ~~ CrLf
-    r ~~ "Host: " ~~ targetHostName ~~ CrLf
+    val r = new ByteStringRendering(256)
+    r ~~ "CONNECT " ~~ host ~~ ':' ~~ targetPort ~~ " HTTP/1.1" ~~ CrLf
+    r ~~ "Host: " ~~ host ~~ CrLf
     proxyAuthorization.foreach { creds =>
       r ~~ `Proxy-Authorization`(creds)
     }
@@ -70,6 +75,10 @@ private final class HttpsProxyGraphStage(
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) with StageLogging {
     private var state: State = Starting
+    private val connectMsg = Try(renderConnectMsg())
+
+    // a target host that cannot be rendered fails the stream, so that the failure reaches the request
+    override def preStart(): Unit = connectMsg.failed.foreach(failStage)
 
     lazy val parser = {
       val p = new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
@@ -161,7 +170,7 @@ private final class HttpsProxyGraphStage(
         state match {
           case Starting =>
             log.debug(s"TCP connection to HTTP(S) proxy connection established. Sending CONNECT {}:{} to HTTP(S) proxy", targetHostName, targetPort)
-            push(bytesOut, connectMsg)
+            push(bytesOut, connectMsg.get)
             state = Connecting
           case Connecting =>
           // don't need to do anything

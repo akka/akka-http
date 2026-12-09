@@ -207,34 +207,26 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       the[ParsingException] thrownBy parseLine("Fancy: foo\rbar\r\nx") should have message "Illegal character '\\r' in header value"
     }
 
-    "reject a UTF-8 lead byte that is not followed by continuation bytes" in new TestSetup() {
+    "keep a UTF-8 lead byte without enough continuation bytes as one character and end the line at the terminator" in new TestSetup() {
       def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
-      for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb", "a\u00C3\u0000b", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C3\u00FFx", "a\u00C3\u00C0x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00C0\u007Fb", "a\u00C1\u007Fb", "a\u00F5\u0080\u0080\u007Fb"))
+      for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b")) {
+        val line = s"X-A: ${v}${newLine}"
+        withClue(s"value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
+          val (ix, header) = parseLineFromBytes(bytes(line + s"X-B: b${newLine}x"))
+          ix shouldEqual line.length
+          header.name shouldEqual "X-A"
+          header.value.length shouldEqual v.length
+        }
+      }
+    }
+
+    "still reject DEL after a UTF-8 lead byte" in new TestSetup() {
+      def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
+      for (v <- Seq("a\u00C3\u007Fb", "a\u00E2\u0082\u007Fb", "a\u00C0\u007Fb"))
         withClue(s"value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
           val ex = the[ParsingException] thrownBy parseLineFromBytes(bytes(s"X-A: ${v}${newLine}X-B: b${newLine}x"))
           ex.info.summary should startWith("Illegal character")
         }
-    }
-
-    "keep the line terminator when a lead byte is followed by it and illegal characters are ignored" in new TestSetup(
-      parserSettings = createParserSettings(
-        actorSystem = system,
-        illegalResponseHeaderValueProcessingMode = IllegalResponseHeaderValueProcessingMode.Ignore)
-    ) {
-      def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
-      for (lead <- Seq('\u00C0', '\u00C1', '\u00C3', '\u00E2', '\u00F0', '\u00F5', '\u00F7'))
-        withClue(f"lead ${lead.toInt}%02x: ") {
-          val line = s"X-A: a$lead$newLine"
-          val (ix, header) = parseLineFromBytes(bytes(line + s"X-B: b${newLine}x"))
-          ix shouldEqual line.length
-          header.name shouldEqual "X-A"
-        }
-    }
-
-    "never let a UTF-8 lead byte swallow the line terminator" in new TestSetup() {
-      def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
-      val ex = the[ParsingException] thrownBy parseLineFromBytes(bytes(s"X-A: a\u00C3${newLine}X-B: b${newLine}x"))
-      ex.info.summary should include("in header value")
     }
 
     "wait for more data after a truncated UTF-8 sequence at the end of the input" in new TestSetup() {

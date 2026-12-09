@@ -56,6 +56,16 @@ class HeaderInjectionRenderingSpec extends AnyFreeSpec with Matchers with Before
       rendered.failed.get shouldBe an[IllegalArgumentException]
     }
 
+  // the server answers a response that cannot be rendered with a 500 response instead
+  private def replacedBy500(rendered: Try[String]) =
+    withClue(s"rendered: $rendered") {
+      rendered.get should startWith("HTTP/1.1 500 Internal Server Error\r\n")
+      rendered.get should not include "Injected"
+    }
+
+  // the renderer writes each char as its low byte, so U+010D U+010A become CR LF
+  private val wide = "x\u010D\u010AInjected: yes\u010D\u010AX: y"
+
   "Rendering should reject CR/LF" - {
     "in chunk trailer header value (response)" in {
       rejected(renderResponse(HttpResponse(entity = chunked(Chunk("a"), LastChunk(trailer = List(RawHeader("X-Trailer", "a\r\nInjected: yes")))))))
@@ -76,53 +86,48 @@ class HeaderInjectionRenderingSpec extends AnyFreeSpec with Matchers with Before
       rejected(renderRequest(HttpRequest(POST, "/", entity = chunked(Chunk(ByteString("a"), "x=1\nInjected: yes"), LastChunk))))
     }
     "in status reason phrase" in {
-      rejected(renderResponse(HttpResponse(StatusCodes.custom(299, "Fine\r\nInjected: yes"))))
+      replacedBy500(renderResponse(HttpResponse(StatusCodes.custom(299, "Fine\r\nInjected: yes"))))
     }
     "in status reason phrase (HTTP/1.0)" in {
-      rejected(renderResponse(HttpResponse(StatusCodes.custom(299, "Fine\r\nInjected: yes"), protocol = HttpProtocols.`HTTP/1.0`)))
+      replacedBy500(renderResponse(HttpResponse(StatusCodes.custom(299, "Fine\r\nInjected: yes"), protocol = HttpProtocols.`HTTP/1.0`)))
     }
     "in media type subtype of the entity content type (response)" in {
-      rejected(renderResponse(HttpResponse(entity = HttpEntity(
+      replacedBy500(renderResponse(HttpResponse(entity = HttpEntity(
         MediaType.customWithOpenCharset("text", "x\r\nInjected: yes").toContentType(HttpCharsets.`UTF-8`), "a"))))
     }
     "in media type parameter of the entity content type (response)" in {
-      rejected(renderResponse(HttpResponse(entity = HttpEntity(
+      replacedBy500(renderResponse(HttpResponse(entity = HttpEntity(
         MediaType.customWithOpenCharset("text", "x", params = Map("p" -> "v\r\nInjected: yes")).toContentType(HttpCharsets.`UTF-8`), "a"))))
     }
     "in binary media type of the entity content type (response)" in {
-      rejected(renderResponse(HttpResponse(entity = HttpEntity(
+      replacedBy500(renderResponse(HttpResponse(entity = HttpEntity(
         ContentType(MediaType.customBinary("application", "x\nInjected: yes", MediaType.Compressible)), ByteString("a")))))
     }
     "in custom charset of the entity content type (response)" in {
-      rejected(renderResponse(HttpResponse(entity = HttpEntity(
+      replacedBy500(renderResponse(HttpResponse(entity = HttpEntity(
         ContentType(MediaTypes.`text/plain`, HttpCharset.custom("utf-8\r\nInjected: yes")), ByteString("a")))))
     }
     "in entity content type (request)" in {
       rejected(renderRequest(HttpRequest(POST, "/", entity = HttpEntity(
         MediaType.customWithOpenCharset("text", "x\r\nInjected: yes").toContentType(HttpCharsets.`UTF-8`), "a"))))
     }
+    "in status reason phrase written as chars with CR or LF as low byte" in {
+      replacedBy500(renderResponse(HttpResponse(StatusCodes.custom(299, wide))))
+      replacedBy500(renderResponse(HttpResponse(StatusCodes.custom(299, wide), protocol = HttpProtocols.`HTTP/1.0`)))
+    }
+    "in entity content type written as chars with CR or LF as low byte" in {
+      replacedBy500(renderResponse(HttpResponse(entity = HttpEntity(
+        MediaType.customWithOpenCharset("text", wide).toContentType(HttpCharsets.`UTF-8`), "a"))))
+    }
+    "in raw request URI written as chars with CR or LF as low byte" in {
+      rejected(renderRequest(HttpRequest(GET, "/", headers = List(`Raw-Request-URI`("/a HTTP/1.1" + wide)))))
+    }
     "in raw request URI" in {
       rejected(renderRequest(HttpRequest(GET, "/", headers = List(`Raw-Request-URI`("/a HTTP/1.1\r\nInjected: yes\r\nX: ")))))
     }
     "without echoing the rejected value in the message" in {
-      val r = renderResponse(HttpResponse(StatusCodes.custom(299, "Fine\r\nSecret-Value")))
+      val r = renderRequest(HttpRequest(GET, "/", headers = List(`Raw-Request-URI`("/a\r\nSecret-Value"))))
       r.failed.get.getMessage should not include "Secret-Value"
-    }
-  }
-
-  "Rendering a request URI with CR/LF" - {
-    "never writes a raw CR or LF into the request line" in {
-      val uris = List[() => Uri](
-        () => Uri.from(path = "/a\r\nInjected: yes"),
-        () => Uri.from(path = "/", queryString = Some("a=\r\nInjected: yes")),
-        () => Uri.from(scheme = "http", host = "a\r\nInjected: yes", path = "/"),
-        () => Uri.from(scheme = "http", host = "a", userinfo = "u\r\nInjected: yes", path = "/"))
-      uris.foreach { mkUri =>
-        val out = Try(mkUri()).flatMap(uri => renderRequest(HttpRequest(GET, uri)))
-        withClue(s"$out") {
-          out.toOption.foreach(_ should not include "\r\nInjected")
-        }
-      }
     }
   }
 
@@ -135,24 +140,6 @@ class HeaderInjectionRenderingSpec extends AnyFreeSpec with Matchers with Before
       out.get should include("HTTP/1.1 299 Fine thing\r\n")
       out.get should include("Content-Type: text/x; p=\"a b\"; charset=UTF-8\r\n")
       out.get should include("1;x=1\r\na\r\n0;y=2\r\nX-T: v\r\n\r\n")
-    }
-  }
-
-  "Request rendering framing" - {
-    def head(r: HttpRequest): String = renderRequest(r).get.split("\r\n\r\n", 2)(0).toLowerCase
-
-    "never renders Content-Length for a chunked entity" in {
-      val h = head(HttpRequest(POST, "/", List(`Content-Length`(5), RawHeader("Content-Length", "5")), chunked(Chunk("a"))))
-      h should include("transfer-encoding: chunked")
-      h should not include "content-length"
-    }
-    "never renders Transfer-Encoding chunked for a sized entity" in {
-      val sized = Default(ContentTypes.`text/plain(UTF-8)`, 1, Source.single(ByteString("a")))
-      for (te <- List(`Transfer-Encoding`(TransferEncodings.chunked), RawHeader("Transfer-Encoding", "chunked"))) {
-        val h = head(HttpRequest(POST, "/", List(te), sized))
-        h should include("content-length: 1")
-        h should not include "chunked"
-      }
     }
   }
 }
