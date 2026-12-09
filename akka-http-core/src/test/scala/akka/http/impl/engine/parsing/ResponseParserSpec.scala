@@ -336,7 +336,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       val pieces = input.grouped(8).toVector
       val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
       parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
-      val threads = java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+      val threads: com.sun.management.ThreadMXBean = java.lang.management.ManagementFactory.getThreadMXBean match {
+        case t: com.sun.management.ThreadMXBean if t.isThreadAllocatedMemorySupported =>
+          t.setThreadAllocatedMemoryEnabled(true)
+          t
+        case _ => cancel("thread allocation counters are not supported on this JVM")
+      }
       val allocatedBefore = threads.getThreadAllocatedBytes(Thread.currentThread().getId)
       var messageEnds = 0
       pieces.foreach { piece =>
