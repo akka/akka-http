@@ -567,7 +567,10 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         ("after last chunk size", "0\n\r\n", "bare LF after chunk size"),
         ("ending the chunk trailer", "0\r\n\n", "bare LF in chunk trailer"),
         ("ending a chunk trailer with headers", "0\r\nFoo: bar\r\n\n", "bare LF in chunk trailer"),
-        ("after a chunk trailer header", "0\r\nFoo: bar\n\r\n", "bare LF in chunk trailer"))
+        ("after a chunk trailer header", "0\r\nFoo: bar\n\r\n", "bare LF in chunk trailer"),
+        ("before a folded chunk trailer line", "0\r\nFoo: a\n b\r\n\r\n", "bare LF in chunk trailer"),
+        ("in a later line of a folded chunk trailer", "0\r\nFoo: a\r\n b\n c\r\n\r\n", "bare LF in chunk trailer"),
+        ("before a folded chunk trailer line with a tab", "0\r\nFoo: a\n\tb\r\n\r\n", "bare LF in chunk trailer"))
 
       rejected("an illegal chunk size line")(
         ("whitespace between size digits", "1 0\r\n0123456789abcdef\r\n0\r\n\r\n", "Illegal character '0' in chunk start"),
@@ -897,7 +900,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       }
 
       "a malformed Transfer-Encoding header is rejected instead of framing by Content-Length" - {
-        Seq("chunked,", ", chunked", "chunked,,", "chunked;q=1", "chunked ;x=y", "xchunked", "chunked chunked").foreach { value =>
+        Seq("chunked,", ", chunked", "chunked,,", "chunked;q=1", "chunked ;x=y", "chunked chunked", "\"chunked\"", "chunked, \u00e9").foreach { value =>
           s"[$value]" in new Test {
             Seq(s"PATCH /data HTTP/1.1\r\nHost: ping\r\nTransfer-Encoding: $value\r\nContent-Length: 5\r\n\r\nhello") should
               rawMessageStartError(BadRequest)

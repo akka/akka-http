@@ -319,6 +319,12 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     }
   }
 
+  // the header parser also accepts a bare LF inside an obs-fold, so every LF in the line needs a CR before it
+  @tailrec private def hasBareLf(input: ByteString, lineStart: Int, ix: Int, end: Int): Boolean =
+    if (ix >= end) false
+    else if (byteChar(input, ix) == '\n' && (ix == lineStart || byteChar(input, ix - 1) != '\r')) true
+    else hasBareLf(input, lineStart, ix + 1, end)
+
   @tailrec private def parseChunkTrailer(input: ByteString, isLastMessage: Boolean, extension: String, lineStart: Int,
                                          headers: List[HttpHeader] = Nil, headerCount: Int = 0): StateResult = {
     var errorInfo: ErrorInfo = null
@@ -333,7 +339,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     if (needMoreData)
       continue(input, lineStart)(parseChunkTrailerAux(isLastMessage, extension, headers, headerCount))
     else if (errorInfo eq null) {
-      if (!(byteChar(input, lineEnd - 2) == '\r' && byteChar(input, lineEnd - 1) == '\n'))
+      if (hasBareLf(input, lineStart, lineStart, lineEnd))
         failEntityStream("Illegal chunk framing: bare LF in chunk trailer, CRLF required")
       else headerParser.resultHeader match {
         case EmptyHeader =>
