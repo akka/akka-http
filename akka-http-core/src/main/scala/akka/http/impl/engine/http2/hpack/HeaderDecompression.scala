@@ -65,6 +65,8 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
             }
 
             try {
+              RequestParsing.validateFieldName(name)
+              RequestParsing.validateFieldValue(name, value)
               name match {
                 case "content-type"   => handle(ContentType.parse(name, value, parserSettings))
                 case ":authority"     => handle(Authority.parse(name, value, parserSettings))
@@ -73,7 +75,10 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 case ":scheme"        => handle(Scheme.parse(name, value, parserSettings))
                 case "content-length" => handle(ContentLength.parse(name, value, parserSettings))
                 case "cookie"         => handle(Cookie.parse(name, value, parserSettings))
-                case x if x(0) == ':' => handle(value)
+                case ":status" =>
+                  Status.validate(value)
+                  handle(value)
+                case x if x(0) == ':' => RequestParsing.parseError(s"Unknown pseudo-header '$x'", x)
                 case _ =>
                   // cannot use OtherHeader.parse because that doesn't has access to header parser
                   val header = parseHeaderPair(httpHeaderParser, name, value)

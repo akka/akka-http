@@ -11,6 +11,7 @@ import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode.FLOW_CONTROL_ERROR
 import akka.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import akka.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
+import akka.http.impl.engine.http2.RequestParsing.isLegacyConnectionField
 import akka.http.impl.engine.http2.client.ResponseParsing
 import akka.http.impl.engine.parsing.HttpHeaderParser
 import akka.http.impl.engine.http2.client.PersistentConnection
@@ -49,7 +50,7 @@ private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, master
     val trailers = headers.keyValuePairs.collect {
       case (name, _) if name.startsWith(":") =>
         throw new Http2ProtocolException(s"Malformed response trailer: Unexpected pseudo-header '$name' in trailer")
-      case (name, value) =>
+      case (name, value) if !isLegacyConnectionField(name) =>
         value match {
           case h: HttpHeader   => h
           case ct: ContentType => `Content-Type`(ct)

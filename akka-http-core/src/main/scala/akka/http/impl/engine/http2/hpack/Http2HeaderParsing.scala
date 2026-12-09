@@ -9,7 +9,7 @@ import akka.http.impl.engine.http2.RequestParsing
 import akka.http.impl.engine.http2.RequestParsing.parseError
 import akka.http.scaladsl.model
 import akka.http.scaladsl.model.HttpHeader.ParsingResult
-import model.{ HttpHeader, HttpMethod, HttpMethods, IllegalUriException, ParsingException, StatusCode, Uri }
+import model.{ HttpHeader, HttpMethod, HttpMethods, IllegalUriException, ParsingException, StatusCode, StatusCodes, Uri }
 import akka.http.scaladsl.settings.ParserSettings
 
 @InternalApi
@@ -27,7 +27,7 @@ private[akka] object Http2HeaderParsing {
     override def parse(name: String, value: String, parserSettings: ParserSettings): HttpMethod =
       HttpMethods.getForKey(value)
         .orElse(parserSettings.customMethods(value))
-        .getOrElse(RequestParsing.parseError(s"Unknown HTTP method: '$value'", ":method"))
+        .getOrElse(RequestParsing.parseError(s"Unknown HTTP method: '${RequestParsing.escaped(value)}'", ":method"))
   }
   object PathAndQuery extends HeaderParser[(Uri.Path, Option[String])](":path") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): (Uri.Path, Option[String]) =
@@ -47,18 +47,35 @@ private[akka] object Http2HeaderParsing {
       }
   }
   object Status extends HeaderParser[StatusCode](":status") {
-    override def parse(name: String, value: String, parserSettings: ParserSettings): StatusCode =
-      value.toInt
+    override def parse(name: String, value: String, parserSettings: ParserSettings): StatusCode = {
+      validate(value)
+      val code = value.toInt
+      StatusCodes.getForKey(code).orElse(parserSettings.customStatusCodes(code)).getOrElse(
+        try StatusCodes.custom(code, "")
+        catch { case _: IllegalArgumentException => parseError(s"Illegal response status code: $code", ":status") })
+    }
+
+    /** Checks the shape only. */
+    def validate(value: String): Unit =
+      if (value.length != 3 || !value.forall(c => c >= '0' && c <= '9'))
+        parseError(s"Invalid :status pseudo-header: '${RequestParsing.escaped(value)}'", ":status")
   }
   object ContentType extends HeaderParser[model.ContentType]("content-type") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): model.ContentType =
       model.ContentType.parse(value) match {
         case Right(tpe) => tpe
         case Left(_) =>
-          parseError(s"Invalid content-type: '$value'", "content-type")
+          parseError(s"Invalid content-type: '${RequestParsing.escaped(value)}'", "content-type")
       }
   }
-  object ContentLength extends Verbatim("content-length")
+  object ContentLength extends Verbatim("content-length") {
+    override def parse(name: String, value: String, parserSettings: ParserSettings): String = {
+      // digits only (RFC 9110 8.6), which also excludes signs and lists
+      if (value.isEmpty || !value.forall(c => c >= '0' && c <= '9') || value.length > 18)
+        parseError(s"Invalid content-length header: '${RequestParsing.escaped(value)}'", "content-length")
+      value
+    }
+  }
   object Cookie extends Verbatim("cookie")
   object OtherHeader extends HeaderParser[HttpHeader]("<other>") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): HttpHeader =

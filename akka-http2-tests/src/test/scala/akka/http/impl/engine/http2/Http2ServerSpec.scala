@@ -120,6 +120,31 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         val (_, errorCode) = network.expectGOAWAY(1) // since we have successfully started processing stream `1`
         errorCode should ===(ErrorCode.COMPRESSION_ERROR)
       }
+      "respond with 400 to malformed requests and keep the connection usable" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val valid = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        val malformed = Seq(
+          valid :+ (":unknown" -> "x"),
+          valid :+ ("X-Upper" -> "x"),
+          valid :+ ("content-length" -> "abc"),
+          valid :+ ("x-nul" -> "a\u0000b"),
+          valid :+ ("x bad" -> "x"),
+          valid :+ ("keep-alive" -> "timeout=5")
+        )
+        user.requestIn.request(1)
+        malformed.zipWithIndex.foreach {
+          case (headerPairs, idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendHEADERS(badStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = false).head should ===(":status" -> "400")
+            network.expectDATAFrame(badStream)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(valid))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
         import headers.`Cache-Control`
@@ -252,7 +277,42 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectDATA(streamId, endStream = false, ByteString("Hello"))
         val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
         trailingResponseHeaders.size should be(1)
-        trailingResponseHeaders.head should be(("Status", "grpc-status 10"))
+        trailingResponseHeaders.head should be(("status", "grpc-status 10"))
+      }
+      "not send connection-specific fields in the headers of a response" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        network.sendHEADERS(streamId, endStream = true, network.headersForRequest(Get("/")))
+        user.expectRequest()
+        user.emitResponse(streamId, HttpResponse(headers = List(
+          RawHeader("Keep-Alive", "timeout=5"),
+          RawHeader("Proxy-Connection", "keep-alive"),
+          RawHeader("Upgrade", "h2c"),
+          RawHeader("X-Other", "1"))))
+
+        val names = network.expectDecodedResponseHEADERSPairs(streamId).map(_._1)
+        names should contain("x-other")
+        names.intersect(Seq("keep-alive", "proxy-connection", "upgrade", "connection", "transfer-encoding")) shouldBe empty
+      }
+      "not send connection-specific fields in the trailing headers of a response" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        network.sendHEADERS(streamId, endStream = true, network.headersForRequest(Get("/")))
+        user.expectRequest()
+        val response =
+          HttpResponse(StatusCodes.OK, entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("Hello")))
+            .addAttribute(AttributeKeys.trailer, new Trailer(List(
+              "Connection" -> "close",
+              "Transfer-Encoding" -> "chunked",
+              "Keep-Alive" -> "timeout=5",
+              "Proxy-Connection" -> "keep-alive",
+              "Upgrade" -> "h2c",
+              "TE" -> "gzip",
+              "TE" -> "trailers",
+              "grpc-status" -> "0")))
+        user.emitResponse(streamId, response)
+
+        network.expectHeaderBlock(streamId, endStream = false)
+        network.expectDATA(streamId, endStream = false, ByteString("Hello"))
+        network.expectDecodedResponseHEADERSPairs(streamId) should ===(Seq("te" -> "trailers", "grpc-status" -> "0"))
       }
       "consider stream as closed after sending out strict response > WINDOW_SIZE" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
@@ -284,7 +344,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectDATA(streamId, endStream = false, ByteString("a" * 1000))
         val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
         trailingResponseHeaders.size should be(1)
-        trailingResponseHeaders.head should be(("Status", "grpc-status 10"))
+        trailingResponseHeaders.head should be(("status", "grpc-status 10"))
 
         network.sendRequest(5, HttpRequest())
         user.expectRequest()
@@ -1058,6 +1118,30 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         chunkQueue.offer(HttpEntity.LastChunk(trailer = immutable.Seq[HttpHeader](RawHeader("Status", "grpc-status 10"))))
         chunkQueue.complete()
         network.expectDecodedHEADERS(streamId = TheStreamId).headers should be(immutable.Seq(RawHeader("status", "grpc-status 10")))
+      }
+      "not send connection-specific fields in the trailing headers of a streamed response" inAssertAllStagesStopped new WaitingForResponseSetup {
+        val queuePromise = Promise[SourceQueueWithComplete[HttpEntity.ChunkStreamPart]]()
+
+        val response = HttpResponse(entity = HttpEntity.Chunked(
+          ContentTypes.`application/octet-stream`,
+          Source.queue[HttpEntity.ChunkStreamPart](100, OverflowStrategy.fail)
+            .mapMaterializedValue(queuePromise.success(_))
+        ))
+        user.emitResponse(TheStreamId, response)
+        val chunkQueue = Await.result(queuePromise.future, 10.seconds)
+
+        chunkQueue.offer(HttpEntity.Chunk("foo"))
+        network.expectDecodedHEADERS(streamId = TheStreamId, endStream = false)
+        network.expectDATA(TheStreamId, endStream = false, ByteString("foo"))
+
+        chunkQueue.offer(HttpEntity.LastChunk(trailer = immutable.Seq[HttpHeader](
+          RawHeader("Connection", "close"),
+          RawHeader("Keep-Alive", "timeout=5"),
+          RawHeader("TE", "gzip"),
+          RawHeader("TE", "trailers"),
+          RawHeader("grpc-status", "0"))))
+        chunkQueue.complete()
+        network.expectDecodedResponseHEADERSPairs(TheStreamId) should ===(Seq("te" -> "trailers", "grpc-status" -> "0"))
       }
       "send the trailing headers immediately, even when the stream window is depleted" inAssertAllStagesStopped new WaitingForResponseSetup {
         val queuePromise = Promise[SourceQueueWithComplete[HttpEntity.ChunkStreamPart]]()

@@ -7,7 +7,7 @@ package akka.http.impl.engine.http2
 import akka.http.impl.engine.HttpIdleTimeoutException
 import akka.http.impl.engine.ws.ByteStringSinkProbe
 import akka.http.impl.util.{ AkkaSpecWithMaterializer, ExampleHttpContexts }
-import akka.http.scaladsl.model.{ AttributeKey, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpProtocols, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpProtocols, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Trailer, Uri, headers }
 import akka.http.scaladsl.model.headers.HttpEncodings
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.unmarshalling.Unmarshal
@@ -121,6 +121,39 @@ class Http2ClientServerSpec extends AkkaSpecWithMaterializer(
       sendClientRequest(badRequest)
       val response = expectClientResponse()
       response.status should be(StatusCodes.BadRequest)
+    }
+
+    "deliver a response whose server set connection-specific header fields without them and keep the connection usable" in new TestSetup {
+      sendClientRequest(HttpRequest(uri = "http://www.example.com/test").addAttribute(requestIdAttr, RequestId("first")))
+      expectServerRequest().sendResponse(HttpResponse(headers = List(
+        headers.RawHeader("Keep-Alive", "timeout=5"),
+        headers.RawHeader("Proxy-Connection", "keep-alive"),
+        headers.RawHeader("Upgrade", "h2,h2c"),
+        headers.RawHeader("X-Other", "1")), entity = "pong"))
+
+      val response = expectClientResponse()
+      Unmarshal(response.entity).to[String].futureValue shouldBe "pong"
+      response.headers.map(_.lowercaseName).filter(n => n == "keep-alive" || n == "proxy-connection" || n == "upgrade") shouldBe empty
+      response.headers.exists(_.lowercaseName == "x-other") shouldBe true
+    }
+
+    "not send connection-specific header fields in a request" in new TestSetup {
+      sendClientRequest(HttpRequest(uri = "http://www.example.com/test", headers = List(headers.RawHeader("Keep-Alive", "timeout=5"), headers.RawHeader("X-Other", "1"))))
+      val serverRequest = expectServerRequest()
+      serverRequest.request.headers.map(_.lowercaseName) should contain("x-other")
+      serverRequest.request.headers.map(_.lowercaseName) should not contain "keep-alive"
+      serverRequest.sendResponse(HttpResponse())
+      expectClientResponse().status should be(StatusCodes.OK)
+    }
+
+    "deliver trailers with mixed-case names in lowercase" in new TestSetup {
+      sendClientRequest(HttpRequest(uri = "http://www.example.com/test"))
+      expectServerRequest().sendResponse(
+        HttpResponse(entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.single(ByteString("body"))))
+          .addAttribute(AttributeKeys.trailer, new Trailer(List("grpc-status" -> "0", "X-Trace" -> "1"))))
+
+      val chunks = expectClientResponse().entity.asInstanceOf[HttpEntity.Chunked].chunks.runWith(Sink.seq).futureValue
+      chunks.last.asInstanceOf[HttpEntity.LastChunk].trailer.map(h => h.name -> h.value) should ===(List("grpc-status" -> "0", "x-trace" -> "1"))
     }
 
     "keep the connection usable after a bad request response" in new TestSetup {

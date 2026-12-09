@@ -149,7 +149,7 @@ private[http] object Http2Blueprint {
 
       StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
         val headerParser = masterHttpHeaderParser.createShallowCopy()
-        stream => ResponseParsing.parseResponse(headerParser, settings, attrs)(stream)
+        stream => ResponseParsing.parseResponse(headerParser, settings, attrs, log)(stream)
       }
     )
 

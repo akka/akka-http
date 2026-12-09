@@ -4,6 +4,7 @@
 
 package akka.http.impl.engine.http2
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import akka.annotation.InternalApi
 import akka.event.LoggingAdapter
@@ -80,9 +81,10 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val streamId = nextStreamId(r)
     val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
-      r.attribute(AttributeKeys.trailer) match {
-        case Some(trailer) if trailer.headers.nonEmpty => OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, trailer.headers, None, None))
-        case _                                         => OptionVal.None
+      r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers)) match {
+        case Some(pairs) if pairs.nonEmpty =>
+          OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, pairs, None, None))
+        case _ => OptionVal.None
       }
 
     Http2SubStream(r.entity, headersFrame, trailingHeadersFrame, r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]))
@@ -100,6 +102,17 @@ private[http2] object HttpMessageRendering {
       headerPairs += "content-type" -> entity.contentType.toString
     entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
   }
+
+  /** Connection-specific fields, which HTTP/2 forbids in trailers; `te` is only allowed with the value `trailers`. */
+  def isDroppedFromTrailer(lowercaseName: String, value: String): Boolean =
+    lowercaseName == "connection" || lowercaseName == "transfer-encoding" || RequestParsing.isLegacyConnectionField(lowercaseName) ||
+      (lowercaseName == "te" && value.trim.compareToIgnoreCase("trailers") != 0)
+
+  /** Lowercases the names and drops the fields that `isDroppedFromTrailer` rejects. */
+  def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
+    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filterNot {
+      case (name, value) => isDroppedFromTrailer(name, value)
+    }.toVector
 
   def renderHeaders(
     headers:                 immutable.Seq[HttpHeader],
@@ -150,6 +163,10 @@ private[http2] object HttpMessageRendering {
           case x: Date if isServer =>
             addHeader(x)
             dateSeen = true
+
+          case x if RequestParsing.isLegacyConnectionField(x.lowercaseName) =>
+            // proxies often forward these, so not a warning
+            log.debug("Connection-specific HTTP header '{}' is not allowed for HTTP/2 and is ignored", x.name)
 
           case x: CustomHeader =>
             addHeader(x)

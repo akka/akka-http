@@ -6,7 +6,9 @@ package akka.http.impl.engine.http2
 package client
 
 import akka.annotation.InternalApi
+import akka.event.LoggingAdapter
 import akka.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
+import akka.http.impl.engine.http2.hpack.Http2HeaderParsing
 import akka.http.impl.engine.http2.RequestParsing._
 import akka.http.impl.engine.parsing.{ HttpHeaderParser, ParsingException => InternalParsingException }
 import akka.http.impl.engine.server.HttpAttributes
@@ -23,7 +25,7 @@ import scala.collection.immutable.VectorBuilder
 
 @InternalApi
 private[http2] object ResponseParsing {
-  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, attributes: Attributes): Http2SubStream => HttpResponse = { subStream =>
+  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, attributes: Attributes, log: LoggingAdapter): Http2SubStream => HttpResponse = { subStream =>
 
     val tlsSessionInfoHeader: Option[`Tls-Session-Info`] =
       if (settings.parserSettings.includeTlsSessionInfoHeader) {
@@ -37,6 +39,10 @@ private[http2] object ResponseParsing {
       else
         None
 
+    def statusCodeFor(value: String): StatusCode =
+      try Http2HeaderParsing.Status.parse(":status", value, settings.parserSettings)
+      catch { case e: ParsingException => malformedResponse(e.info.summary.stripPrefix("Malformed request: ")) }
+
     @tailrec
     def rec(
       remainingHeaders:  Seq[(String, AnyRef)],
@@ -48,7 +54,7 @@ private[http2] object ResponseParsing {
     ): HttpResponse =
       if (remainingHeaders.isEmpty) {
         // https://httpwg.org/specs/rfc7540.html#rfc.section.8.1.2.4: these pseudo header fields are mandatory for a response
-        checkRequiredPseudoHeader(":status", status)
+        if (status eq null) malformedResponse("Mandatory pseudo-header ':status' missing")
 
         val entity = subStream.createEntity(
           contentLength, contentType,
@@ -71,9 +77,9 @@ private[http2] object ResponseParsing {
 
       } else remainingHeaders.head match {
         case (":status", statusCodeValue: String) =>
-          checkUniquePseudoHeader(":status", status)
-          checkNoRegularHeadersBeforePseudoHeader(":status", seenRegularHeader)
-          rec(remainingHeaders.tail, statusCodeValue.toInt, contentType, contentLength, seenRegularHeader, headers)
+          if (status ne null) malformedResponse("Pseudo-header ':status' must not occur more than once")
+          if (seenRegularHeader) malformedResponse("Pseudo-header field ':status' must not appear after a regular header")
+          rec(remainingHeaders.tail, statusCodeFor(statusCodeValue), contentType, contentLength, seenRegularHeader, headers)
 
         case ("content-type", contentTypeValue: ContentType) =>
           if (contentType.isEmpty)
@@ -96,6 +102,11 @@ private[http2] object ResponseParsing {
 
         case (name, _) if name.startsWith(":") =>
           malformedResponse(s"Unexpected pseudo-header '$name' in response")
+
+        case (name, _) if isLegacyConnectionField(name) =>
+          // servers that predate this check still send these
+          log.debug("Dropping connection-specific response header field [{}] that is not allowed in HTTP/2", name)
+          rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader, headers)
 
         case (_, httpHeader: HttpHeader) =>
           rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader = true, headers += httpHeader)
@@ -121,5 +132,5 @@ private[http2] object ResponseParsing {
     }
 
   private def malformedResponse(msg: String): Nothing =
-    throw throw new Http2ProtocolException(s"Malformed response: $msg")
+    throw new Http2ProtocolException(s"Malformed response: $msg")
 }

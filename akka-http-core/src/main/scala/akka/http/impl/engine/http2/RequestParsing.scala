@@ -186,7 +186,9 @@ private[http2] object RequestParsing {
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookiesBuilder, true, headers)
 
             case _ =>
-              rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookies, true, headers += OtherHeader.get(value))
+              val header = OtherHeader.get(value)
+              validateRequestHeader(header)
+              rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookies, true, headers += header)
           }
         }
 
@@ -202,7 +204,8 @@ private[http2] object RequestParsing {
             else OkRequest(rec(incomingHeaders, 0))
         }
       } catch {
-        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, StatusCodes.BadRequest)
+        // the model ParsingException thrown by parseError
+        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, statusFor(bre))
       }
     }
   }
@@ -213,8 +216,13 @@ private[http2] object RequestParsing {
     // The odd-looking 'x' below is a by-product of how current parser and HTTP/1.1 work.
     // Without '\r\n\x' (x being any additional byte) parsing will fail. See HttpHeaderParserSpec for examples.
     val concHeaderLine = name + ": " + value + "\r\nx"
-    httpHeaderParser.parseHeaderLine(ByteString(concHeaderLine))()
-    httpHeaderParser.resultHeader
+    try {
+      httpHeaderParser.parseHeaderLine(ByteString(concHeaderLine))()
+      httpHeaderParser.resultHeader
+    } catch {
+      // the HTTP/1 header parser's internal exception, distinct from the model's ParsingException
+      case e: akka.http.impl.engine.parsing.ParsingException => throw new HeaderParsingException(e.info, e.status) with NoStackTrace
+    }
   }
 
   private[http2] def checkRequiredPseudoHeader(name: String, value: AnyRef): Unit =
@@ -226,18 +234,49 @@ private[http2] object RequestParsing {
 
   private[http2] def validateHeader(httpHeader: HttpHeader) = httpHeader.lowercaseName match {
     case "connection" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
+      // https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
       parseError("Header 'Connection' must not be used with HTTP/2", "Connection")
     case "transfer-encoding" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
       parseError("Header 'Transfer-Encoding' must not be used with HTTP/2", "Transfer-encoding")
     case "te" =>
-      // https://tools.ietf.org/html/rfc7540#section-8.1.2.2
-      if (httpHeader.value.compareToIgnoreCase("trailers") != 0) parseError(s"Header 'TE' must not contain value other than 'trailers', value was '${httpHeader.value}", "TE")
+      if (httpHeader.value.compareToIgnoreCase("trailers") != 0) parseError(s"Header 'TE' must not contain value other than 'trailers', value was '${escaped(httpHeader.value)}'", "TE")
     case _ => // ok
   }
 
-  // parse errors lead to BadRequest response while Protocol
+  /** Connection-specific fields that HTTP/2 requests must not carry; the client drops them from responses instead. */
+  private[http2] def isLegacyConnectionField(lowercaseName: String): Boolean =
+    lowercaseName == "keep-alive" || lowercaseName == "proxy-connection" || lowercaseName == "upgrade"
+
+  private[http2] def validateRequestHeader(httpHeader: HttpHeader): Unit = {
+    if (isLegacyConnectionField(httpHeader.lowercaseName))
+      parseError(s"Header '${httpHeader.name}' must not be used with HTTP/2", httpHeader.name)
+    validateHeader(httpHeader)
+  }
+
+  private[http2] def escaped(s: String): String = s.map(akka.http.impl.engine.parsing.escape).mkString
+
+  /** https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1: lowercase token characters, with a leading ':' for pseudo-headers */
+  private[http2] def validateFieldName(name: String): Unit = {
+    def isTokenChar(c: Char): Boolean =
+      (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || "!#$%&'*+-.^_`|~".indexOf(c) >= 0
+    val start = if (name.startsWith(":")) 1 else 0
+    var i = start
+    if (name.length == start) parseError("Empty header name", name)
+    while (i < name.length && isTokenChar(name.charAt(i))) i += 1
+    if (i != name.length)
+      parseError(s"Illegal character '${akka.http.impl.engine.parsing.escape(name.charAt(i))}' in header name '${escaped(name)}'", escaped(name))
+  }
+
+  private[http2] def validateFieldValue(name: String, value: String): Unit = {
+    var i = 0
+    while (i < value.length) {
+      val c = value.charAt(i)
+      if (c == '\u0000' || c == '\r' || c == '\n') parseError(s"Illegal character '${akka.http.impl.engine.parsing.escape(c)}' in value of header '${escaped(name)}'", name)
+      i += 1
+    }
+  }
+
+  // parse errors lead to BadRequest response while protocol errors close the connection
   private[http2] def protocolError(summary: String): Nothing =
     throw new Http2Compliance.Http2ProtocolException(s"Malformed request: $summary")
 

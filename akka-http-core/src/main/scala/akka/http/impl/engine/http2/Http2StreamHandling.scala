@@ -827,7 +827,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case HttpEntity.LastChunk(_, headers) =>
           if (headers.nonEmpty && !trailer.isEmpty)
             log.warning("Found both an attribute with trailing headers, and headers in the `LastChunk`. This is not supported.")
-          trailer = OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, HttpMessageRendering.renderHeaders(headers, log, isServer, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable), None, None))
+          trailer = OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, HttpMessageRendering.renderHeaders(headers.filterNot(h => HttpMessageRendering.isDroppedFromTrailer(h.lowercaseName, h.value)), log, isServer, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable), None, None))
         case _ => throw new IllegalArgumentException("Unexpected stream element") // compiler completeness check pleaser
       }
 
