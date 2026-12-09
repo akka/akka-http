@@ -651,6 +651,49 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
         connectionShouldStillBeUsable()
       }
+      "fail the connection stream without GOAWAY when the peer resets a stream before sending response headers" inAssertAllStagesStopped new WaitingForResponse {
+        network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[PeerClosedStreamException]
+        error.getMessage shouldBe "Stream with ID [1] was closed by peer with code REFUSED_STREAM(0x07)"
+        user.requestOut.expectCancellation()
+        network.toNet.expectComplete() // no GOAWAY
+      }
+      "fail the connection stream when the peer resets a stream with NO_ERROR before sending response headers" inAssertAllStagesStopped new WaitingForResponse {
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("NO_ERROR")
+        network.toNet.expectComplete()
+      }
+      "fail other requests in flight when the peer resets one stream before sending response headers" inAssertAllStagesStopped new WaitingForResponse {
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
+
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError() shouldBe a[PeerClosedStreamException]
+        secondStreamId should not be TheStreamId
+        network.toNet.expectComplete()
+      }
+      "keep the normal end when the peer sends RST_STREAM(NO_ERROR) after a complete response" inAssertAllStagesStopped new WaitingForResponseData {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("done"))
+        entityDataIn.expectBytes(ByteString("done"))
+        entityDataIn.expectComplete()
+
+        network.pollForWindowUpdates(100.millis)
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+        connectionShouldStillBeUsable()
+      }
+      "send GOAWAY when the peer sends RST_STREAM for an idle stream" inAssertAllStagesStopped new TestSetup {
+        network.sendRST_STREAM(3, ErrorCode.CANCEL)
+
+        network.expectGOAWAY()
+      }
       "not fail the whole connection when data frames are received after stream was cancelled" inAssertAllStagesStopped new WaitingForResponseData {
         entityDataIn.cancel()
         network.expectRST_STREAM(TheStreamId)
@@ -803,15 +846,17 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataOut.sendComplete()
         network.expectDATA(TheStreamId, endStream = true, ByteString.empty)
       }
-      "cancel entity data source when peer sends RST_STREAM" inAssertAllStagesStopped new WaitingForRequestData {
+      "cancel entity data source and fail the connection stream when peer sends RST_STREAM before response headers" inAssertAllStagesStopped new WaitingForRequestData {
         val data1 = ByteString("abcd")
         entityDataOut.sendNext(data1)
         network.expectDATA(TheStreamId, endStream = false, data1)
 
-        network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+        network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
         entityDataOut.expectCancellation()
 
-        connectionShouldStillBeUsable()
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("REFUSED_STREAM")
+        network.toNet.expectComplete() // no GOAWAY
       }
       "handle RST_STREAM while waiting for a window update" inAssertAllStagesStopped new WaitingForRequestData {
         val entitySize = 70000
@@ -823,17 +868,13 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         // enough stream-level WINDOW, but too little connection-level WINDOW
         network.expectNoBytes(100.millis)
 
-        // now the demuxer is in the WaitingForConnectionWindow state, cancel the connection
+        // now the demuxer is in the WaitingForConnectionWindow state, reset the stream
         network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
 
         entityDataOut.expectCancellation()
-        network.expectNoBytes(100.millis)
-
-        // now increase connection-level window again and see if everything still works
-        network.sendWINDOW_UPDATE(0, 10000)
-        network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
-
-        connectionShouldStillBeUsable()
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("CANCEL")
+        network.toNet.expectComplete()
       }
       "handle unknown frames while waiting for a window update" inAssertAllStagesStopped new WaitingForRequestData {
         user.emitRequest(Get("/secondRequest"))

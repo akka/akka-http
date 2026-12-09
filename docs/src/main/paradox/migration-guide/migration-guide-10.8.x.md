@@ -99,3 +99,11 @@ A non-numeric `content-length` or `:status` previously failed the connection wit
 Since Akka HTTP 10.8.1, an HTTP/2 request or response with a `content-length` header must carry exactly that many bytes of DATA, as RFC 9113 section 8.1.1 requires. The padding of DATA frames is not counted.
 A message where the length differs, for example `content-length: 0` followed by DATA, is malformed. Akka HTTP then resets the stream with `PROTOCOL_ERROR` and fails the entity stream with an exception. This applies on the server for requests and on the client for responses.
 The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `304` responses, or to messages without a `content-length` header.
+
+## HTTP/2 client and `RST_STREAM` before the response
+
+Since Akka HTTP 10.8.1, the HTTP/2 client no longer sends `GOAWAY(PROTOCOL_ERROR)` when the server resets a stream with
+`RST_STREAM` before it sent the response headers, for example with `REFUSED_STREAM`. The client now fails the connection
+stream with a `PeerClosedStreamException` that names the error code, and closes the connection. Other requests in flight on that
+connection fail as well. The connection pool retries idempotent requests that failed this way.
+A reset after the response headers still fails the response entity only.

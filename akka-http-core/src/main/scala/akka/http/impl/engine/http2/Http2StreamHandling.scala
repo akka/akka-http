@@ -35,6 +35,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def multiplexer: Http2Multiplexer
   def settings: Http2CommonSettings
   def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit
+  /** Client only: fails the connection stream without sending GOAWAY. */
+  def failConnection(cause: Throwable): Unit
   def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]], correlationAttributes: Map[AttributeKey[_], _]): Unit
   def isUpgraded: Boolean
   /** LoggingAdapter to use for response stream failure messages. Defaults to the stage log. */
@@ -403,6 +405,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       nextStateStream(buffer)
     }
 
+    /** A client stream that the server resets before any response headers: the connection stream fails with the error code */
+    protected def resetBeforeResponse(rst: RstStreamFrame): StreamState = {
+      if (isServer) Closed
+      else {
+        failConnection(new PeerClosedStreamException(rst.streamId, rst.errorCode))
+        Closed
+      }
+    }
+
     def pullNextFrame(maxSize: Int): (StreamState, PullFrameResult) = throw new IllegalStateException(s"pullNextFrame not supported in state $stateName")
     def incomingStreamPulled(): StreamState = throw new IllegalStateException(s"incomingStreamPulled not supported in state $stateName")
     def incomingStreamCancelled(): StreamState = this
@@ -535,7 +546,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
         outStream.cancelStream()
-        Closed
+        resetBeforeResponse(r)
       case _ =>
         outStream.cancelStream()
         receivedUnexpectedFrame(event)
@@ -548,6 +559,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
+      case r: RstStreamFrame => resetBeforeResponse(r)
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes, headRequest)
     }
