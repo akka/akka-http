@@ -102,8 +102,7 @@ class H2SpecIntegrationSpec extends AkkaSpec(
       "8.1.2",
       "8.1.2.1",
       "8.1.2.2",
-      "8.1.2.3",
-      "8.1.2.6"
+      "8.1.2.3"
     )
 
     /**

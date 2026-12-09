@@ -503,15 +503,6 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           entityDataIn.expectBytes(ByteString("x" * 10))
           entityDataIn.expectComplete()
         }
-        "fail entity stream when body exceeds the declared content-length and max-content-length" inAssertAllStagesStopped new WaitingForRequestData {
-          override def settings: ServerSettings = withMaxContentLength(super.settings)
-          override lazy val request = declaredLength(5)
-          override protected def sendRequest(): Unit = network.sendRequestHEADERS(TheStreamId, request, endStream = false)
-          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
-          entityDataIn.expectBytes(ByteString("abcdefgh"))
-          network.sendDATA(TheStreamId, endStream = false, ByteString("ijklmnop"))
-          entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
-        }
         "not limit entities without declared content-length by default" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings = withMaxContentLength(super.settings)
           val chunk = ByteString("abcdefgh")
@@ -553,6 +544,91 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
           val error = entityDataIn.expectError()
           error.getMessage shouldBe "Stream with ID [1] was closed by peer with code INTERNAL_ERROR(0x02)"
+        }
+        abstract class WaitingForRequestWithContentLength(contentLength: Long) extends RequestEntityTestSetup {
+          protected def sendRequest(): Unit =
+            network.sendHEADERS(TheStreamId, endStream = false, Seq(
+              RawHeader(":method", "POST"),
+              RawHeader(":scheme", "https"),
+              RawHeader(":path", "/upload"),
+              RawHeader(":authority", "example.com"),
+              RawHeader("content-length", contentLength.toString)))
+
+          // with streaming dispatch the request already exists, otherwise it is not dispatched at all
+          def expectEntityFailureOrNoRequest(): Unit =
+            if (minCollectStrictEntityBytes == 0) entityDataIn.expectError().getMessage should include("content-length")
+            else {
+              user.requestIn.ensureSubscription()
+              user.requestIn.expectNoMessage(100.millis)
+            }
+
+          def expectResetSkippingWindowUpdates(): Unit = {
+            var header = network.expectFrameHeader()
+            while (header.frameType == FrameType.WINDOW_UPDATE) {
+              network.expectBytes(header.payloadLength)
+              header = network.expectFrameHeader()
+            }
+            header.frameType shouldEqual FrameType.RST_STREAM
+            ErrorCode.byId(network.expectBytes(header.payloadLength).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN)) shouldEqual ErrorCode.PROTOCOL_ERROR
+          }
+        }
+        "reset the stream if less data than the content-length is received" inAssertAllStagesStopped new WaitingForRequestWithContentLength(5) {
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = true, ByteString("abc"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          expectEntityFailureOrNoRequest()
+        }
+        "reset the stream if less data than the content-length is received before trailing headers" inAssertAllStagesStopped new WaitingForRequestWithContentLength(5) {
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(headers.`Cache-Control`(CacheDirectives.`no-cache`)))
+          expectResetSkippingWindowUpdates()
+        }
+        "reset the stream if more data than the content-length is received" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = true, ByteString("abcde"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          expectEntityFailureOrNoRequest()
+        }
+        "reset the stream as soon as the data exceeds the content-length" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = false, ByteString("ab"))
+          network.sendDATA(TheStreamId, endStream = false, ByteString("cd"))
+          expectResetSkippingWindowUpdates()
+        }
+        "reset the stream if content-length is 0 but DATA is received" inAssertAllStagesStopped new WaitingForRequestWithContentLength(0) {
+          network.sendDATA(TheStreamId, endStream = true, ByteString("a"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+        }
+        "reset the stream if content-length is positive but the request has no body" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(minCollectStrictEntityBytes))
+          network.sendHEADERS(1, endStream = true, Seq(
+            RawHeader(":method", "POST"),
+            RawHeader(":scheme", "https"),
+            RawHeader(":path", "/upload"),
+            RawHeader(":authority", "example.com"),
+            RawHeader("content-length", "5")))
+          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          user.requestIn.ensureSubscription()
+          user.requestIn.expectNoMessage(100.millis)
+        }
+        "accept data matching the content-length" inAssertAllStagesStopped new WaitingForRequestWithContentLength(5) {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("ab"))
+          network.sendDATA(TheStreamId, endStream = true, ByteString("cde"))
+          user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abcde"
+        }
+        "accept padded data matching the content-length without counting the padding" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          network.sendFrame(FrameType.DATA, new ByteFlag(0x8), TheStreamId, ByteString(4, 'a'.toInt, 'b'.toInt, 'c'.toInt, 0, 0, 0, 0))
+          network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
+          user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abc"
+        }
+        "accept a request without content-length and with data" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.expectComplete()
+        }
+        "accept a request with content-length 0 and no body" inAssertAllStagesStopped new WaitingForRequest(HttpRequest(HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)) {
+          user.expectRequest().entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
         }
         if (minCollectStrictEntityBytes != 0)
           "not dispatch request at all if RST is received before any data" inAssertAllStagesStopped new WaitingForRequestData {
@@ -709,8 +785,6 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           // we have received all data for the stream, but the substream cannot push it any more because the owning stage is gone
           entityDataIn.expectError().getMessage shouldBe "The HTTP/2 connection was shut down while the request was still ongoing"
         }
-        "fail entity stream if advertised content-length doesn't match" in pending
-
         "collect Strict entity for single DATA frame" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(1))
           network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abcde")), endStream = false)
@@ -724,7 +798,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         }
         "collect Strict entity for multiple DATA frames if min-collect-strict-entity-size is set accordingly" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
-          network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abcde")), endStream = false)
+          network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abcdefghij")), endStream = false)
           user.requestIn.ensureSubscription()
           user.requestIn.expectNoMessage(100.millis) // don't expect request yet
           network.sendDATA(1, endStream = false, ByteString("abcde")) // send final frame
@@ -735,9 +809,39 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           receivedRequest.entity shouldBe Symbol("strict")
           receivedRequest.entity.asInstanceOf[HttpEntity.Strict].data.utf8String shouldBe "abcdefghij"
         }
+        "dispatch the request if trailing headers end it while still collecting data" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
+          network.sendHEADERS(1, endStream = false, Seq(
+            RawHeader(":method", "POST"),
+            RawHeader(":scheme", "https"),
+            RawHeader(":path", "/upload"),
+            RawHeader(":authority", "example.com"),
+            RawHeader("content-length", "3")))
+          network.sendDATA(1, endStream = false, ByteString("abc"))
+          network.sendHEADERS(1, endStream = true, Seq(headers.`Cache-Control`(CacheDirectives.`no-cache`)))
+          user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abc"
+        }
+        "reset the stream if trailing headers end a request that is shorter than its content-length while still collecting data" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
+          network.sendHEADERS(1, endStream = false, Seq(
+            RawHeader(":method", "POST"),
+            RawHeader(":scheme", "https"),
+            RawHeader(":path", "/upload"),
+            RawHeader(":authority", "example.com"),
+            RawHeader("content-length", "5")))
+          network.sendDATA(1, endStream = false, ByteString("abc"))
+          network.sendHEADERS(1, endStream = true, Seq(headers.`Cache-Control`(CacheDirectives.`no-cache`)))
+          var header = network.expectFrameHeader()
+          while (header.frameType == FrameType.WINDOW_UPDATE) {
+            network.expectBytes(header.payloadLength)
+            header = network.expectFrameHeader()
+          }
+          header.frameType shouldEqual FrameType.RST_STREAM
+          network.expectBytes(header.payloadLength)
+        }
         "create streamed entity for multiple DATA frames if min-collect-strict-entity-size is too low" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
-          network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abcde")), endStream = false)
+          network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abcdefghijklmnop")), endStream = false)
           user.requestIn.ensureSubscription()
           user.requestIn.expectNoMessage(100.millis) // don't expect request yet
           network.sendDATA(1, endStream = false, ByteString("abcde")) // send final frame
@@ -895,6 +999,46 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
         network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
         entityDataOut.expectCancellation()
+      }
+
+      "cancel the streaming response and send nothing after RST_STREAM if the request does not match its content-length" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val TheStreamId = 1
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(
+          RawHeader(":method", "POST"),
+          RawHeader(":scheme", "https"),
+          RawHeader(":path", "/upload"),
+          RawHeader(":authority", "example.com"),
+          RawHeader("content-length", "3")))
+        user.expectRequest()
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitResponse(TheStreamId, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        network.expectDecodedHEADERS(streamId = TheStreamId, endStream = false)
+        entityDataOut.sendNext(ByteString("abcd"))
+        network.expectDATA(TheStreamId, endStream = false, ByteString("abcd"))
+
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abcde"))
+        var header = network.expectFrameHeader()
+        while (header.frameType == FrameType.WINDOW_UPDATE) {
+          network.expectBytes(header.payloadLength)
+          header = network.expectFrameHeader()
+        }
+        header.frameType shouldEqual FrameType.RST_STREAM
+        network.expectBytes(header.payloadLength)
+        entityDataOut.expectCancellation()
+
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        network.sendWINDOW_UPDATE(0, 1000)
+        // the server may still credit windows after the reset, but must send no DATA; the PING ack marks the end
+        val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
+        network.sendFrame(PingFrame(ack = false, pingData))
+        header = network.expectFrameHeader()
+        while (header.frameType == FrameType.WINDOW_UPDATE) {
+          network.expectBytes(header.payloadLength)
+          header = network.expectFrameHeader()
+        }
+        header.frameType shouldEqual FrameType.PING
+        network.expectBytes(header.payloadLength) shouldEqual pingData
+        network.expectNoBytes(100.millis)
       }
 
       "handle RST_STREAM while data is waiting in outgoing stream buffer" inAssertAllStagesStopped new WaitingForResponseDataSetup {
