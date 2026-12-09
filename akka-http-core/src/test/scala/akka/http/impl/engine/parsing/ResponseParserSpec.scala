@@ -32,6 +32,7 @@ import akka.testkit._
 
 abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpecWithMaterializer(
   """
+     akka.jvm-exit-on-fatal-error = off
      akka.http.parsing.max-response-reason-length = 21
   """
 ) {
@@ -102,6 +103,17 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD, HttpResponse(NotFound))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
+
+      // identical bytes in both newline modes, so register once
+      if (mode == "CRLF")
+        "not overflow the stack for large buffers of 100 Continue responses" in new Test {
+          val numResponses = 20000
+          val input = "HTTP/1.1 100 Continue\r\n\r\n".repeat(numResponses) + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+          val responses = collectBlocking(rawParse(GET, input))
+          responses.size shouldEqual 1
+          responses.head.right.get.status shouldEqual StatusCodes.OK
+        }
 
       "a response with one header, a body, but no Content-Length header" in new Test {
         """HTTP/1.0 404 Not Found

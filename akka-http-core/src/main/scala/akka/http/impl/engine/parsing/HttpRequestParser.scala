@@ -207,14 +207,14 @@ private[http] final class HttpRequestParser(
           if (contentLength == 0) {
             emitRequestStart(emptyEntity(cth))
             setCompletionHandling(HttpMessageParser.CompletionOk)
-            startNewMessage(input, bodyStart)
+            startNextMessage(input, bodyStart)
           } else if (!method.isEntityAccepted) {
             failMessageStart(UnprocessableContent, s"${method.name} requests must not have an entity")
           } else if (contentLength <= input.size - bodyStart) {
             val cl = contentLength.toInt
             emitRequestStart(strictEntity(cth, input, bodyStart, cl))
             setCompletionHandling(HttpMessageParser.CompletionOk)
-            startNewMessage(input, bodyStart + cl)
+            startNextMessage(input, bodyStart + cl)
           } else {
             emitRequestStart(defaultEntity(cth, contentLength))
             parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)

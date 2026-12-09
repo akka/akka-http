@@ -40,6 +40,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
   val testConf: Config = ConfigFactory.parseString("""
     akka.event-handlers = ["akka.testkit.TestEventListener"]
     akka.loglevel = WARNING
+    akka.jvm-exit-on-fatal-error = off
     akka.http.parsing.max-header-value-length = 32
     akka.http.parsing.max-uri-length = 40
     akka.http.parsing.max-content-length = infinite""")
@@ -323,6 +324,25 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         val HttpEntity.Chunked(_, chunks) = result.head.right.get.req.entity
         val strictChunks = chunks.limit(100000).runWith(Sink.seq).awaitResult(awaitAtMost)
         strictChunks.size shouldEqual numChunks
+      }
+    }
+
+    // identical bytes in both newline modes, so register once
+    if (mode == "CRLF") {
+      val pipelined = Map(
+        "without entity" -> "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "with strict entity" -> "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx",
+        "with only a last chunk" -> "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      pipelined.foreach {
+        case (name, request) =>
+          s"not overflow the stack for large buffers of pipelined requests $name" in new Test {
+            override val awaitAtMost = 10000.millis.dilated
+
+            val numRequests = 10000
+            val result = multiParse(newParser)(Seq(request.repeat(numRequests)))
+            result.size shouldEqual numRequests
+            all(result) shouldBe a[Right[_, _]]
+          }
       }
     }
 
