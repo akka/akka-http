@@ -67,6 +67,7 @@ private[http] class HttpResponseRendererFactory(
               case NonFatal(e) =>
                 log.error(e, s"Rendering of response failed with '${e.getMessage}'. Sending out 500 response instead.")
                 closeMode = savedCloseMode
+                ctx.response.entity.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer)
                 render(ctx.copy(response = HttpResponse(500, entity = StatusCodes.InternalServerError.defaultMessage)))
             }
           rendered match {

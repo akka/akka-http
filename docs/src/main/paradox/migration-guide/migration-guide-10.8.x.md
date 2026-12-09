@@ -28,12 +28,15 @@ Such a message fails to parse like any other header value with an illegal charac
 With `akka.http.parsing.illegal-response-header-value-processing-mode` set to `ignore` or `warn`, a header value with DEL is accepted instead of rejected. The DEL character may remain in the value.
 
 The HTTP/1 renderers now fail with an `IllegalArgumentException` instead of writing a CR or LF byte taken from a chunk trailer header, a chunk extension, a status code reason phrase, a `Content-Type` value or a `Raw-Request-URI` header.
-On the server, a response that fails this way is replaced by a `500 Internal Server Error` response and the failure is logged. The connection stays usable.
+On the server, a response whose status reason phrase or `Content-Type` value fails this way is replaced by a `500 Internal Server Error` response and the failure is logged. The connection stays usable.
+A bad chunk trailer or chunk extension is found while the entity is streamed, so the server aborts the connection instead.
 
 The HTTP/1 header value parser no longer treats the bytes following a UTF-8 lead byte (0xC0 to 0xF7) as part of the same character unless they are continuation bytes (0x80 to 0xBF).
 A lead byte followed by a line terminator or any other byte that is not a continuation byte is kept as a single character, so the line terminator always ends the header line.
-Header values with Latin-1 or other non-UTF-8 bytes are still accepted.
+A lead byte without enough continuation bytes, such as a single 0xE9 (`é` in Latin-1), is still accepted.
+A byte in the range 0x80 to 0xBF that does not follow a lead byte, or a byte in the range 0xF8 to 0xFF, is still rejected as an illegal character, unless `akka.http.parsing.illegal-response-header-value-processing-mode` is set to `ignore` or `warn`.
 
 The HTTP/2 server answers a request whose header value contains DEL or another control character with `400 Bad Request` for that stream.
-The HTTP/2 client fails a response whose header value contains DEL or another control character with the cause, and fails the response entity with the cause when a trailer block contains such a value or a pseudo-header, after the data received before it.
+The HTTP/2 client fails the connection when a response header value contains DEL or another control character, as it already does for other malformed responses. All requests in flight on that connection fail with the cause.
+A trailer block that contains such a value or a pseudo-header fails the entity stream of that response, after the data received before it.
 The HTTP/1 client fails a connection through a `CONNECT` proxy if the target host name contains a CR or LF character.
