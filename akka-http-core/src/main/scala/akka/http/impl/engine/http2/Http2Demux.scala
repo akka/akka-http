@@ -330,6 +330,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit = {
         val frame = GoAwayFrame(lastStreamId(), errorCode, ByteString(debug))
         multiplexer.pushControlFrame(frame)
+        // After a connection error the client won't get any more responses, so fail the outstanding requests.
+        // Deferred because this can be called from within the stream state machine.
+        if (!isServer && errorCode != ErrorCode.NO_ERROR)
+          abortConnectionCallback.invoke(new Http2Compliance.Http2ProtocolException(errorCode, s"HTTP/2 connection closed after sending GOAWAY with $errorCode: $debug"))
       }
 
       override def failConnection(cause: Throwable): Unit = abortConnectionCallback.invoke(cause)

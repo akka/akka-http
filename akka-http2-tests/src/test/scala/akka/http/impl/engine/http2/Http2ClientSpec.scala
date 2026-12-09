@@ -124,7 +124,9 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         val (_, error) = network.expectGOAWAY(1)
         error should ===(ErrorCode.COMPRESSION_ERROR)
 
-        // TODO we'd expect an error response here I think? We don't get any reply though...
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("COMPRESSION_ERROR")
+        network.toNet.expectComplete()
       }
 
       "GOAWAY when the response has a frame larger than the max frame size" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -135,6 +137,10 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
         val (_, error) = network.expectGOAWAY()
         error should ===(ErrorCode.FRAME_SIZE_ERROR)
+
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("FRAME_SIZE_ERROR")
+        network.toNet.expectComplete()
       }
 
       "GOAWAY when the response to a second request on different stream has an invalid headers frame" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
@@ -896,17 +902,11 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataOut.expectCancellation()
         network.expectGOAWAY(otherRequestStreamId)
 
-        // make sure the demuxer also moved back from WaitingForConnectionWindow to Idle
-        network.sendWINDOW_UPDATE(0, 10000)
-        network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
-
-        // TODO the client stack should not accept new connections anymore
-        // TODO what to do with requests that are already in the queue at this point?
-        // user.requestOut.expectCancellation()
-
-        // Check finishing old requests is still allowed
-        network.sendHEADERS(otherRequestStreamId, true, Seq(RawHeader(":status", "200")))
-        user.expectResponse()
+        // the connection is closed, the other request fails as well
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("PROTOCOL_ERROR")
+        user.requestOut.expectCancellation()
+        network.toNet.expectComplete()
       }
 
       abstract class StreamingRequestSent extends TestSetup {
