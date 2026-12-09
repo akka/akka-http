@@ -656,6 +656,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.expectRST_STREAM(TheStreamId)
 
         network.sendDATA(TheStreamId, endStream = false, ByteString("test"))
+        network.pollForWindowUpdates(100.millis) // data for the closed stream still counts toward the connection window
 
         connectionShouldStillBeUsable()
       }

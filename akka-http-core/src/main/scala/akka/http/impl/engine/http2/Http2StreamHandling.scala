@@ -668,13 +668,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def handle(event: StreamFrameEvent): StreamState = event match {
       // https://http2.github.io/http2-spec/#StreamStates
       // Endpoints MUST ignore WINDOW_UPDATE or RST_STREAM frames received in this state,
-      case _: RstStreamFrame | _: WindowUpdateFrame | _: DataFrame =>
-        // FIXME: do we need to adjust connection level window here as described in https://httpwg.org/specs/rfc7540.html#StreamStates:
-        // > Flow-controlled frames (i.e., DATA) received after sending RST_STREAM are counted toward the connection
-        // > flow-control window. Even though these frames might be ignored, because they are sent before the sender
-        // > receives the RST_STREAM, the sender will consider the frames to count against the flow-control window.
-        //
-        // or should connection window adjustments be done in Http2ServerDemux directly?
+      case _: RstStreamFrame | _: WindowUpdateFrame => this
+      case d: DataFrame =>
+        // Flow-controlled frames received after sending RST_STREAM are counted toward the connection window, see
+        // https://httpwg.org/specs/rfc7540.html#StreamStates
+        outstandingConnectionLevelWindow -= d.sizeInWindow
+        if (outstandingConnectionLevelWindow < 0)
+          pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
+        else creditConnectionWindow()
         this
       case _ =>
         receivedUnexpectedFrame(event)
@@ -702,8 +703,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         // FIXME: go through state machine and don't manipulate vars directly here
         streamStates.remove(streamId)
         wasClosed = true
-        buffer = ByteString.empty
         trailingHeaders = None
+        releaseBuffer()
       }
 
     // gives back the connection window credit that the buffered data held
@@ -780,7 +781,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (!outlet.isClosed) outlet.fail(new PeerClosedStreamException(rst.streamId, rst.errorCode))
       trailingHeaders = None
       wasClosed = true
-      buffer = ByteString.empty
+      releaseBuffer()
     }
 
     def dispatchNextChunk(): Unit = {

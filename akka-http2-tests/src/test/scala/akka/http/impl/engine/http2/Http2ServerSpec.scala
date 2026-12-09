@@ -526,6 +526,36 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.statusOf(frames) should ===(Some("200"))
           frames.last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
         }
+        "count request data that arrives after RST_STREAM was sent toward the connection window" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.cancel()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
+
+          // data that was already in flight when the reset was sent
+          network.sendDATAInFrames(TheStreamId, 50000)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
+        "return credit for buffered request data when the peer resets the stream" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          // each stream buffers nearly a full connection window that the route never reads
+          (0 until 5).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATAInFrames(streamId, 60000)
+            user.expectRequest()
+            network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
+            network.pollForWindowUpdates(300.millis)
+            network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          }
+        }
         "return credit for buffered request data when the entity is cancelled" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
             super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -2533,24 +2563,6 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
   class NetworkSide(val fromNet: Probe[ByteString], val toNet: ByteStringSinkProbe, val framesOut: Http2FrameProbe) extends WindowTracking with Http2FrameHpackSupport {
     override def frameProbeDelegate = framesOut
-
-    def sendDATAInFrames(streamId: Int, length: Int): Unit =
-      ByteString(new Array[Byte](length)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(sendDATA(streamId, endStream = false, _))
-
-    def collectFramesUntilRstStream(): Vector[FrameEvent] = collectFramesUntil(_.isInstanceOf[RstStreamFrame])
-
-    /** Collects frames up to and including the first one matching `isLast`, tracking WINDOW_UPDATEs */
-    @scala.annotation.tailrec
-    final def collectFramesUntil(isLast: FrameEvent => Boolean, acc: Vector[FrameEvent] = Vector.empty): Vector[FrameEvent] = {
-      val frame = expect[FrameEvent]()
-      frame match {
-        case w: WindowUpdateFrame =>
-          if (w.streamId == 0) updateWindowForIncomingDataOnConnection(_ + w.windowSizeIncrement)
-          else updateWindowForIncomingData(w.streamId, _ + w.windowSizeIncrement)
-        case _ =>
-      }
-      if (isLast(frame)) acc :+ frame else collectFramesUntil(isLast, acc :+ frame)
-    }
 
     private[http2] def statusOf(frames: Seq[FrameEvent]): Option[String] =
       frames.collectFirst { case h: HeadersFrame => decodeHeaders(h.headerBlockFragment).toMap.get(":status") }.flatten

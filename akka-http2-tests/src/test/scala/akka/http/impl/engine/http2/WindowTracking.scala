@@ -4,6 +4,7 @@
 
 package akka.http.impl.engine.http2
 
+import akka.http.impl.engine.http2.FrameEvent._
 import akka.http.impl.engine.http2.Http2Protocol.FrameType
 import akka.stream.impl.io.ByteStringParser.ByteReader
 import akka.util.ByteString
@@ -21,6 +22,24 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
     super.sendWINDOW_UPDATE(streamId, windowSizeIncrement)
     if (streamId == 0) updateFromServerWindowForConnection(_ + windowSizeIncrement)
     else updateFromServerWindows(streamId, _ + windowSizeIncrement)
+  }
+
+  def sendDATAInFrames(streamId: Int, length: Int): Unit =
+    ByteString(new Array[Byte](length)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(sendDATA(streamId, endStream = false, _))
+
+  def collectFramesUntilRstStream(): Vector[FrameEvent] = collectFramesUntil(_.isInstanceOf[RstStreamFrame])
+
+  /** Collects frames up to and including the first one matching `isLast`, tracking WINDOW_UPDATEs */
+  @scala.annotation.tailrec
+  final def collectFramesUntil(isLast: FrameEvent => Boolean, acc: Vector[FrameEvent] = Vector.empty): Vector[FrameEvent] = {
+    val frame = expect[FrameEvent]()
+    frame match {
+      case w: WindowUpdateFrame =>
+        if (w.streamId == 0) updateWindowForIncomingDataOnConnection(_ + w.windowSizeIncrement)
+        else updateWindowForIncomingData(w.streamId, _ + w.windowSizeIncrement)
+      case _ =>
+    }
+    if (isLast(frame)) acc :+ frame else collectFramesUntil(isLast, acc :+ frame)
   }
 
   def sendWindowFullOfData(streamId: Int): Int = {
