@@ -13,6 +13,14 @@ import Uri._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
+// Mirrors of the Path case classes (same names, as the hash uses the class name).
+private object PathMirror {
+  sealed trait M
+  case object Empty extends M { override def hashCode = Uri.Path.Empty.hashCode }
+  final case class Slash(tail: M) extends M
+  final case class Segment(head: String, tail: M) extends M
+}
+
 class UriSpec extends AnyWordSpec with Matchers {
 
   "Uri.Host instances" should {
@@ -304,6 +312,71 @@ class UriSpec extends AnyWordSpec with Matchers {
       the[IllegalUriException] thrownBy Path("/example/%12%")
       the[IllegalUriException] thrownBy Path("/example/%12%1")
       the[IllegalUriException] thrownBy Path("/example/%12%1V")
+    }
+  }
+
+  "Uri.Path instances with very deep paths" should {
+    val depth = 200000
+    def deepSlashes: Path.SlashOrEmpty = (1 to depth).foldLeft[Path.SlashOrEmpty](Path.Empty)((p, _) => Path.Slash(p))
+    def deepSegments: Path = (1 to depth).foldLeft[Path](Path.Empty)((p, _) => Path.Slash("a" :: p))
+    def inSmallStack[T](body: => T): T = {
+      @volatile var result: Either[Throwable, T] = null
+      val t = new Thread(null, () => result = try Right(body) catch { case e: Throwable => Left(e) }, "small-stack", 512 * 1024)
+      t.start()
+      t.join()
+      result.fold(e => fail(s"Failed in small stack: $e", e), identity)
+    }
+    @scala.annotation.tailrec def count(p: Path, n: Int = 0): Int = if (p.isEmpty) n else count(p.tail, n + 1)
+
+    "support reverse" in inSmallStack { count(deepSegments.reverse) shouldEqual 2 * depth }
+    "support length" in inSmallStack { deepSegments.length shouldEqual 2 * depth }
+    "support charCount" in inSmallStack { deepSegments.charCount shouldEqual 2 * depth }
+    "support ++" in inSmallStack { count(deepSegments ++ deepSegments) shouldEqual 4 * depth }
+    "support ++ merging the last and first segment" in inSmallStack {
+      val joined = ("ab" :: Path.Empty).++("cd" :: Path.Empty)
+      joined.toString shouldEqual "abcd"
+      count(deepSegments ++ ("x" :: Path.Empty)) shouldEqual 2 * depth
+      (deepSegments ++ ("x" :: Path.Empty)).charCount shouldEqual 2 * depth + 1
+    }
+    "support startsWith" in inSmallStack { deepSegments.startsWith(deepSegments) shouldEqual true }
+    "support dropChars" in inSmallStack { count(deepSegments.dropChars(depth)) shouldEqual depth }
+    "support collapseDotSegments" in inSmallStack { count(collapseDotSegments(Path.Slash(Path.Segment(".", deepSlashes)))) shouldEqual depth }
+    "support equals" in inSmallStack {
+      (deepSegments == deepSegments) shouldEqual true
+      (deepSegments == (deepSegments ++ Path("/b"))) shouldEqual false
+      (deepSegments == (Path("/b") ++ deepSegments)) shouldEqual false
+      (Uri.Empty.withPath(deepSegments) == Uri.Empty.withPath(deepSegments)) shouldEqual true
+    }
+    "support hashCode" in inSmallStack {
+      deepSegments.hashCode shouldEqual deepSegments.hashCode
+      deepSegments.hashCode should not equal (deepSegments ++ Path("/b")).hashCode
+      Uri.Empty.withPath(deepSegments).hashCode shouldEqual Uri.Empty.withPath(deepSegments).hashCode
+    }
+    "keep the product hashCode for short paths" in {
+      def mirror(p: Path): PathMirror.M = p match {
+        case Path.Empty         => PathMirror.Empty
+        case Path.Slash(t)      => PathMirror.Slash(mirror(t))
+        case Path.Segment(h, t) => PathMirror.Segment(h, mirror(t))
+      }
+      val rnd = new scala.util.Random(42)
+      val paths = Seq("", "/", "abc", "/abc/de//f/", "//a") ++
+        Seq.fill(1000)(Seq.fill(rnd.nextInt(8))(if (rnd.nextBoolean()) "/" else "ab".repeat(1 + rnd.nextInt(3))).mkString)
+      paths.foreach { s => Path(s).hashCode shouldEqual mirror(Path(s)).hashCode }
+    }
+    "support pathSegments of the Java API" in inSmallStack {
+      val segments = akka.http.impl.model.JavaUri(Uri.Empty.withPath(deepSegments)).pathSegments()
+      import scala.jdk.CollectionConverters._
+      segments.asScala.size shouldEqual depth
+    }
+    "support resolving a relative reference" in inSmallStack {
+      val base = Uri("http://host").withPath(deepSegments)
+      val resolved = Uri("x").resolvedAgainst(base)
+      count(resolved.path) shouldEqual 2 * depth
+      resolved.path.toString.endsWith("/a/x") shouldEqual true
+    }
+    "parse an HTTP/2 :path" in inSmallStack {
+      val (path, _) = Uri.parseHttp2PathPseudoHeader("/." + "/" * depth)
+      count(path) shouldEqual depth
     }
   }
 
