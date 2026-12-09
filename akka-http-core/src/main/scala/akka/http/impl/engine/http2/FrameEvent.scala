@@ -8,7 +8,7 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.http2.Http2Protocol.FrameType
 import akka.http.impl.engine.http2.Http2Protocol.SettingIdentifier
-import akka.http.scaladsl.model.ErrorInfo
+import akka.http.scaladsl.model.ParsingException
 import akka.util.ByteString
 
 import scala.collection.immutable
@@ -108,7 +108,7 @@ private[http] object FrameEvent {
     endStream:               Boolean,
     keyValuePairs:           Seq[(String, AnyRef)],
     priorityInfo:            Option[PriorityFrame],
-    headerParseErrorDetails: Option[ErrorInfo]
+    headerParseErrorDetails: Option[ParsingException]
   ) extends StreamFrameEvent
 
 }

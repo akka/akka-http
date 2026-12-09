@@ -11,7 +11,7 @@ import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.http2.RequestParsing.parseHeaderPair
 import akka.http.impl.engine.http2._
 import akka.http.impl.engine.parsing.HttpHeaderParser
-import akka.http.scaladsl.model.{ ErrorInfo, ParsingException }
+import akka.http.scaladsl.model.ParsingException
 import akka.http.scaladsl.settings.{ Http2CommonSettings, ParserSettings }
 import akka.http.shaded.com.twitter.hpack.HeaderListener
 import akka.stream._
@@ -51,7 +51,7 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
 
     def parseAndEmit(streamId: Int, endStream: Boolean, payload: ByteString, prioInfo: Option[PriorityFrame]): Unit = {
       val headers = new VectorBuilder[(String, AnyRef)]
-      var parseError: Option[ErrorInfo] = None
+      var parseError: Option[ParsingException] = None
       object Receiver extends HeaderListener {
         def addHeader(name: String, value: String, parsed: AnyRef, sensitive: Boolean): AnyRef = {
           if (parsed ne null) {
@@ -84,7 +84,7 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
               case ex: ParsingException =>
                 // the remainder of the block still has to be decoded to keep the HPACK dynamic table in sync
                 // with the peer, so remember the first error rather than letting it abort decoding
-                if (parseError.isEmpty) parseError = Some(ex.info)
+                if (parseError.isEmpty) parseError = Some(ex)
                 null // nothing is cached for this header, so a later reference to it fails again
             }
           }

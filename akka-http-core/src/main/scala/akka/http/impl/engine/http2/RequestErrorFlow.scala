@@ -9,7 +9,6 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.http2.RequestParsing.ParseRequestResult
 import akka.http.scaladsl.model.HttpRequest
 import akka.http.scaladsl.model.HttpResponse
-import akka.http.scaladsl.model.StatusCodes
 import akka.stream.Attributes
 import akka.stream.BidiShape
 import akka.stream.Inlet
@@ -50,7 +49,7 @@ private[http2] final class RequestErrorFlow extends GraphStage[BidiShape[HttpRes
         grab(requestIn) match {
           case RequestParsing.OkRequest(request) => push(requestOut, request)
           case notOk: RequestParsing.BadRequest =>
-            emit(responseOut, HttpResponse(StatusCodes.BadRequest, entity = notOk.info.summary).addAttribute(Http2.streamId, notOk.streamId))
+            emit(responseOut, HttpResponse(notOk.status, entity = notOk.info.summary).addAttribute(Http2.streamId, notOk.streamId))
             pull(requestIn)
         }
       }

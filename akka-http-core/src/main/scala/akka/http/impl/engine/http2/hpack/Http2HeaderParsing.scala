@@ -31,7 +31,8 @@ private[akka] object Http2HeaderParsing {
   }
   object PathAndQuery extends HeaderParser[(Uri.Path, Option[String])](":path") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): (Uri.Path, Option[String]) =
-      try {
+      if (value.length > parserSettings.maxUriLength) RequestParsing.uriTooLong(parserSettings.maxUriLength)
+      else try {
         Uri.parseHttp2PathPseudoHeader(value, mode = parserSettings.uriParsingMode)
       } catch {
         case IllegalUriException(info) => throw new ParsingException(info)

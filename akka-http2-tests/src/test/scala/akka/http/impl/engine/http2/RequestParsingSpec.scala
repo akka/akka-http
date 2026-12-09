@@ -69,8 +69,8 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       uriParsingMode: Uri.ParsingMode         = Uri.ParsingMode.Relaxed,
       settings:       ServerSettings          = ServerSettings(system)): HttpRequest =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
-        case RequestParsing.OkRequest(req)      => req
-        case RequestParsing.BadRequest(info, _) => fail(s"Failed parsing request: $info")
+        case RequestParsing.OkRequest(req)         => req
+        case RequestParsing.BadRequest(info, _, _) => fail(s"Failed parsing request: $info")
       }
 
     def parseExpectError(
@@ -80,8 +80,8 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       uriParsingMode: Uri.ParsingMode         = Uri.ParsingMode.Relaxed,
       settings:       ServerSettings          = ServerSettings(system)): ErrorInfo =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
-        case RequestParsing.OkRequest(req)      => fail("Unexpectedly succeeded parsing request")
-        case RequestParsing.BadRequest(info, _) => info
+        case RequestParsing.OkRequest(req)         => fail("Unexpectedly succeeded parsing request")
+        case RequestParsing.BadRequest(info, _, _) => info
       }
 
     def parseExpectProtocolError(
@@ -646,6 +646,50 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       val maxHeaderCount = ServerSettings(system).parserSettings.maxHeaderCount
       val info = parseExpectError((0 to (maxHeaderCount + 1)).map(n => s"x-my-header-$n" -> n.toString).toVector)
       info.summary should ===(s"Malformed request: HTTP message contains more than the configured limit of $maxHeaderCount headers")
+    }
+
+    def maxUriLength: Int = ServerSettings(system).parserSettings.maxUriLength
+
+    "accept a :path of exactly max-uri-length characters" in {
+      val path = "/" + "a".repeat(maxUriLength - 1)
+      parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path))
+        .uri.path.toString should ===(path)
+    }
+
+    "reject a :path longer than max-uri-length" in {
+      val path = "/" + "a".repeat(maxUriLength)
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest =>
+          bad.status should ===(StatusCodes.UriTooLong)
+          bad.info.summary should ===(s"URI length exceeds the configured limit of $maxUriLength characters")
+      }
+    }
+
+    "answer other malformed requests with 400" in {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "content-type" -> "bogus"), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.BadRequest)
+      }
+    }
+
+    "answer a :path after a regular header with 400" in {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", "foo" -> "bar", ":path" -> "/"), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest =>
+          bad.status should ===(StatusCodes.BadRequest)
+          bad.info.summary should ===("Malformed request: Pseudo-header field ':path' must not appear after a regular header")
+      }
+    }
+
+    "answer an unparsable :path with 400" in {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/%zz"), Source.empty, Attributes(), Uri.ParsingMode.Strict, ServerSettings(system))) {
+        case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.BadRequest)
+      }
+    }
+
+    "count the query towards max-uri-length of the :path" in {
+      val ok = "/?" + "a".repeat(maxUriLength - 2)
+      parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> ok)).uri.rawQueryString should ===(Some("a".repeat(maxUriLength - 2)))
+      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> (ok + "a")))
+      info.summary should ===(s"URI length exceeds the configured limit of $maxUriLength characters")
     }
 
     "add remote address request attribute if enabled" in {
