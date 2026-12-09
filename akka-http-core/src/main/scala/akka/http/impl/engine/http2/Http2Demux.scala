@@ -10,12 +10,14 @@ import akka.http.impl.engine.http2.FrameEvent._
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode.FLOW_CONTROL_ERROR
 import akka.http.impl.engine.http2.Http2Protocol.SettingIdentifier
-import akka.http.impl.engine.http2.RequestParsing.parseHeaderPair
+import akka.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
+import akka.http.impl.engine.http2.client.ResponseParsing
 import akka.http.impl.engine.parsing.HttpHeaderParser
 import akka.http.impl.engine.http2.client.PersistentConnection
 import akka.http.impl.engine.server.ServerTerminator
 import akka.http.scaladsl.Http
-import akka.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader }
+import akka.http.scaladsl.model.{ AttributeKey, ContentType, HttpEntity, HttpHeader }
+import akka.http.scaladsl.model.headers.`Content-Type`
 import akka.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import akka.http.scaladsl.model.HttpEntity.LastChunk
 import akka.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings }
@@ -39,12 +41,23 @@ import scala.util.control.NonFatal
 private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
   extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false) {
 
+  // throws Http2ProtocolException for a malformed trailer block, which fails the response entity
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
+    headers.headerParseErrorDetails.foreach(details =>
+      throw new Http2ProtocolException(s"Malformed response trailer: ${details.info.summary.stripPrefix("Malformed request: ")}"))
     val headerParser = masterHttpHeaderParser.createShallowCopy()
-    Some(LastChunk(extension = "", headers.keyValuePairs.map {
-      case (name, value: HttpHeader) => value
-      case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
-    }.toList))
+    val trailers = headers.keyValuePairs.collect {
+      case (name, _) if name.startsWith(":") =>
+        throw new Http2ProtocolException(s"Malformed response trailer: Unexpected pseudo-header '$name' in trailer")
+      case (name, value) =>
+        value match {
+          case h: HttpHeader   => h
+          case ct: ContentType => `Content-Type`(ct)
+          case s: String       => ResponseParsing.parseResponseHeaderPair(headerParser, name, s, "response trailer")
+          case other           => throw new IllegalStateException(s"Unexpected trailer value $other")
+        }
+    }
+    Some(LastChunk(extension = "", trailers.toList))
   }
 
   override def completionTimeout: FiniteDuration = http2Settings.completionTimeout

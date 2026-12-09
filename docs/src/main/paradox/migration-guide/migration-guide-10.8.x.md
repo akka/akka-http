@@ -35,4 +35,5 @@ A lead byte followed by a line terminator or any other byte that is not a contin
 Header values with Latin-1 or other non-UTF-8 bytes are still accepted.
 
 The HTTP/2 server answers a request whose header value contains DEL or another control character with `400 Bad Request` for that stream.
+The HTTP/2 client fails a response whose header value contains DEL or another control character with the cause, and fails the response entity with the cause when a trailer block contains such a value or a pseudo-header, after the data received before it.
 The HTTP/1 client fails a connection through a `CONNECT` proxy if the target host name contains a CR or LF character.

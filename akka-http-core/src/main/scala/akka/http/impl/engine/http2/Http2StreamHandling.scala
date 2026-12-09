@@ -17,7 +17,7 @@ import akka.stream.stage.{ GraphStageLogic, InHandler, OutHandler }
 import akka.util.{ ByteString, OptionVal }
 
 import scala.collection.mutable
-import scala.util.control.NoStackTrace
+import scala.util.control.{ NoStackTrace, NonFatal }
 
 /**
  * INTERNAL API
@@ -582,6 +582,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
+    private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
     private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
@@ -619,7 +620,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         }
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
-      trailingHeaders = wrapTrailingHeaders(headers)
+      try trailingHeaders = wrapTrailingHeaders(headers)
+      catch { case NonFatal(ex) => trailerFailure = ex } // the entity fails once buffered data is consumed
       if (headers.endStream)
         // simulate end stream by empty dataframe
         onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty))
@@ -644,7 +646,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         debug(s"Dispatched chunk of $dataSize for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
         updateWindows()
       }
-      if (buffer.isEmpty && wasClosed) {
+      if (buffer.isEmpty && wasClosed && (trailerFailure ne null)) {
+        if (!outlet.isClosed) outlet.fail(trailerFailure)
+        trailerFailure = null
+      } else if (buffer.isEmpty && wasClosed) {
         trailingHeaders match {
           case Some(trailer) =>
             if (outlet.isAvailable) {
