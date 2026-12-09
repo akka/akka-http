@@ -14,6 +14,7 @@ import akka.stream.scaladsl.{ Sink, Source }
 
 class Http2DeepPathSpec extends AkkaSpecWithMaterializer("""
     akka.http.server.enable-http2 = on
+    akka.http.server.parsing.max-uri-length = 1m
     akka.jvm-exit-on-fatal-error = off
   """) {
 
