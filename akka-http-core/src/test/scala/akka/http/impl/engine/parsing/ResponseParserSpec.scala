@@ -326,7 +326,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       drip("a very long header value", "HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxHeaderValueLength(16384))
       drip("a very long reason phrase", "HTTP/1.1 200 " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxResponseReasonLength(16384))
       drip("a chunk trailer of more than 64 KiB", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + (0 until 100).map(i => s"X-Pad-$i: " + "a".repeat(1000) + "\r\n").mkString + "\r\n", _.withMaxHeaderValueLength(8192).withMaxHeaderCount(128))
-      drip("a chunk size line of zeros", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(40000) + "\r\n\r\n", identity, 1500.millis)
+      drip("a chunk size line of zeros", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(100000) + "\r\n\r\n", identity, 1500.millis)
       drip("a chunk extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;" + "a".repeat(200) + "\r\n\r\n", identity)
     }
 
