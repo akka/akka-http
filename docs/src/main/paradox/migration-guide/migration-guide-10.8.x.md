@@ -107,6 +107,8 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * Chunked bodies that use a bare LF instead of CRLF. This covers the chunk size line, the end of the chunk data and the trailer section. A bare LF is still accepted in the start line and in header lines.
 * Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
 * Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
+* A `Content-Length` header value longer than `akka.http.parsing.max-header-value-length`, which includes leading zeros. The message fails with `431 Request Header Fields Too Large`, the same as other over-long header values.
+* A chunk size line longer than `akka.http.parsing.max-chunk-ext-length` (256 characters by default, but at least 16), including leading zeros and whitespace after the size. The limit applies to the size and whitespace before any extension. The extension has its own limit of the same length.
 
 The server answers a rejected request with `400 Bad Request`, or fails the request entity stream when the problem is in a chunk. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
 
