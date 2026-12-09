@@ -408,7 +408,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = true, ByteString("x" * 100))
           user.expectRequest().entity.toStrict(3.seconds).failed.futureValue shouldBe an[EntityStreamSizeException]
         }
-        "reset the stream and drop the 413 when a body larger than one frame exceeds the declared max-content-length" inAssertAllStagesStopped new WaitingForRequestData {
+        "reset the stream and drop the 413 when the body has not fully arrived before the declared max-content-length is exceeded" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings = withMaxContentLength(super.settings)
           override lazy val request = declaredLength(200000)
           override protected def sendRequest(): Unit = network.sendRequestHEADERS(TheStreamId, request, endStream = false)
