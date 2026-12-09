@@ -277,7 +277,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectDATA(streamId, endStream = false, ByteString("Hello"))
         val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
         trailingResponseHeaders.size should be(1)
-        trailingResponseHeaders.head should be(("Status", "grpc-status 10"))
+        trailingResponseHeaders.head should be(("status", "grpc-status 10"))
       }
       "consider stream as closed after sending out strict response > WINDOW_SIZE" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
@@ -309,7 +309,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectDATA(streamId, endStream = false, ByteString("a" * 1000))
         val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
         trailingResponseHeaders.size should be(1)
-        trailingResponseHeaders.head should be(("Status", "grpc-status 10"))
+        trailingResponseHeaders.head should be(("status", "grpc-status 10"))
 
         network.sendRequest(5, HttpRequest())
         user.expectRequest()

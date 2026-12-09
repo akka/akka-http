@@ -68,9 +68,9 @@ exceeded.
 
 ## HTTP/2 header validation
 
-The HTTP/2 server and client now check header fields more strictly, as described in RFC 9113 sections 8.2 and 8.3.
+Akka HTTP 10.8.1 checks header fields in HTTP/2 more strictly, as described in RFC 9113 sections 8.2 and 8.3.
 
-A request is answered with a `400 Bad Request` response on its stream, and the connection stays open, if it:
+A server answers a request with a `400 Bad Request` response on its stream, and keeps the connection open, if the request:
 
 * contains a pseudo-header other than `:method`, `:scheme`, `:authority` and `:path`
 * uses uppercase letters, or characters that are not allowed in an HTTP token, in a header name
@@ -78,6 +78,14 @@ A request is answered with a `400 Bad Request` response on its stream, and the c
 * contains a `keep-alive`, `proxy-connection` or `upgrade` header, in addition to `connection` and `transfer-encoding`, which were already rejected
 * has a `content-length` that is not a sequence of at most 18 digits
 
-The HTTP/2 client fails the connection with a protocol error if a response has the same problems or a `:status` that is not three digits. The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
+A client fails the connection with a protocol error if a response has the same problems, or a `:status` that is not three digits. The exception is `keep-alive`, `proxy-connection` and `upgrade` in a response: the client drops these fields and delivers the rest of the response, because servers released before this change still send them.
+
+If a trailer block of a response has any of these problems, the client fails the response entity stream with a protocol error after it delivered the data received before. Trailers with `keep-alive`, `proxy-connection` or `upgrade` are dropped.
+
+The server and client no longer send `keep-alive`, `proxy-connection` or `upgrade` header fields, in addition to `connection` and `transfer-encoding`. They render the names of trailers in lowercase.
+
+The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. HTTP/1 is not affected.
+
+The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
 
 A non-numeric `content-length` or `:status` previously failed the connection with an `INTERNAL_ERROR`.

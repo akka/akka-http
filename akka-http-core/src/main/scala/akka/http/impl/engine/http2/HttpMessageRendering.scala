@@ -4,6 +4,7 @@
 
 package akka.http.impl.engine.http2
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import akka.annotation.InternalApi
 import akka.event.LoggingAdapter
@@ -81,8 +82,9 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
       r.attribute(AttributeKeys.trailer) match {
-        case Some(trailer) if trailer.headers.nonEmpty => OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, trailer.headers, None, None))
-        case _                                         => OptionVal.None
+        case Some(trailer) if trailer.headers.nonEmpty =>
+          OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, trailer.headers.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }, None, None))
+        case _ => OptionVal.None
       }
 
     Http2SubStream(r.entity, headersFrame, trailingHeadersFrame, r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]))
@@ -150,6 +152,10 @@ private[http2] object HttpMessageRendering {
           case x: Date if isServer =>
             addHeader(x)
             dateSeen = true
+
+          case x if RequestParsing.isLegacyConnectionField(x.lowercaseName) =>
+            // proxies often forward these, so not a warning
+            log.debug("Connection-specific HTTP header '{}' is not allowed for HTTP/2 and is ignored", x.name)
 
           case x: CustomHeader =>
             addHeader(x)

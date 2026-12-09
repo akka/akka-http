@@ -678,13 +678,29 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
 
       "reject header names with uppercase letters" in {
         val info = parseExpectError(basePseudo :+ ("X-Foo" -> "bar"))
-        info.summary should ===("Malformed request: Header name 'X-Foo' contains illegal characters")
+        info.summary should ===("Malformed request: Illegal character 'X' in header name 'X-Foo'")
       }
 
       "reject header names with illegal characters" in {
         forAll(Seq("x foo", "x:foo", "x\u007ffoo", "x\tfoo", "x\u0000y")) { name =>
           parseExpectError(basePseudo :+ (name -> "bar"))
         }
+      }
+
+      "not repeat control characters in error messages" in {
+        def clean(info: ErrorInfo) = info.summary.exists(c => c == '\r' || c == '\n' || c == '\u0000') should ===(false)
+        forAll(Seq("x\r\ny", "x\u0000y", "x\ny")) { name =>
+          clean(parseExpectError(basePseudo :+ (name -> "bar")))
+        }
+        forAll(Seq("a\u0000b", "a\rb", "a\nb")) { value =>
+          clean(parseExpectError(basePseudo :+ ("x-foo" -> value)))
+          forAll(Seq("cookie", "content-type", "content-length", "te")) { name =>
+            clean(parseExpectError(basePseudo :+ (name -> value)))
+          }
+        }
+        clean(parseExpectError(basePseudo.updated(0, ":method" -> "GE\rT")))
+        clean(parseExpectError(basePseudo :+ ("x-foo" -> "a\u0001b")))
+        clean(parseExpectError(basePseudo :+ ("te" -> "x\u0001")))
       }
 
       "reject header values with NUL, CR or LF" in {

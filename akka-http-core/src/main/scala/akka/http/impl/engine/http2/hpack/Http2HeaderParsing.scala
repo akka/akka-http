@@ -27,7 +27,7 @@ private[akka] object Http2HeaderParsing {
     override def parse(name: String, value: String, parserSettings: ParserSettings): HttpMethod =
       HttpMethods.getForKey(value)
         .orElse(parserSettings.customMethods(value))
-        .getOrElse(RequestParsing.parseError(s"Unknown HTTP method: '$value'", ":method"))
+        .getOrElse(RequestParsing.parseError(s"Unknown HTTP method: '${RequestParsing.escaped(value)}'", ":method"))
   }
   object PathAndQuery extends HeaderParser[(Uri.Path, Option[String])](":path") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): (Uri.Path, Option[String]) =
@@ -58,21 +58,21 @@ private[akka] object Http2HeaderParsing {
     /** Checks the shape only. */
     def validate(value: String): Unit =
       if (value.length != 3 || !value.forall(c => c >= '0' && c <= '9'))
-        parseError(s"Invalid :status pseudo-header: '$value'", ":status")
+        parseError(s"Invalid :status pseudo-header: '${RequestParsing.escaped(value)}'", ":status")
   }
   object ContentType extends HeaderParser[model.ContentType]("content-type") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): model.ContentType =
       model.ContentType.parse(value) match {
         case Right(tpe) => tpe
         case Left(_) =>
-          parseError(s"Invalid content-type: '$value'", "content-type")
+          parseError(s"Invalid content-type: '${RequestParsing.escaped(value)}'", "content-type")
       }
   }
   object ContentLength extends Verbatim("content-length") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): String = {
       // digits only (RFC 9110 8.6), which also excludes signs and lists
       if (value.isEmpty || !value.forall(c => c >= '0' && c <= '9') || value.length > 18)
-        parseError(s"Invalid content-length header: '$value'", "content-length")
+        parseError(s"Invalid content-length header: '${RequestParsing.escaped(value)}'", "content-length")
       value
     }
   }

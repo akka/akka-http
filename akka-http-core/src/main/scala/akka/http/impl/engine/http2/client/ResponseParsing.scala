@@ -6,6 +6,7 @@ package akka.http.impl.engine.http2
 package client
 
 import akka.annotation.InternalApi
+import akka.event.LoggingAdapter
 import akka.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
 import akka.http.impl.engine.http2.hpack.Http2HeaderParsing
 import akka.http.impl.engine.http2.RequestParsing._
@@ -24,7 +25,7 @@ import scala.collection.immutable.VectorBuilder
 
 @InternalApi
 private[http2] object ResponseParsing {
-  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, attributes: Attributes): Http2SubStream => HttpResponse = { subStream =>
+  def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, attributes: Attributes, log: LoggingAdapter): Http2SubStream => HttpResponse = { subStream =>
 
     val tlsSessionInfoHeader: Option[`Tls-Session-Info`] =
       if (settings.parserSettings.includeTlsSessionInfoHeader) {
@@ -101,6 +102,11 @@ private[http2] object ResponseParsing {
 
         case (name, _) if name.startsWith(":") =>
           malformedResponse(s"Unexpected pseudo-header '$name' in response")
+
+        case (name, _) if isLegacyConnectionField(name) =>
+          // servers that predate this check still send these
+          log.debug("Dropping connection-specific response header field [{}] that is not allowed in HTTP/2", name)
+          rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader, headers)
 
         case (_, httpHeader: HttpHeader) =>
           rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader = true, headers += httpHeader)
