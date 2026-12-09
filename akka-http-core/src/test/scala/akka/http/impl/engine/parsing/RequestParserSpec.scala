@@ -621,6 +621,15 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         "a large number of repeated Content-Length headers" in new Test {
           request("Content-Length: 0", 10000) should parseToError(BadRequest, tooMany)
         }
+        "exactly max-header-count header lines including Host, with repeated Content-Length" in new Test {
+          request("Content-Length: 0", max - 1) should parseToError(BadRequest, tooMany)
+        }
+        "exactly max-header-count header lines including Host, with repeated Content-Type" in new Test {
+          request("Content-Type: text/plain", max - 1) should parseToError(BadRequest, tooMany)
+        }
+        "exactly max-header-count header lines including Host, with repeated Connection" in new Test {
+          request("Connection: keep-alive", max - 1) should parseToError(BadRequest, tooMany)
+        }
         "still accepts max-header-count - 1 headers" in new Test {
           request("X-Foo: bar", max - 2) should parseTo(
             HttpRequest(headers = Host("x") :: List.fill(max - 2)(RawHeader("X-Foo", "bar"))))

@@ -360,6 +360,15 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         "repeated Connection headers" in new Test {
           response("Connection: keep-alive", max + 1) should parseToError(tooMany)
         }
+        "exactly max-header-count repeated Content-Length header lines" in new Test {
+          response("Content-Length: 0", max) should parseToError(tooMany)
+        }
+        "exactly max-header-count repeated Content-Type header lines" in new Test {
+          response("Content-Type: text/plain", max) should parseToError(tooMany)
+        }
+        "exactly max-header-count repeated Connection header lines" in new Test {
+          response("Connection: keep-alive", max) should parseToError(tooMany)
+        }
         "still accepts max-header-count - 1 identical Content-Length headers" in new Test {
           response("Content-Length: 0", max - 1) should parseTo(HttpResponse())
         }
