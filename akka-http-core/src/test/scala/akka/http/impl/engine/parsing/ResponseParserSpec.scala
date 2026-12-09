@@ -365,7 +365,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       Seq(
         "a bare LF after the chunk size" -> ("5\nhello\r\n0\r\n\r\n", "Illegal chunk framing: bare LF after chunk size, CRLF required"),
         "a bare LF after the chunk data" -> ("5\r\nhello\n0\r\n\r\n", "Illegal chunk termination: bare LF after chunk data, CRLF required"),
+        "a bare LF after the extensions" -> ("5;a=b\nhello\r\n0\r\n\r\n", "Illegal chunk framing: bare LF after chunk extensions, CRLF required"),
         "a bare LF ending the trailer" -> ("0\r\n\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "a bare LF after a trailer field" -> ("0\r\nFoo: bar\n\r\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "a bare LF before a folded trailer line" -> ("0\r\nFoo: a\n b\r\n\r\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
         "whitespace between chunk size digits" -> ("1 0\r\n0123456789abcdef\r\n", "Illegal character '0' in chunk start"),
         "an unterminated quoted extension" -> ("5;a=\"b\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
         "an empty extension value" -> ("5;a=\r\nhello\r\n", "Illegal character '\\r' in chunk extension")).foreach {
@@ -375,10 +378,21 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
                 Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
                 Left(EntityStreamError(ErrorInfo(error))))
             }
-            s"$name, delivered byte by byte" in new Test {
+            s"$name (byte by byte)" in new Test {
               (responseStart +: body.map(_.toString)) should generalRawMultiParseTo(
                 Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
                 Left(EntityStreamError(ErrorInfo(error))))
+            }
+        }
+
+      Seq(
+        "a Content-Length with whitespace between digits" -> "4 2",
+        "an empty Content-Length" -> "",
+        "a signed Content-Length" -> "+5").foreach {
+          case (name, value) =>
+            name in new Test {
+              Seq(s"HTTP/1.1 200 OK\r\nContent-Length:$value\r\n\r\nhello") should
+                generalRawMultiParseTo(Left(MessageStartError(400: StatusCode, ErrorInfo("Illegal `Content-Length` header value"))))
             }
         }
     }

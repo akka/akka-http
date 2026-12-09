@@ -100,12 +100,14 @@ The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `3
 
 ## Stricter HTTP/1 parsing
 
-The HTTP/1 parser now follows RFC 9110 and RFC 9112 more closely. Well-formed peers are not affected. Input that was accepted before and is now rejected:
+Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 messages. This applies to the server, which parses requests, and to the client, which parses responses. Well-formed peers are not affected. Input that was accepted before and is now rejected:
 
 * `Content-Length` values with whitespace between digits, such as `4 2`, and empty values. Whitespace around the value is still accepted.
-* A `Transfer-Encoding` header that cannot be parsed, such as `chunked,` or `chunked;q=1`. The message now fails, where it was framed by `Content-Length` before. This applies to requests and responses.
+* A `Transfer-Encoding` header that cannot be parsed, such as `chunked,` or `chunked;q=1`. The message now fails, where it was framed by `Content-Length` before.
 * Chunked bodies that use a bare LF instead of CRLF. This covers the chunk size line, the end of the chunk data and the trailer section. A bare LF is still accepted in the start line and in header lines.
 * Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
 * Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
 
-A rejected request fails with `400 Bad Request`. A rejected chunk fails the entity stream. Fix the sending side to produce well-formed messages.
+The server answers a rejected request with `400 Bad Request`, or fails the request entity stream when the problem is in a chunk. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
+
+There is no setting to turn the stricter parsing off. If you control the sending side, make it produce well-formed messages. If a client talks to a third-party server that sends such responses and you cannot change that server, put a proxy in between that normalizes the responses.
