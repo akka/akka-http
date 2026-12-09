@@ -279,6 +279,41 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         trailingResponseHeaders.size should be(1)
         trailingResponseHeaders.head should be(("status", "grpc-status 10"))
       }
+      "not send connection-specific fields in the headers of a response" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        network.sendHEADERS(streamId, endStream = true, network.headersForRequest(Get("/")))
+        user.expectRequest()
+        user.emitResponse(streamId, HttpResponse(headers = List(
+          RawHeader("Keep-Alive", "timeout=5"),
+          RawHeader("Proxy-Connection", "keep-alive"),
+          RawHeader("Upgrade", "h2c"),
+          RawHeader("X-Other", "1"))))
+
+        val names = network.expectDecodedResponseHEADERSPairs(streamId).map(_._1)
+        names should contain("x-other")
+        names.intersect(Seq("keep-alive", "proxy-connection", "upgrade", "connection", "transfer-encoding")) shouldBe empty
+      }
+      "not send connection-specific fields in the trailing headers of a response" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        network.sendHEADERS(streamId, endStream = true, network.headersForRequest(Get("/")))
+        user.expectRequest()
+        val response =
+          HttpResponse(StatusCodes.OK, entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("Hello")))
+            .addAttribute(AttributeKeys.trailer, new Trailer(List(
+              "Connection" -> "close",
+              "Transfer-Encoding" -> "chunked",
+              "Keep-Alive" -> "timeout=5",
+              "Proxy-Connection" -> "keep-alive",
+              "Upgrade" -> "h2c",
+              "TE" -> "gzip",
+              "TE" -> "trailers",
+              "grpc-status" -> "0")))
+        user.emitResponse(streamId, response)
+
+        network.expectHeaderBlock(streamId, endStream = false)
+        network.expectDATA(streamId, endStream = false, ByteString("Hello"))
+        network.expectDecodedResponseHEADERSPairs(streamId) should ===(Seq("te" -> "trailers", "grpc-status" -> "0"))
+      }
       "consider stream as closed after sending out strict response > WINDOW_SIZE" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
           // allow only single stream to be able to probe whether main stream is closed

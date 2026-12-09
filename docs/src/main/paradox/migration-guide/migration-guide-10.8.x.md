@@ -82,7 +82,9 @@ A client fails the connection with a protocol error if a response has the same p
 
 If a trailer block of a response has any of these problems, the client fails the response entity stream with a protocol error after it delivered the data received before. Trailers with `keep-alive`, `proxy-connection` or `upgrade` are dropped.
 
-The server and client no longer send `keep-alive`, `proxy-connection` or `upgrade` header fields, in addition to `connection` and `transfer-encoding`. They render the names of trailers in lowercase.
+The server and client no longer send `keep-alive`, `proxy-connection` or `upgrade` header fields, in addition to `connection` and `transfer-encoding`. This applies to trailers as well, which also drop a `te` field with a value other than `trailers`. Trailer names are rendered in lowercase.
+
+A server still answers a request that carries one of these fields with `400 Bad Request`, because RFC 9113 requires it.
 
 The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. HTTP/1 is not affected.
 

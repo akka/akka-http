@@ -81,9 +81,9 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val streamId = nextStreamId(r)
     val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
-      r.attribute(AttributeKeys.trailer) match {
-        case Some(trailer) if trailer.headers.nonEmpty =>
-          OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, trailer.headers.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }, None, None))
+      r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers)) match {
+        case Some(pairs) if pairs.nonEmpty =>
+          OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, pairs, None, None))
         case _ => OptionVal.None
       }
 
@@ -102,6 +102,14 @@ private[http2] object HttpMessageRendering {
       headerPairs += "content-type" -> entity.contentType.toString
     entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
   }
+
+  /** Lowercases the names and drops the connection-specific fields, which HTTP/2 forbids in trailers as well. */
+  def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
+    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filterNot {
+      case (name, value) =>
+        name == "connection" || name == "transfer-encoding" || RequestParsing.isLegacyConnectionField(name) ||
+          (name == "te" && value.trim.compareToIgnoreCase("trailers") != 0)
+    }.toVector
 
   def renderHeaders(
     headers:                 immutable.Seq[HttpHeader],

@@ -123,7 +123,7 @@ class Http2ClientServerSpec extends AkkaSpecWithMaterializer(
       response.status should be(StatusCodes.BadRequest)
     }
 
-    "not send connection-specific header fields in a response and keep the connection usable" in new TestSetup {
+    "deliver a response whose server set connection-specific header fields without them and keep the connection usable" in new TestSetup {
       sendClientRequest(HttpRequest(uri = "http://www.example.com/test").addAttribute(requestIdAttr, RequestId("first")))
       expectServerRequest().sendResponse(HttpResponse(headers = List(
         headers.RawHeader("Keep-Alive", "timeout=5"),
