@@ -683,6 +683,19 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = false, ByteString("cd"))
           expectResetSkippingWindowUpdates()
         }
+        "count DATA that arrives after a content-length mismatch reset toward the connection window" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcd"))
+          expectResetSkippingWindowUpdates()
+
+          // data that was already in flight when the reset was sent
+          network.sendDATAInFrames(TheStreamId, 50000)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
         "reset the stream if content-length is 0 but DATA is received" inAssertAllStagesStopped new WaitingForRequestWithContentLength(0) {
           network.sendDATA(TheStreamId, endStream = true, ByteString("a"))
           network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
