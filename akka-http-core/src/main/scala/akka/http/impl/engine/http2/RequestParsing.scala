@@ -195,7 +195,7 @@ private[http2] object RequestParsing {
             else OkRequest(rec(incomingHeaders, 0))
         }
       } catch {
-        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, statusFor(bre))
+        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, StatusCodes.BadRequest)
       }
     }
   }
