@@ -617,7 +617,7 @@ object Uri {
       def length: Int = lengthOf(this)
       def charCount: Int = charCountOf(this)
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment, this)
-      def ++(suffix: Path): Slash = if (suffix.isEmpty) this else Slash(concat(tail, suffix))
+      def ++(suffix: Path) = Slash(if (suffix.isEmpty) tail else concat(tail, suffix))
       override def equals(that: Any): Boolean = that match {
         case p: Path => pathEquals(this, p)
         case _       => false
@@ -854,10 +854,10 @@ object Uri {
             if (!base.authority.isEmpty && base.path.isEmpty) Path.Slash(path)
             else {
               import Path._
-              def replaceLastSegment(p: Path, replacement: Path): Path = p match {
-                case Path.Empty | Segment(_, Path.Empty) => replacement
-                case Segment(string, tail)               => string :: replaceLastSegment(tail, replacement)
-                case Slash(tail)                         => Slash(replaceLastSegment(tail, replacement))
+              @tailrec def replaceLastSegment(p: Path, replacement: Path, reversedPrefix: Path = Path.Empty): Path = p match {
+                case Path.Empty | Segment(_, Path.Empty) => reversedPrefix.reverseAndPrependTo(replacement)
+                case Segment(string, tail)               => replaceLastSegment(tail, replacement, string :: reversedPrefix)
+                case Slash(tail)                         => replaceLastSegment(tail, replacement, Slash(reversedPrefix))
               }
               replaceLastSegment(base.path, path)
             }

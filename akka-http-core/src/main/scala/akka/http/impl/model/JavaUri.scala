@@ -37,13 +37,16 @@ private[http] case class JavaUri(uri: sm.Uri) extends jm.Uri {
 
   def pathSegments(): jl.Iterable[String] = {
     import sm.Uri.Path._
-    def gatherSegments(path: sm.Uri.Path): List[String] = path match {
-      case Empty               => Nil
-      case Segment(head, tail) => head :: gatherSegments(tail)
-      case Slash(tail)         => gatherSegments(tail)
+    val segments = new java.util.ArrayList[String]
+    @scala.annotation.tailrec def gatherSegments(path: sm.Uri.Path): Unit = path match {
+      case Empty => ()
+      case Segment(head, tail) =>
+        segments.add(head)
+        gatherSegments(tail)
+      case Slash(tail) => gatherSegments(tail)
     }
-    import collection.JavaConverters._
-    gatherSegments(uri.path).asJava
+    gatherSegments(uri.path)
+    java.util.Collections.unmodifiableList(segments)
   }
 
   def rawQueryString: Optional[String] = uri.rawQueryString.asJava
