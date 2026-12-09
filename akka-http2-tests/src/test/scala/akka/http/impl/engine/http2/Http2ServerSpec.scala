@@ -408,6 +408,22 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = true, ByteString("x" * 100))
           user.expectRequest().entity.toStrict(3.seconds).failed.futureValue shouldBe an[EntityStreamSizeException]
         }
+        "reset the stream and drop the 413 when a body larger than one frame exceeds the declared max-content-length" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings = withMaxContentLength(super.settings)
+          override lazy val request = declaredLength(200000)
+          override protected def sendRequest(): Unit = network.sendRequestHEADERS(TheStreamId, request, endStream = false)
+          network.sendDATA(TheStreamId, endStream = false, ByteString("x" * 100))
+          entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
+          // the failed entity cancels the stream, so the response arrives for an already removed stream
+          @scala.annotation.tailrec def expectReset(): Unit = network.expect[FrameEvent]() match {
+            case FrameEvent.RstStreamFrame(TheStreamId, code) => code shouldBe ErrorCode.CANCEL
+            case _: FrameEvent.WindowUpdateFrame              => expectReset()
+            case other                                        => fail(s"Unexpected frame $other")
+          }
+          expectReset()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+          network.expectNoBytes(100.millis)
+        }
         "allow lifting the default limit with withSizeLimit" inAssertAllStagesStopped new WaitingForRequest(declaredLength(26)) {
           override def settings: ServerSettings = withMaxContentLength(super.settings)
           val in = ByteStringSinkProbe()

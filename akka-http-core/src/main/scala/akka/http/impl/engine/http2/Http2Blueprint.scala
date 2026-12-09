@@ -61,7 +61,7 @@ private[http2] case class Http2SubStream(
     def contentType: ContentType = contentTypeOption.getOrElse(ContentTypes.`application/octet-stream`)
 
     def limited(entity: RequestEntity): RequestEntity =
-      if (contentLength < 0 && !limitUndeclaredLength) entity
+      if ((contentLength < 0 && !limitUndeclaredLength) || maxContentLength == Long.MaxValue) entity
       else entity.withSizeLimit(maxContentLength)
 
     limited(data match {

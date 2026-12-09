@@ -44,16 +44,23 @@ The HTTP/1 client fails a connection through a `CONNECT` proxy if the target hos
 
 ## HTTP/2 `max-content-length`
 
-HTTP/2 now applies `max-content-length` to requests (server) and responses (client) that declare a `Content-Length`,
-as HTTP/1 does. Reading such an entity fails with an `EntityStreamSizeException` if the limit is exceeded.
+Since Akka HTTP 10.8.1, HTTP/2 applies `max-content-length` to requests (server) and responses (client) that declare
+a `Content-Length`, as HTTP/1 does. Reading such an entity fails with an `EntityStreamSizeException` if the limit is
+exceeded.
 
-* The server default is `8m`. HTTP/2 requests that declare a larger `Content-Length` now fail when the entity is
-  read. A route that consumes the entity, for example with `entity(as[String])`, answers with `413 Content Too Large`.
-* To opt out, set `akka.http.server.parsing.max-content-length = infinite`, or call `withoutSizeLimit` on the
-  entity (or use the `withoutSizeLimit` directive) for individual requests.
+* The server default is `8m`. Reading an HTTP/2 request that declares a larger `Content-Length` now fails.
+  A route that consumes the entity, for example with `entity(as[String])`, then cancels the request stream. If the body
+  is larger than the limit by more than one DATA frame (64 KiB by default), which is the normal case with the
+  default limit, the server resets the stream (`RST_STREAM` with `CANCEL`). The client sees a stream reset and
+  does not receive the `413 Content Too Large` response. The `413` reaches the client only when the body ends
+  in the frame that crosses the limit.
+* To restore the 10.8.0 behavior for individual routes, use `withoutSizeLimit` (entity method or directive) on the
+  routes that accept large uploads. Setting `akka.http.server.parsing.max-content-length = infinite` also lifts the
+  HTTP/1 limit. There is no HTTP/2-only setting.
 * The client default stays `infinite`, so only clients that configured `akka.http.client.parsing.max-content-length`
   are affected.
-* Entities without a declared `Content-Length`, such as streaming or bidirectional (e.g. gRPC) bodies, are not limited.
-  To also apply `max-content-length` to those, enable `akka.http.server.http2.limit-undeclared-length-entities`
-  and `akka.http.client.http2.limit-undeclared-length-entities`.
-* When a request body is large and the client is still sending, the client may see a stream reset instead of a `413`.
+* By default, entities without a declared `Content-Length`, such as streaming or bidirectional (e.g. gRPC) bodies,
+  are not limited. A client that omits `content-length` therefore bypasses `max-content-length`, so that setting
+  alone does not protect an HTTP/2 server from a large body. To protect it, enable
+  `akka.http.server.http2.limit-undeclared-length-entities` (and
+  `akka.http.client.http2.limit-undeclared-length-entities` for responses), or apply `withSizeLimit` on the routes.
