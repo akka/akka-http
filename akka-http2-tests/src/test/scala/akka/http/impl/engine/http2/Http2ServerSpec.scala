@@ -1384,6 +1384,20 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         // This test is not required until supporting PUSH_PROMISE.
       }
 
+      "close the connection with PROTOCOL_ERROR for padded DATA with padding longer than payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+        network.sendFrame(FrameType.DATA, new ByteFlag(0x8), 1, ByteString(10, 1, 2))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "close the connection with PROTOCOL_ERROR for padded HEADERS with padding longer than payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendFrame(FrameType.HEADERS, new ByteFlag(0x8), 1, ByteString(10, 1, 2))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+
       "not limit response streams even when the client send a SETTINGS_MAX_CONCURRENT_STREAMS" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
       ) with RequestResponseProbes {

@@ -492,7 +492,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
   }
 
-  "The HTTP/2 parser frame size checks" should {
+  "The HTTP/2 parser frame size and padding checks" should {
     // upstream stays open, as it does for a live connection
     def parseFailure(bytes: ByteString, maxFrameSize: Int): Throwable =
       Source.single(bytes).concat(Source.maybe[ByteString])
@@ -502,6 +502,11 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     def shouldFailWithFrameSizeError(bytes: ByteString, maxFrameSize: Int = Http2Protocol.InitialMaxFrameSize) =
       parseFailure(bytes, maxFrameSize) should matchPattern {
         case e: Http2Compliance.Http2ProtocolException if e.errorCode == ErrorCode.FRAME_SIZE_ERROR =>
+      }
+
+    def shouldFailWithProtocolError(bytes: ByteString) =
+      parseFailure(bytes, Http2Protocol.InitialMaxFrameSize) should matchPattern {
+        case e: Http2Compliance.Http2ProtocolException if e.errorCode == ErrorCode.PROTOCOL_ERROR =>
       }
 
     "reject a frame larger than the advertised max frame size without waiting for the payload" in {
@@ -539,6 +544,30 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
     "reject a PUSH_PROMISE with a payload shorter than 4 bytes" in {
       shouldFailWithFrameSizeError(frameHeader(3, tpe = 0x5, streamId = 1) ++ ByteString(0, 0, 0))
+    }
+    "reject a PADDED DATA frame with padding longer than the payload" in {
+      shouldFailWithProtocolError(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(10, 1, 2))
+    }
+    "reject a PADDED HEADERS frame with padding longer than the payload" in {
+      shouldFailWithProtocolError(frameHeader(3, tpe = 0x1, flags = 0x8, streamId = 1) ++ ByteString(10, 1, 2))
+    }
+    "reject a PADDED HEADERS frame with PRIORITY flag and padding longer than the header block" in {
+      shouldFailWithProtocolError(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(3, 0, 0, 0, 3, 16, 1, 2))
+    }
+    "reject a PADDED PUSH_PROMISE with padding longer than the payload" in {
+      shouldFailWithProtocolError(frameHeader(6, tpe = 0x5, flags = 0x8, streamId = 1) ++ ByteString(10, 0, 0, 0, 2, 'a'.toInt))
+    }
+    "accept a PADDED DATA frame where the padding fills the rest of the payload" in {
+      parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(2, 1, 2))) shouldEqual
+        Seq(DataFrame(1, endStream = false, ByteString.empty))
+    }
+    "accept a PADDED HEADERS frame with PRIORITY flag where the padding fills the rest of the payload" in {
+      parseToEvents(Seq(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(2, 0, 0, 0, 3, 16, 1, 2))) shouldEqual
+        Seq(HeadersFrame(1, endStream = false, endHeaders = false, ByteString.empty, Some(PriorityFrame(1, false, 3, 16))))
+    }
+    "accept a PADDED PUSH_PROMISE frame where the padding fills the rest of the payload" in {
+      parseToEvents(Seq(frameHeader(7, tpe = 0x5, flags = 0x8, streamId = 1) ++ ByteString(2, 0, 0, 0, 2, 1, 2))) shouldEqual
+        Seq(PushPromiseFrame(1, endHeaders = false, 2, ByteString.empty))
     }
   }
 

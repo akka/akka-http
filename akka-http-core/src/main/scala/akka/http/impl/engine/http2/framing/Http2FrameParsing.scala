@@ -70,6 +70,7 @@ private[http] object Http2FrameParsing {
           } else
             None
 
+        Http2Compliance.requirePaddingLength(paddingLength, payload.remainingSize)
         HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
 
       case FrameType.DATA =>
@@ -80,6 +81,7 @@ private[http] object Http2FrameParsing {
           if (pad) payload.readByte() & 0xff
           else 0
 
+        Http2Compliance.requirePaddingLength(paddingLength, payload.remainingSize)
         DataFrame(streamId, endStream, payload.take(payload.remainingSize - paddingLength))
 
       case FrameType.SETTINGS =>
@@ -142,6 +144,7 @@ private[http] object Http2FrameParsing {
 
         val promisedStreamId = payload.readIntBE()
 
+        Http2Compliance.requirePaddingLength(paddingLength, payload.remainingSize)
         PushPromiseFrame(streamId, endHeaders, promisedStreamId, payload.take(payload.remainingSize - paddingLength))
 
       case tpe => // TODO: remove once all stream types are defined
