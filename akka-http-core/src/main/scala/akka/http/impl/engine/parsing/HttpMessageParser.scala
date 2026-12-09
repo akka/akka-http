@@ -239,42 +239,22 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   }
 
   protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult = {
-    @tailrec def parseTrailer(extension: String, lineStart: Int, headers: List[HttpHeader] = Nil,
-                              headerCount: Int = 0): StateResult = {
-      var errorInfo: ErrorInfo = null
-      val lineEnd =
-        try headerParser.parseHeaderLine(input, lineStart)()
-        catch { case e: ParsingException => errorInfo = e.info; 0 }
-      if (errorInfo eq null) {
-        headerParser.resultHeader match {
-          case EmptyHeader =>
-            val lastChunk =
-              if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk else HttpEntity.LastChunk(extension, headers)
-            emit(EntityChunk(lastChunk))
-            emit(MessageEnd)
-            setCompletionHandling(CompletionOk)
-            if (isLastMessage) terminate()
-            else startNextMessage(input, lineEnd)
-          case header if headerCount < settings.maxHeaderCount =>
-            parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
-          case _ => failEntityStream(s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
-        }
-      } else failEntityStream(errorInfo)
-    }
-
+    var awaitingChunkData = false
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
       if (chunkSize > 0) {
         val chunkBodyEnd = cursor + chunkSize
         def result(terminatorLen: Int) = {
+          awaitingChunkData = false
           emit(EntityChunk(HttpEntity.Chunk(input.slice(cursor, chunkBodyEnd).compact, extension)))
           Trampoline(_ => parseChunk(input, chunkBodyEnd + terminatorLen, isLastMessage, totalBytesRead + chunkSize))
         }
+        awaitingChunkData = true
         byteChar(input, chunkBodyEnd) match {
           case '\r' if byteChar(input, chunkBodyEnd + 1) == '\n' => result(2)
           case '\n' => result(1)
           case x => failEntityStream("Illegal chunk termination")
         }
-      } else parseTrailer(extension, cursor)
+      } else parseChunkTrailer(input, isLastMessage, extension, cursor)
 
     @tailrec def parseChunkExtensions(chunkSize: Int, cursor: Int)(startIx: Int = cursor): StateResult =
       if (cursor - startIx <= settings.maxChunkExtLength) {
@@ -300,9 +280,45 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
 
     try parseSize(offset, 0)
     catch {
-      case NotEnoughDataException => continue(input, offset)(parseChunk(_, _, isLastMessage, totalBytesRead))
+      case NotEnoughDataException =>
+        val next = parseChunk(_: ByteString, _: Int, isLastMessage, totalBytesRead)
+        if (awaitingChunkData) continueUncompacted(input, offset)(next) else continue(input, offset)(next)
     }
   }
+
+  @tailrec private def parseChunkTrailer(input: ByteString, isLastMessage: Boolean, extension: String, lineStart: Int,
+                                         headers: List[HttpHeader] = Nil, headerCount: Int = 0): StateResult = {
+    var errorInfo: ErrorInfo = null
+    var needMoreData = false
+    val lineEnd =
+      try headerParser.parseHeaderLine(input, lineStart)()
+      catch {
+        case e: ParsingException =>
+          errorInfo = e.info; 0
+        case NotEnoughDataException => needMoreData = true; 0
+      }
+    if (needMoreData)
+      continue(input, lineStart)(parseChunkTrailerAux(isLastMessage, extension, headers, headerCount))
+    else if (errorInfo eq null) {
+      headerParser.resultHeader match {
+        case EmptyHeader =>
+          val lastChunk =
+            if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk else HttpEntity.LastChunk(extension, headers)
+          emit(EntityChunk(lastChunk))
+          emit(MessageEnd)
+          setCompletionHandling(CompletionOk)
+          if (isLastMessage) terminate()
+          else startNextMessage(input, lineEnd)
+        case header if headerCount < settings.maxHeaderCount =>
+          parseChunkTrailer(input, isLastMessage, extension, lineEnd, header :: headers, headerCount + 1)
+        case _ => failEntityStream(s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
+      }
+    } else failEntityStream(errorInfo)
+  }
+
+  // work-around for compiler complaining about non-tail-recursion if we inline this method
+  private def parseChunkTrailerAux(isLastMessage: Boolean, extension: String, headers: List[HttpHeader], headerCount: Int)(input: ByteString, lineStart: Int): StateResult =
+    parseChunkTrailer(input, isLastMessage, extension, lineStart, headers, headerCount)
 
   protected def emit(output: Output): Unit = result match {
     case null                                  => result = output
@@ -315,16 +331,22 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     case _ => throw new IllegalArgumentException("Unexpected output") // compiler completeness check pleaser
   }
 
-  private final val maxCompactedLeftover = 65536
+  // Buffers the unparsed rest of the input as one flat ByteString, so appending small pieces
+  // does not build a long chain of fragments. The rest is bounded by the configured limits.
+  protected final def continue(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult =
+    continueWith(input, offset, compactRest = true)(next)
 
-  protected final def continue(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult = {
+  // Used while waiting for chunk data: copying the rest on every arrival would cost time
+  // proportional to the chunk size, and reading from the fragments only checks the chunk end.
+  protected final def continueUncompacted(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult =
+    continueWith(input, offset, compactRest = false)(next)
+
+  private def continueWith(input: ByteString, offset: Int, compactRest: Boolean)(next: (ByteString, Int) => StateResult): StateResult = {
     state =
       math.signum(offset - input.length) match {
         case -1 =>
           val remaining = input.drop(offset)
-          // Leftovers up to maxCompactedLeftover stay flat so appending small pieces builds no long ByteString chain.
-          // Larger buffered data (a chunk body) is not copied on every arrival.
-          val buffered = if (remaining.length <= maxCompactedLeftover) remaining.compact else remaining
+          val buffered = if (compactRest) remaining.compact else remaining
           more => next(buffered ++ more, 0)
         case 0 => next(_, 0)
         case 1 => throw new IllegalStateException

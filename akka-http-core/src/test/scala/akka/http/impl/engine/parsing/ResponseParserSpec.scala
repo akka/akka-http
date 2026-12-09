@@ -309,16 +309,15 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
     }
 
     "parse a response delivered byte by byte in bounded time" should {
+      // The test fails when parsing takes longer than the 10 second await in collectBlocking.
       def drip(name: String, input: String, adjust: ParserSettings => ParserSettings): Unit =
         name in new Test {
           override protected def parserSettings: ParserSettings = adjust(super.parserSettings)
-          val start = System.nanoTime()
           val result = collectBlocking(rawParse(GET, input.map(_.toString): _*).mapAsync(1) {
             case Right(response) => response.entity.dataBytes.runWith(Sink.ignore).fast.map(_ => Right(()))
             case Left(error)     => FastFuture.successful(Left(error))
-          })
+          }, 10.seconds.dilated)
           result shouldEqual Seq(Right(()))
-          ((System.nanoTime() - start) / 1000000) should be < 10000L
         }
 
       drip("a long header value", "HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(5000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxHeaderValueLength(8192))
@@ -326,7 +325,31 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       drip("a long chunk trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Pad: " + "a".repeat(5000) + "\r\n\r\n", _.withMaxHeaderValueLength(8192))
       drip("a very long header value", "HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxHeaderValueLength(16384))
       drip("a very long reason phrase", "HTTP/1.1 200 " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxResponseReasonLength(16384))
+      drip("a chunk trailer of more than 64 KiB", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + (0 until 100).map(i => s"X-Pad-$i: " + "a".repeat(1000) + "\r\n").mkString + "\r\n", _.withMaxHeaderValueLength(8192).withMaxHeaderCount(128))
       drip("a chunk extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;" + "a".repeat(200) + "\r\n\r\n", identity)
+    }
+
+    "not copy chunk data for every piece of a chunked body" in new Test {
+      val chunkSize = 65000
+      val chunk = "%x\r\n".format(chunkSize) + "x".repeat(chunkSize) + "\r\n"
+      val input = ByteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk.repeat(4) + "0\r\n\r\n")
+      val pieces = input.grouped(8).toVector
+      val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+      parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+      val threads = java.lang.management.ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+      val allocatedBefore = threads.getThreadAllocatedBytes(Thread.currentThread().getId)
+      var messageEnds = 0
+      pieces.foreach { piece =>
+        var output = parser.parseBytes(piece)
+        while (output != NeedMoreData) {
+          if (output == MessageEnd) messageEnds += 1
+          output = parser.onPull()
+        }
+      }
+      val allocated = threads.getThreadAllocatedBytes(Thread.currentThread().getId) - allocatedBefore
+      messageEnds shouldEqual 1
+      // Copying the buffered chunk data on every piece would allocate more than a gigabyte.
+      allocated should be < 64L * 1024 * 1024
     }
 
     "reject a response with" should {
@@ -473,8 +496,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         .runWith(Sink.head).awaitResult(awaitAtMost)
     }
 
-    def collectBlocking[T](source: Source[T, Any]): Seq[T] =
-      Await.result(source.limit(100000).runWith(Sink.seq), 1000.millis.dilated)
+    def collectBlocking[T](source: Source[T, Any], timeout: FiniteDuration = 1000.millis.dilated): Seq[T] =
+      Await.result(source.limit(100000).runWith(Sink.seq), timeout)
 
     protected def parserSettings: ParserSettings = ParserSettings(system)
 
