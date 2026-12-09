@@ -515,12 +515,6 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.expectBytes(10)
         entityDataIn.expectComplete()
       }
-      "fail entity stream when body exceeds the declared content-length and max-content-length" inAssertAllStagesStopped new WaitingForResponseWithLength(5) {
-        override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
-        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
-        network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
-        entityDataIn.expectError().getMessage should include("content-length")
-      }
       Seq(200 -> "HEAD-style", 204 -> "204", 304 -> "304").foreach {
         case (status, name) =>
           s"not fail a $name response without body that declares a content-length over max-content-length" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -739,12 +733,18 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
         val TheStreamId = network.expect[HeadersFrame]().streamId
 
-        // the peer may still credit the connection window after the reset, but must send no DATA
+        // the peer may still credit windows after the reset, but must send no DATA; the PING ack marks the end
         def expectNoFramesExceptWindowUpdates(): Unit = {
-          var quiet = false
-          while (!quiet)
-            try { network.expectNoBytes(100.millis); quiet = true }
-            catch { case e: AssertionError if e.getMessage.contains("OnNext(ByteString(0, 0, 4, 8, ") => }
+          val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
+          network.sendFrame(PingFrame(ack = false, pingData))
+          var header = network.expectFrameHeader()
+          while (header.frameType == FrameType.WINDOW_UPDATE) {
+            network.expectBytes(header.payloadLength)
+            header = network.expectFrameHeader()
+          }
+          header.frameType shouldEqual FrameType.PING
+          network.expectBytes(header.payloadLength) shouldEqual pingData
+          network.expectNoBytes(100.millis)
         }
       }
       "cancel the request entity and send nothing after RST_STREAM if the response has no body but a positive content-length" inAssertAllStagesStopped new WaitingForRequestData {

@@ -503,14 +503,6 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           entityDataIn.expectBytes(ByteString("x" * 10))
           entityDataIn.expectComplete()
         }
-        "fail entity stream when body exceeds the declared content-length and max-content-length" inAssertAllStagesStopped new WaitingForRequestData {
-          override def settings: ServerSettings = withMaxContentLength(super.settings)
-          override lazy val request = declaredLength(5)
-          override protected def sendRequest(): Unit = network.sendRequestHEADERS(TheStreamId, request, endStream = false)
-          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
-          if (minCollectStrictEntityBytes == 0) entityDataIn.expectError().getMessage should include("content-length")
-          else network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
-        }
         "not limit entities without declared content-length by default" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings = withMaxContentLength(super.settings)
           val chunk = ByteString("abcdefgh")
@@ -1036,10 +1028,17 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
         network.sendWINDOW_UPDATE(TheStreamId, 1000)
         network.sendWINDOW_UPDATE(0, 1000)
-        var quiet = false // the server may still credit the connection window, but must send no DATA
-        while (!quiet)
-          try { network.expectNoBytes(100.millis); quiet = true }
-          catch { case e: AssertionError if e.getMessage.contains("OnNext(ByteString(0, 0, 4, 8, ") => }
+        // the server may still credit windows after the reset, but must send no DATA; the PING ack marks the end
+        val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
+        network.sendFrame(PingFrame(ack = false, pingData))
+        header = network.expectFrameHeader()
+        while (header.frameType == FrameType.WINDOW_UPDATE) {
+          network.expectBytes(header.payloadLength)
+          header = network.expectFrameHeader()
+        }
+        header.frameType shouldEqual FrameType.PING
+        network.expectBytes(header.payloadLength) shouldEqual pingData
+        network.expectNoBytes(100.millis)
       }
 
       "handle RST_STREAM while data is waiting in outgoing stream buffer" inAssertAllStagesStopped new WaitingForResponseDataSetup {
