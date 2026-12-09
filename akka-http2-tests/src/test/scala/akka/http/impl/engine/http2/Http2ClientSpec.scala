@@ -519,14 +519,14 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
         val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
         network.sendDATA(TheStreamId, endStream = false, ByteString("abcdefgh"))
-        entityDataIn.expectBytes(ByteString("abcdefgh"))
-        network.sendDATA(TheStreamId, endStream = false, ByteString("ijklmnop"))
-        entityDataIn.expectError() shouldBe an[EntityStreamSizeException]
+        entityDataIn.expectError().getMessage should include("content-length")
       }
       Seq(200 -> "HEAD-style", 204 -> "204", 304 -> "304").foreach {
         case (status, name) =>
-          s"not fail a $name response without body that declares a content-length over max-content-length" inAssertAllStagesStopped new WaitingForResponse {
+          s"not fail a $name response without body that declares a content-length over max-content-length" inAssertAllStagesStopped new TestSetup with NetProbes {
             override def settings: ClientConnectionSettings = withMaxContentLength(super.settings)
+            user.emitRequest(if (status == 200) HttpRequest(HttpMethods.HEAD, "/") else Get("/"))
+            val TheStreamId = network.expect[HeadersFrame]().streamId
             network.sendHEADERS(TheStreamId, endStream = true, Seq(
               RawHeader(":status", status.toString),
               `Content-Length`(100)
@@ -594,13 +594,15 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendDATA(streamId, endStream = true, ByteString("a"))
         network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
       }
-      "reset the stream if content-length is positive but the response has no body" inAssertAllStagesStopped new TestSetup with NetProbes {
+      "fail the response entity and reset the stream if content-length is positive but the response has no body" inAssertAllStagesStopped new TestSetup with NetProbes {
         user.emitRequest(Get("/"))
         val streamId = network.expect[HeadersFrame]().streamId
         network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5")))
         network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
-        user.responseIn.ensureSubscription()
-        user.responseIn.expectNoMessage(100.millis)
+        val response = user.expectResponse()
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        entityDataIn.expectError().getMessage should include("content-length")
       }
       "accept data matching the content-length" inAssertAllStagesStopped new WaitingForResponseWithContentLength(5) {
         network.sendDATA(TheStreamId, endStream = false, ByteString("ab"))
@@ -736,6 +738,44 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         val entityDataOut = TestPublisher.probe[ByteString]()
         user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
         val TheStreamId = network.expect[HeadersFrame]().streamId
+
+        // the peer may still credit the connection window after the reset, but must send no DATA
+        def expectNoFramesExceptWindowUpdates(): Unit = {
+          var quiet = false
+          while (!quiet)
+            try { network.expectNoBytes(100.millis); quiet = true }
+            catch { case e: AssertionError if e.getMessage.contains("OnNext(ByteString(0, 0, 4, 8, ") => }
+        }
+      }
+      "cancel the request entity and send nothing after RST_STREAM if the response has no body but a positive content-length" inAssertAllStagesStopped new WaitingForRequestData {
+        network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5")))
+        network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+        entityDataOut.expectCancellation()
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        entityDataIn.expectError().getMessage should include("content-length")
+
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        network.sendWINDOW_UPDATE(0, 1000)
+        expectNoFramesExceptWindowUpdates()
+      }
+      "cancel the request entity and send nothing after RST_STREAM if the response data exceeds its content-length" inAssertAllStagesStopped new WaitingForRequestData {
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "3")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abcd"))
+        entityDataIn.expectError().getMessage should include("content-length")
+        entityDataOut.expectCancellation()
+        var header = network.expectFrameHeader()
+        while (header.frameType == FrameType.WINDOW_UPDATE) {
+          network.expectBytes(header.payloadLength)
+          header = network.expectFrameHeader()
+        }
+        header.frameType shouldEqual FrameType.RST_STREAM
+        network.expectBytes(header.payloadLength)
+
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        expectNoFramesExceptWindowUpdates()
       }
       "encode Content-Length and Content-Type headers" inAssertAllStagesStopped new TestSetup {
         val request = Post("/", HttpEntity(ContentTypes.`application/octet-stream`, ByteString("abcde")))

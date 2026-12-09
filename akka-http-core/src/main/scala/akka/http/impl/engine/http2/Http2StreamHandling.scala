@@ -140,7 +140,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     else lengths.head.toLongOption.filter(_ >= 0).getOrElse(-1L)
   }
 
+  private def contentLengthException(streamId: Int, message: String): Throwable =
+    new Http2Compliance.Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, message) with NoStackTrace
+
   private def resetMalformed(streamId: Int): StreamState = {
+    debug(s"Resetting stream [$streamId] with PROTOCOL_ERROR because its DATA does not match the declared content-length")
     multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
     Closed
   }
@@ -299,8 +303,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
           val declaredLength = declaredContentLength(frame, headRequest)
           if (endStream) {
-            if (declaredLength > 0) resetMalformed(streamId)
-            else {
+            if (declaredLength > 0) {
+              // the client caller still gets a response, with an entity that fails (not endStream, so that it has an entity)
+              if (!isServer)
+                dispatchSubstream(frame.copy(endStream = false), Right(Source.failed(contentLengthException(streamId, s"Response for stream [$streamId] ended without the $declaredLength bytes declared by its content-length"))), correlationAttributes)
+              resetMalformed(streamId)
+            } else {
               dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
               nextStateEmpty
             }
@@ -370,7 +378,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         copy(collectedData = newData)
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
+      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
+        .handle(parsedHeadersFrame)
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
@@ -444,7 +455,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   case class OpenSendingData(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean) extends StreamState with Sending {
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: ParsedHeadersFrame =>
-        expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes, headRequest)
+        val next = expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes, headRequest)
+        if (next eq Closed) outStream.cancelStream() // only a content-length mismatch closes here
+        next
       case w: WindowUpdateFrame =>
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
@@ -666,7 +679,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           _contentLengthMismatch = true
           val comparison = if (receivedLength > declaredLength) "more than" else s"only $receivedLength bytes, fewer than"
           if (!outlet.isClosed)
-            outlet.fail(new IllegalStateException(s"Received $comparison the content-length of $declaredLength bytes declared for stream [$streamId]") with NoStackTrace)
+            outlet.fail(contentLengthException(streamId, s"Received $comparison the content-length of $declaredLength bytes declared for stream [$streamId]"))
         } else {
           buffer ++= data.payload
           debug(s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
