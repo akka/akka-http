@@ -238,8 +238,14 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     } else continue(input, bodyStart)(parseFixedLengthBody(remainingBodyBytes, isLastMessage))
   }
 
-  protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult = {
+  protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult =
+    parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false)
+
+  // `sizeSoFar` and `sizeStarted` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
+  private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean): StateResult = {
     var awaitingChunkData = false
+    var sizeCursor = offset
+    var sizeValue = sizeSoFar
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
       if (chunkSize > 0) {
         val chunkBodyEnd = cursor + chunkSize
@@ -266,23 +272,27 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         }
       } else failEntityStream(s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
 
+    def started(cursor: Int) = sizeStarted || cursor > offset
+
     @tailrec def parseSize(cursor: Int, size: Long): StateResult =
       if (size <= settings.maxChunkSize) {
+        sizeCursor = cursor
+        sizeValue = size
         byteChar(input, cursor) match {
           case c if CharacterClasses.HEXDIG(c) => parseSize(cursor + 1, size * 16 + CharUtils.hexValue(c))
-          case ';' if cursor > offset => parseChunkExtensions(size.toInt, cursor + 1)()
-          case '\r' if cursor > offset && byteChar(input, cursor + 1) == '\n' => parseChunkBody(size.toInt, "", cursor + 2)
-          case '\n' if cursor > offset => parseChunkBody(size.toInt, "", cursor + 1)
+          case ';' if started(cursor) => parseChunkExtensions(size.toInt, cursor + 1)()
+          case '\r' if started(cursor) && byteChar(input, cursor + 1) == '\n' => parseChunkBody(size.toInt, "", cursor + 2)
+          case '\n' if started(cursor) => parseChunkBody(size.toInt, "", cursor + 1)
           case c if CharacterClasses.WSP(c) => parseSize(cursor + 1, size) // illegal according to the spec but can happen, see issue #1812
           case c => failEntityStream(s"Illegal character '${escape(c)}' in chunk start")
         }
       } else failEntityStream(s"HTTP chunk size exceeds the configured limit of ${settings.maxChunkSize} bytes")
 
-    try parseSize(offset, 0)
+    try parseSize(offset, sizeSoFar)
     catch {
       case NotEnoughDataException =>
-        val next = parseChunk(_: ByteString, _: Int, isLastMessage, totalBytesRead)
-        if (awaitingChunkData) continueUncompacted(input, offset)(next) else continue(input, offset)(next)
+        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted))
+        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor)))
     }
   }
 
@@ -337,7 +347,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     continueWith(input, offset, compactRest = true)(next)
 
   // Used while waiting for chunk data: copying the rest on every arrival would cost time
-  // proportional to the chunk size, and reading from the fragments only checks the chunk end.
+  // proportional to the chunk size. Each read still parses the size line and extensions again
+  // and checks the chunk end.
   protected final def continueUncompacted(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult =
     continueWith(input, offset, compactRest = false)(next)
 

@@ -309,14 +309,14 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
     }
 
     "parse a response delivered byte by byte in bounded time" should {
-      // The test fails when parsing takes longer than the 10 second await in collectBlocking.
-      def drip(name: String, input: String, adjust: ParserSettings => ParserSettings): Unit =
+      // The test fails when parsing takes longer than the timeout await in collectBlocking.
+      def drip(name: String, input: String, adjust: ParserSettings => ParserSettings, timeout: FiniteDuration = 10.seconds): Unit =
         name in new Test {
           override protected def parserSettings: ParserSettings = adjust(super.parserSettings)
           val result = collectBlocking(rawParse(GET, input.map(_.toString): _*).mapAsync(1) {
             case Right(response) => response.entity.dataBytes.runWith(Sink.ignore).fast.map(_ => Right(()))
             case Left(error)     => FastFuture.successful(Left(error))
-          }, 10.seconds.dilated)
+          }, timeout.dilated)
           result shouldEqual Seq(Right(()))
         }
 
@@ -326,6 +326,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       drip("a very long header value", "HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxHeaderValueLength(16384))
       drip("a very long reason phrase", "HTTP/1.1 200 " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxResponseReasonLength(16384))
       drip("a chunk trailer of more than 64 KiB", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + (0 until 100).map(i => s"X-Pad-$i: " + "a".repeat(1000) + "\r\n").mkString + "\r\n", _.withMaxHeaderValueLength(8192).withMaxHeaderCount(128))
+      drip("a chunk size line of zeros", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(40000) + "\r\n\r\n", identity, 1500.millis)
       drip("a chunk extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;" + "a".repeat(200) + "\r\n\r\n", identity)
     }
 
@@ -333,7 +334,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       val chunkSize = 65000
       val chunk = "%x\r\n".format(chunkSize) + "x".repeat(chunkSize) + "\r\n"
       val input = ByteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk.repeat(4) + "0\r\n\r\n")
-      val pieces = input.grouped(8).toVector
+      // Separate arrays, so the parser sees a chain of fragments as real reads produce.
+      val pieces = input.grouped(8).map(piece => ByteString.fromArray(piece.toArray)).toVector
       val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
       parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
       val threads: com.sun.management.ThreadMXBean = java.lang.management.ManagementFactory.getThreadMXBean match {
