@@ -1399,7 +1399,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
 
       "accept padded DATA with padding filling the rest of the payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
-        network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, entity = HttpEntity("abc")), endStream = false)
+        network.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST), endStream = false)
         network.sendFrame(FrameType.DATA, new ByteFlag(0x9), 1, ByteString(2, 0, 0))
 
         user.expectRequest().entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
@@ -1417,7 +1417,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         val (_, error) = network.expectGOAWAY()
         error should ===(ErrorCode.PROTOCOL_ERROR)
       }
-      "accept padded HEADERS with PRIORITY and padding filling the rest of the payload" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+      "accept padded HEADERS with PRIORITY" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         val priority = ByteString(0, 0, 0, 0, 16)
         val padding = ByteString(0, 0, 0)
         // END_STREAM | END_HEADERS | PADDED | PRIORITY
