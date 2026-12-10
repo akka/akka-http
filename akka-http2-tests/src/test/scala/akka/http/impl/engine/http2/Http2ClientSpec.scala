@@ -706,7 +706,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         eventually(Timeout(3.seconds.dilated)) {
           network.pollForWindowUpdates(100.millis)
           network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
-          network.remainingWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
         }
       }
       "restore the windows after padded DATA frames were consumed" inAssertAllStagesStopped new WaitingForResponseData {
@@ -724,7 +724,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         eventually(Timeout(3.seconds.dilated)) {
           network.pollForWindowUpdates(100.millis)
           network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
-          network.remainingWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
         }
       }
       "send data frames to entity stream and ignore trailing headers" inAssertAllStagesStopped new WaitingForResponseData {

@@ -5,7 +5,7 @@
 package akka.http.impl.engine.http2
 
 import akka.http.impl.engine.http2.FrameEvent._
-import akka.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
+import akka.http.impl.engine.http2.Http2Protocol.FrameType
 import akka.stream.impl.io.ByteStringParser.ByteReader
 import akka.util.ByteString
 
@@ -20,10 +20,10 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
 
   /** Sends a padded DATA frame, the pad length field and the padding count against the windows. */
   def sendPaddedDATA(streamId: Int, data: ByteString, paddingLength: Int): Unit = {
-    val sizeInWindow = data.length + 1 + paddingLength
-    updateWindowForIncomingDataOnConnection(_ - sizeInWindow)
-    updateWindowForIncomingData(streamId, _ - sizeInWindow)
-    sendFrame(FrameType.DATA, Flags.PADDED.ifSet(true), streamId, ByteString(paddingLength) ++ data ++ ByteString(new Array[Byte](paddingLength)))
+    val padding = paddingLength + 1
+    updateWindowForIncomingDataOnConnection(_ - (data.length + padding))
+    updateWindowForIncomingData(streamId, _ - (data.length + padding))
+    sendFrame(DataFrame(streamId, endStream = false, data, padding))
   }
 
   override def sendWINDOW_UPDATE(streamId: Int, windowSizeIncrement: Int): Unit = {
@@ -82,7 +82,8 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
   private var windowsForIncomingData: Map[Int, Int] = Map.empty.withDefaultValue(Http2Protocol.InitialWindowSize)
   private var windowForIncomingDataOnConnection = Http2Protocol.InitialWindowSize
   def remainingWindowForIncomingDataOnConnection: Int = windowForIncomingDataOnConnection
-  def remainingWindowForIncomingData(streamId: Int): Int = windowsForIncomingData(streamId) min remainingWindowForIncomingDataOnConnection
+  def remainingStreamWindowForIncomingData(streamId: Int): Int = windowsForIncomingData(streamId)
+  def remainingWindowForIncomingData(streamId: Int): Int = remainingStreamWindowForIncomingData(streamId) min remainingWindowForIncomingDataOnConnection
 
   def updateWindowMap(streamId: Int, update: Int => Int): Map[Int, Int] => Map[Int, Int] =
     map => map.updated(streamId, update(map(streamId)))

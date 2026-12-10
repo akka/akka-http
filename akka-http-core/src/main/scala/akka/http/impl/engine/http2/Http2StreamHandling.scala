@@ -382,9 +382,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               nextStateEmpty
             }
           } else if (settings.minCollectStrictEntitySize > 0)
-            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, collectedPadding = 0, extraInitialWindow = 0, declaredLength)
+            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
           else
-            dispatchStream(streamId, frame, ByteString.empty, 0, correlationAttributes, nextStateStream, declaredLength)
+            dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream, declaredLength)
 
         case x => receivedUnexpectedFrame(x)
       }
@@ -393,13 +393,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       streamId:              Int,
       headers:               ParsedHeadersFrame,
       initialData:           ByteString,
-      initialPadding:        Int,
       correlationAttributes: Map[AttributeKey[_], _],
       nextStateStream:       IncomingStreamBuffer => StreamState,
       declaredLength:        Long): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
       val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength)
-      if (initialData.nonEmpty || initialPadding > 0) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData, initialPadding)) // fabricate frame
+      if (initialData.nonEmpty) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData)) // fabricate frame
       dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
       nextStateStream(buffer)
     }
@@ -430,13 +429,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     headers:               ParsedHeadersFrame,
     correlationAttributes: Map[AttributeKey[_], _],
     collectedData:         ByteString,
-    collectedPadding:      Int,
     extraInitialWindow:    Int,
     declaredLength:        Long) extends ReceivingData {
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
-      val newPadding = collectedPadding + dataFrame.padding
 
       if (declaredLength >= 0 && (newData.length > declaredLength || (dataFrame.endStream && newData.length != declaredLength))) {
         totalBufferedData -= newData.length
@@ -445,15 +442,19 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         totalBufferedData -= newData.length
         dispatchSubstream(headers, Left(newData), correlationAttributes)
         HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-      } else if (newData.length + newPadding >= settings.minCollectStrictEntitySize) // padding counts so that its window credit is not held back
-        dispatchStream(dataFrame.streamId, headers, newData, newPadding, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
-      else
-        copy(collectedData = newData, collectedPadding = newPadding)
+      } else {
+        // the peer's stream window only holds the collected data, so the padding is credited right away
+        if (dataFrame.padding > 0) multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, dataFrame.padding))
+        if (newData.length >= settings.minCollectStrictEntitySize)
+          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
+        else
+          copy(collectedData = newData)
+      }
     }
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
       // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
-      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, collectedPadding, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
+      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
         .handle(parsedHeadersFrame)
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
