@@ -172,3 +172,10 @@ The managed persistent client answers it with a 502 that has no `AttributeKeys.p
 In the managed persistent client, every refused request gets the `AttributeKeys.peerClosedStream` attribute on its 502 response, so it can be retried.
 
 The client also no longer answers a RST_STREAM frame from the server with a RST_STREAM frame after a GOAWAY (RFC 9113 section 5.4.2), and closes a stream above the last stream id when the server resets it.
+
+## HTTP/2 client concurrent streams before the server settings
+
+The HTTP/2 client now opens at most 100 concurrent streams until the SETTINGS frame of the server with `SETTINGS_MAX_CONCURRENT_STREAMS` arrives (RFC 9113 section 6.5.2).
+Before, the client opened as many streams as the caller offered requests.
+Further requests wait until a stream completes or the SETTINGS frame allows more streams.
+The limit of the server replaces the assumed limit, whether it is higher or lower than 100.
