@@ -229,10 +229,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
   }
 
-  private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
+  private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState = {
+    // a server that completed its response does not keep a request body that is still being sent
+    if (isServer && !buffer.isDiscarding && !buffer.isReceived) buffer.abandon()
     if (!buffer.isDiscarding) HalfClosedLocal(buffer)
     else if (buffer.isDone) Closed
     else resetWithNoError(buffer.streamId)
+  }
 
   // Tops the connection window up to the free buffer space once it is below half of the bytes that collecting streams
   // still need. Padding lowers the window but not the need, so waiting for half avoids one update per padded frame.
@@ -835,6 +838,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var discarding = false
     def isDiscarding: Boolean = discarding
     def isDone: Boolean = if (discarding) wasClosed else outlet.isClosed
+    /** True once the peer sent END_STREAM */
+    def isReceived: Boolean = wasClosed
 
     /** Drops buffered data and ignores the rest of the request, giving back the connection window credit */
     def discard(): Unit = {
@@ -846,6 +851,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     /** Like `discard` for a stream that is reset right away, so only the connection window is credited. */
     def discardWithoutStreamCredit(): Unit = {
       streamCreditSuppressed = true
+      discard()
+    }
+
+    /** Fails the entity stream and discards the rest of the request, used when the response is done before the request */
+    def abandon(): Unit = {
+      if (!outlet.isClosed) outlet.fail(Http2StreamHandling.RequestEntityAbandonedException)
       discard()
     }
 
@@ -1147,6 +1158,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   //case object ReservedRemote extends IncomingStreamState
 }
 private[http2] object Http2StreamHandling {
+  val RequestEntityAbandonedException = new IllegalStateException("The HTTP/2 response was completed before the request entity was fully received") with NoStackTrace
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
 
   /** The server reset the stream of a request before the response headers. Carries the correlation attributes of that request. */
