@@ -351,14 +351,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private var connectionAborted: Throwable = null
       private var streamsAbortedWith: Throwable = null
       private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
-      private def abortConnection(cause: Throwable, streamsCause: Throwable): Unit =
+      private def abortConnection(cause: Throwable, streamsCause: Throwable, deliverBufferedResponses: Boolean = false): Unit =
         if (connectionAborted eq null) {
           connectionAborted = cause
           streamsAbortedWith = streamsCause
           shutdownStreamHandling()
           if (!isClosed(frameIn)) cancel(frameIn)
           if (!isClosed(substreamIn)) cancel(substreamIn)
-          if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
+          if (!isClosed(substreamOut))
+            if (deliverBufferedResponses) bufferedSubStreamOutput.failAfterBuffered(cause)
+            else bufferedSubStreamOutput.fail(cause)
           completeIfDone() // completes frameOut once the GOAWAY was flushed
         }
       private[this] var allowReadingIncomingFrames: Boolean = true
@@ -400,7 +402,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
                 handleStreamEvent(s)
               else if (s.streamId <= lastIdBeforeTermination)
                 handleStreamEvent(s)
-              else
+              else if (!s.isInstanceOf[RstStreamFrame]) // never answer RST_STREAM with RST_STREAM (RFC 9113 section 5.4.2)
                 // make clear that we are not accepting any more data on other streams
                 multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
 
@@ -437,6 +439,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               lastIdBeforeTermination = lastStreamId
               goAwayGracePeriodElapsed = true
               clientReceivedGoAway = true
+              refuseStreamsAbove(lastStreamId)(cause => if (refusedStreamFailure eq null) refusedStreamFailure = cause)
               completeIfDone()
 
             case e =>
@@ -479,10 +482,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def onAllStreamsClosed(): Unit = completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
+      // Failure for a request the server refused with a GOAWAY, raised once the streams below the last stream id are done
+      private var refusedStreamFailure: Throwable = null
+
       private def completeIfDone(): Unit =
         if (connectionAborted ne null) {
           if (!isClosed(frameOut) && multiplexer.hasFlushedAllData) complete(frameOut)
-        } else completeIfStreamsDone()
+        } else if ((refusedStreamFailure ne null) && activeStreamCount() == 0)
+          abortConnection(refusedStreamFailure, Http2StreamHandling.ConnectionWasAbortedException, deliverBufferedResponses = true)
+        else completeIfStreamsDone()
 
       private def completeIfStreamsDone(): Unit = {
         val noMoreOutgoingStreams = (terminating || isClosed(substreamIn)) && activeStreamCount() == 0
