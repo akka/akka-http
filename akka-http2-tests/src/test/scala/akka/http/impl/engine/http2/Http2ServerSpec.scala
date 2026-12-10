@@ -1164,6 +1164,98 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
     }
 
+    "collecting request data above the initial stream window" should {
+      val StreamBufferSize = ServerSettings(system).http2Settings.incomingStreamLevelBufferSize
+      def collectingSettings(threshold: Int): ServerSettings =
+        ServerSettings(system).mapHttp2Settings(_.withMaxConcurrentStreams(10).withMinCollectStrictEntitySize(threshold))
+
+      abstract class CollectingSetup(threshold: Int) extends TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = collectingSettings(threshold)
+        val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)
+
+        /** Sends `length` bytes in DATA frames and fails if the peer's real windows block the sender. */
+        def sendWithinWindows(streamId: Int, length: Int, endStream: Boolean): Unit = {
+          var sent = 0
+          while (sent < length) {
+            if (network.remainingWindowForIncomingData(streamId) == 0) network.pollForWindowUpdates(200.millis)
+            val window = network.remainingWindowForIncomingData(streamId)
+            if (window == 0) fail(s"The sender is blocked by the stream window after $sent of $length bytes")
+            val chunk = length - sent min window min Http2Protocol.InitialMaxFrameSize
+            sent += chunk
+            network.sendDATA(streamId, endStream = endStream && sent == length, ByteString(new Array[Byte](chunk)))
+          }
+        }
+      }
+
+      def dispatchedAsStream(threshold: Int, length: Int) =
+        s"dispatch a stream when $length bytes arrive and the threshold is $threshold" inAssertAllStagesStopped new CollectingSetup(threshold) {
+          network.sendRequestHEADERS(1, request, endStream = false)
+          sendWithinWindows(1, length, endStream = false)
+          val entity = user.expectRequest().entity
+          entity should not be a[HttpEntity.Strict]
+          val dataIn = ByteStringSinkProbe()
+          entity.dataBytes.runWith(dataIn.sink)
+          dataIn.expectBytes(length)
+          network.remainingStreamWindowForIncomingData(1) should be <= StreamBufferSize
+
+          sendWithinWindows(1, 3 * Http2Protocol.InitialMaxFrameSize, endStream = true)
+          dataIn.expectBytes(3 * Http2Protocol.InitialMaxFrameSize)
+          dataIn.expectComplete()
+        }
+      def dispatchedAsStrict(threshold: Int, length: Int) =
+        s"dispatch a strict entity when $length bytes end the stream and the threshold is $threshold" inAssertAllStagesStopped new CollectingSetup(threshold) {
+          network.sendRequestHEADERS(1, request, endStream = false)
+          sendWithinWindows(1, length, endStream = true)
+          val entity = user.expectRequest().entity
+          entity shouldBe a[HttpEntity.Strict]
+          entity.asInstanceOf[HttpEntity.Strict].data.length shouldBe length
+        }
+
+      dispatchedAsStream(threshold = Http2Protocol.InitialWindowSize, length = Http2Protocol.InitialWindowSize)
+      dispatchedAsStream(threshold = Http2Protocol.InitialWindowSize + 1, length = Http2Protocol.InitialWindowSize + 1)
+      dispatchedAsStream(threshold = 100000, length = 100000)
+      dispatchedAsStream(threshold = StreamBufferSize, length = StreamBufferSize)
+      dispatchedAsStrict(threshold = Http2Protocol.InitialWindowSize + 1, length = Http2Protocol.InitialWindowSize + 1)
+      dispatchedAsStrict(threshold = 100000, length = 100000)
+      dispatchedAsStrict(threshold = 100000, length = 80000)
+
+      "not let the stream window of the peer exceed what the server buffers" inAssertAllStagesStopped new CollectingSetup(100000) {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withIncomingStreamLevelBufferSize(100000))
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 100000, endStream = false)
+        val dataIn = ByteStringSinkProbe()
+        user.expectRequest().entity.dataBytes.runWith(dataIn.sink)
+        dataIn.expectBytes(100000)
+        // everything was consumed, so the window the server granted now equals what the buffer can take
+        eventually(Timeout(3.seconds.dilated)) {
+          network.pollForWindowUpdates(100.millis)
+          network.remainingStreamWindowForIncomingData(1) should be > 0
+        }
+        network.remainingStreamWindowForIncomingData(1) should be <= 100000
+      }
+
+      "return credit for the collected data when the peer resets the stream above the initial window" inAssertAllStagesStopped new CollectingSetup(140000) {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0).withMaxConcurrentStreams(1).withIncomingConnectionLevelBufferSize(150000).withMinCollectStrictEntitySize(140000))
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 130000, endStream = false)
+        user.requestIn.ensureSubscription()
+        user.requestIn.expectNoMessage(100.millis)
+        network.sendRST_STREAM(1, ErrorCode.CANCEL)
+        eventually(Timeout(3.seconds.dilated)) {
+          network.pollForWindowUpdates(100.millis)
+          network.remainingWindowForIncomingDataOnConnection shouldEqual 150000
+        }
+
+        // the collected data does not count against the next request
+        network.sendRequestHEADERS(3, request, endStream = false)
+        sendWithinWindows(3, 140000, endStream = false)
+        user.expectRequest()
+      }
+    }
+
     requestTests(minCollectStrictEntityBytes = 0)
     requestTests(minCollectStrictEntityBytes = 1)
 
