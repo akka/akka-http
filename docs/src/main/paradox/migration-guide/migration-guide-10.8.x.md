@@ -103,3 +103,7 @@ A non-numeric `content-length` or `:status` previously failed the connection wit
 Since Akka HTTP 10.8.1, an HTTP/2 request or response with a `content-length` header must carry exactly that many bytes of DATA, as RFC 9113 section 8.1.1 requires. The padding of DATA frames is not counted.
 A message where the length differs, for example `content-length: 0` followed by DATA, is malformed. Akka HTTP then resets the stream with `PROTOCOL_ERROR` and fails the entity stream with an exception. This applies on the server for requests and on the client for responses.
 The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `304` responses, or to messages without a `content-length` header.
+
+## HTTP/2 stream flow-control errors
+
+When a peer sends more DATA on a stream than its flow-control window allows, the server resets the stream with `RST_STREAM` (`FLOW_CONTROL_ERROR`) as before. It now also stops sending the response on that stream, as RFC 9113 section 5.1 requires, and releases the buffered request data and the stream slot at once.
