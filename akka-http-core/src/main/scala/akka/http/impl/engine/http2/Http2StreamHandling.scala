@@ -466,10 +466,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
+        releaseCollectedData()
         sendReset(headers.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = releaseCollectedData()
+
+    private def releaseCollectedData(): Unit = {
       totalBufferedData -= collectedData.length
       creditConnectionWindow()
     }
@@ -481,6 +484,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         outStream.cancelStream()
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = halfClosedLocal(buffer)
@@ -491,6 +495,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
         shutdown()
         sendReset(buffer.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
   }
@@ -617,9 +622,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       afterBufferEvent
     }
 
-    override def incomingStreamCancelled(): StreamState = {
+    override def incomingStreamCancelled(): StreamState =
+      if (isServer) {
+        buffer.discard()
+        afterBufferEvent
+      } else cancelIncomingAndReset()
+
+    // The client stops the whole stream when its response entity is cancelled
+    protected def cancelIncomingAndReset(): StreamState = {
       buffer.discard()
-      afterBufferEvent
+      cancelOutgoing()
+      sendReset(buffer.streamId, ErrorCode.CANCEL)
+      Closed
     }
 
     override def shutdown(): Unit = {
@@ -640,6 +654,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
   case class Open(buffer: IncomingStreamBuffer, outStream: OutStream) extends ReceivingDataWithBuffer(HalfClosedRemoteSendingData(outStream)) with Sending {
     override def handleOutgoingEnded(): StreamState = halfClosedLocal(buffer)
+    override def handleOutgoingFailed(cause: Throwable): StreamState = {
+      buffer.shutdown()
+      creditConnectionWindow()
+      Closed
+    }
 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
       super.onRstStreamFrame(rstStreamFrame)
@@ -651,6 +670,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       else {
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       }
   }
@@ -660,10 +680,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   case class HalfClosedLocal(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def incrementWindow(delta: Int): StreamState = this // no op, already finished sending
 
-    override def incomingStreamCancelled(): StreamState = {
-      buffer.discard()
-      if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
-    }
+    override def incomingStreamCancelled(): StreamState =
+      if (isServer) {
+        buffer.discard()
+        if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
+      } else cancelIncomingAndReset()
   }
 
   case class HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow: Int) extends StreamState {
@@ -735,25 +756,20 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     outlet.setHandler(this)
 
     def onPull(): Unit = incomingStreamPulled(streamId)
-    override def onDownstreamFinish(cause: Throwable): Unit =
-      if (isServer) {
-        debug(s"Incoming side of stream [$streamId]: discarding request data because downstream finished")
-        incomingStreamCancelled(streamId)
-      } else {
-        debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-        sendReset(streamId, ErrorCode.CANCEL)
-        // FIXME: go through state machine and don't manipulate vars directly here
-        streamStates.remove(streamId)
-        wasClosed = true
-        trailingHeaders = None
-        releaseBuffer()
-      }
+    override def onDownstreamFinish(cause: Throwable): Unit = {
+      debug(s"Incoming side of stream [$streamId]: ${if (isServer) "discarding request data" else "cancelling"} because downstream finished")
+      incomingStreamCancelled(streamId)
+    }
+
+    private def dropBuffer(): Unit = {
+      totalBufferedData -= buffer.length
+      buffer = ByteString.empty
+    }
 
     // gives back the connection window credit that the buffered data held
     private def releaseBuffer(): Unit =
       if (buffer.nonEmpty) {
-        totalBufferedData -= buffer.length
-        buffer = ByteString.empty
+        dropBuffer()
         updateWindows()
       }
 
@@ -781,6 +797,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         outstandingStreamWindow -= data.sizeInWindow
         if (outstandingStreamWindow < 0) {
+          totalBufferedData -= data.payload.length // not buffered
           shutdown()
           sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
@@ -877,8 +894,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           s"remaining connection window space now $outstandingConnectionLevelWindow, total buffered: $totalBufferedData")
     }
 
-    def shutdown(): Unit =
+    /** Drops the buffered data without crediting the windows, the caller credits the connection window if the connection goes on. */
+    def shutdown(): Unit = {
+      dropBuffer()
       if (!outlet.isClosed) outlet.fail(Http2StreamHandling.ConnectionWasAbortedException)
+    }
   }
 
   trait OutStream {
