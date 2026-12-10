@@ -53,11 +53,21 @@ private[http2] class BufferedOutlet[T](outlet: GenericOutlet[T]) extends OutHand
     outlet.fail(cause)
   }
 
+  /** Fails the outlet once the already buffered elements have been pushed. */
+  def failAfterBuffered(cause: Throwable): Unit = {
+    pendingFailure = cause
+    if (buffer.isEmpty) outlet.fail(cause)
+  }
+  private var pendingFailure: Throwable = null
+
   def tryFlush(): Unit = {
     if (outlet.canBePushed && !buffer.isEmpty)
       doPush(buffer.pop())
 
-    if (buffer.isEmpty && completed) outlet.complete()
+    if (buffer.isEmpty) {
+      if (completed) outlet.complete()
+      else if (pendingFailure ne null) outlet.fail(pendingFailure)
+    }
   }
 
 }
