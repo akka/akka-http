@@ -518,7 +518,7 @@ private[http] object HttpHeaderParser {
       }
 
     insertInGoodOrder(valueParsers.sortBy(_.headerName))()
-    insertInGoodOrder(specializedHeaderValueParsers)()
+    insertInGoodOrder(specializedHeaderValueParsers(parser.settings.maxHeaderValueLength))()
     insertInGoodOrder(predefinedHeaders.sorted)()
     parser.insert(ByteString("\r\n"), EmptyHeader)()
     parser.insert(ByteString("\n"), EmptyHeader)()

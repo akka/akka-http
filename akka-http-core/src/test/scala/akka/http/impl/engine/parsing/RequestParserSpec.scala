@@ -13,7 +13,7 @@ import akka.util.ByteString
 import akka.actor.ActorSystem
 import akka.stream.scaladsl._
 import akka.stream.TLSProtocol._
-import org.scalatest.matchers.Matcher
+import org.scalatest.matchers.{ MatchResult, Matcher }
 import org.scalatest.BeforeAndAfterAll
 import akka.http.scaladsl.settings.{ ParserSettings, WebSocketSettings }
 import akka.http.impl.engine.parsing.ParserOutput._
@@ -255,20 +255,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "message chunk with and without extension" in new Test {
         Seq(
           start +
-            """3
-            |abc
-            |10;some=stuff;bla
-            |0123456789ABCDEF
-            |""",
+            crlf("""3
+              |abc
+              |10;some=stuff;bla
+              |0123456789ABCDEF
+              |"""),
           "10;foo=",
-          """bar
+          crlf("""bar
             |0123456789ABCDEF
             |A
-            |0123456789""",
-          """
+            |0123456789"""),
+          crlf("""
             |0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseRequest.withEntity(Chunked(`application/pdf`, source(
               Chunk(ByteString("abc")),
               Chunk(ByteString("0123456789ABCDEF"), "some=stuff;bla"),
@@ -281,9 +281,9 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "message end" in new Test {
         Seq(
           start,
-          """0
+          crlf("""0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseRequest.withEntity(Chunked(`application/pdf`, source(LastChunk)))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
@@ -291,9 +291,9 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "with incorrect but harmless whitespace after chunk size" in new Test {
         Seq(
           start,
-          s"""|0${"  " /* explicit trailing spaces */ }
+          crlf(s"""|0${"  " /* explicit trailing spaces */ }
               |
-              |""") should generalMultiParseTo(
+              |""")) should generalMultiParseTo(
             Right(baseRequest.withEntity(Chunked(`application/pdf`, source(LastChunk)))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
@@ -301,12 +301,12 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "message end with extension and trailer" in new Test {
         Seq(
           start,
-          """000;nice=true
-            |Foo: pip
+          "000;nice=true\r\n" +
+            crlf("""Foo: pip
             | apo
             |Bar: xyz
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseRequest.withEntity(Chunked(
               `application/pdf`,
               source(LastChunk("nice=true", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))))
@@ -317,8 +317,8 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         override val awaitAtMost = 10000.millis.dilated
 
         val numChunks = 12000 // failed starting from 4000 with sbt started with `-Xss2m`
-        val oneChunk = s"1${newLine}z\n"
-        val manyChunks = (oneChunk * numChunks) + s"0${newLine}"
+        val oneChunk = "1\r\nz\r\n"
+        val manyChunks = (oneChunk * numChunks) + "0\r\n"
 
         val result = multiParse(newParser)(Seq(prep(start + manyChunks)))
         val HttpEntity.Chunked(_, chunks) = result.head.right.get.req.entity
@@ -373,9 +373,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         |Content-Type: application/pdf
         |Host: ping
         |
-        |0
-        |
-        |""" should parseTo(HttpRequest(PATCH, "/data", List(Host("ping")), HttpEntity.Chunked(`application/pdf`, source(LastChunk))))
+        |""" + crlf("0\n\n") should parseTo(HttpRequest(PATCH, "/data", List(Host("ping")), HttpEntity.Chunked(`application/pdf`, source(LastChunk))))
       closeAfterResponseCompletion shouldEqual Seq(false)
     }
 
@@ -549,6 +547,166 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      def rejected(group: String)(cases: (String, String, String)*): Unit =
+        group - {
+          cases.foreach {
+            case (name, body, expectedError) =>
+              name in new Test {
+                Seq(rawStart + body) should rawEntityStreamError(expectedError)
+              }
+              s"$name (byte by byte)" in new Test {
+                (rawStart + body).map(_.toString).toSeq should rawEntityStreamError(expectedError)
+              }
+          }
+        }
+
+      rejected("a bare LF in chunk framing")(
+        ("after chunk size", "5\nhello\r\n0\r\n\r\n", "bare LF after chunk size"),
+        ("after chunk data", "5\r\nhello\n0\r\n\r\n", "bare LF after chunk data"),
+        ("after extensions", "5;a=b\nhello\r\n0\r\n\r\n", "bare LF after chunk extensions"),
+        ("after last chunk size", "0\n\r\n", "bare LF after chunk size"),
+        ("ending the chunk trailer", "0\r\n\n", "bare LF in chunk trailer"),
+        ("ending a chunk trailer with headers", "0\r\nFoo: bar\r\n\n", "bare LF in chunk trailer"),
+        ("after a chunk trailer header", "0\r\nFoo: bar\n\r\n", "bare LF in chunk trailer"),
+        ("before a folded chunk trailer line", "0\r\nFoo: a\n b\r\n\r\n", "bare LF in chunk trailer"),
+        ("in a later line of a folded chunk trailer", "0\r\nFoo: a\r\n b\n c\r\n\r\n", "bare LF in chunk trailer"),
+        ("before a folded chunk trailer line with a tab", "0\r\nFoo: a\n\tb\r\n\r\n", "bare LF in chunk trailer"))
+
+      rejected("an illegal chunk size line")(
+        ("whitespace between size digits", "1 0\r\n0123456789abcdef\r\n0\r\n\r\n", "Illegal character '0' in chunk start"),
+        ("leading whitespace", " 5\r\nhello\r\n0\r\n\r\n", "Illegal character ' ' in chunk start"),
+        ("whitespace between digits and non-digit", "a b\r\n", "Illegal character 'b' in chunk start"),
+        ("empty size line", "\r\nhello\r\n0\r\n\r\n", "Illegal character '\\r' in chunk start"),
+        ("extension without size", ";a=b\r\nhello\r\n0\r\n\r\n", "Illegal character ';' in chunk start"),
+        ("too many leading zeros", "0".repeat(300) + "5\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        ("too much whitespace after the size", "5" + " ".repeat(300) + "\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        ("too many zeros in the last chunk size", "0".repeat(300) + "\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"))
+
+      "a chunk size line at the limit" - {
+        val max = 256
+        Seq(
+          "leading zeros" -> (("0".repeat(max - 1) + "5", "0".repeat(max) + "5")),
+          "whitespace after the size" -> (("5" + " ".repeat(max - 1), "5" + " ".repeat(max))),
+          "an extension after the size" -> (("0".repeat(max - 1) + "5;a=b", "0".repeat(max) + "5;a=b"))).foreach {
+            case (name, (ok, tooLong)) =>
+              s"accepts $name up to $max characters" in new Test {
+                Seq(rawStart + ok + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+              }
+              s"accepts $name up to $max characters (byte by byte)" in new Test {
+                (rawStart + ok + "\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
+              }
+              s"rejects $name beyond $max characters" in new Test {
+                Seq(rawStart + tooLong + "\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+              }
+              s"rejects $name beyond $max characters (byte by byte)" in new Test {
+                (rawStart + tooLong + "\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+              }
+          }
+        "applies the limit to every chunk size line" - {
+          val firstChunk = "3\r\nabc\r\n"
+          "accepts 256 characters after a previous chunk" in new Test {
+            assertNoError(Seq(rawStart + firstChunk + "0".repeat(max - 1) + "5\r\nhello\r\n0\r\n\r\n"))
+            assertNoError((rawStart + firstChunk + "0".repeat(max - 1) + "5\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq)
+          }
+          "rejects 257 characters after a previous chunk" in new Test {
+            Seq(rawStart + firstChunk + "0".repeat(max) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+            (rawStart + firstChunk + "0".repeat(max) + "5\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+          }
+        }
+        "accepts a last chunk size line of 256 characters" in new Test {
+          assertNoError(Seq(rawStart + "0".repeat(max) + "\r\n\r\n"))
+          assertNoError((rawStart + "0".repeat(max) + "\r\n\r\n").map(_.toString).toSeq)
+        }
+        "rejects a last chunk size line of 257 characters" in new Test {
+          Seq(rawStart + "0".repeat(max + 1) + "\r\n\r\n") should rawEntityStreamError("chunk size line exceeds the limit of 256 characters")
+          (rawStart + "0".repeat(max + 1) + "\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError("chunk size line exceeds the limit of 256 characters")
+        }
+        "rejects an over-long size line before the line end arrives" in new Test {
+          val input = rawStart + "0".repeat(max + 1)
+          Seq(input) should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+          input.map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+        }
+        "does not fail before the limit while the line end is missing" in new Test {
+          val partial = rawStart + "0".repeat(max)
+          // only the truncation error from the closed input, not a limit error
+          Seq(partial) shouldNot rawEntityStreamError("exceeds configured limit")
+          partial.map(_.toString).toSeq shouldNot rawEntityStreamError("exceeds configured limit")
+        }
+        "applies the extension limit separately from the size line" in new Test {
+          Seq(rawStart + "5;" + "x".repeat(max) + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          Seq(rawStart + "0".repeat(max - 1) + "5;" + "x".repeat(max) + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
+      }
+
+      "a small max-chunk-ext-length" - {
+        trait SmallExtTest extends Test {
+          override protected def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(1)
+        }
+        "accepts well-formed size lines" in new SmallExtTest {
+          Seq(rawStart + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          Seq(rawStart + "0000000005\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          (rawStart + "0000000005\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
+          assertNoError(Seq(rawStart + "10\r\n0123456789abcdef\r\n0\r\n\r\n"))
+        }
+        "rejects a size line beyond the floor of 16 characters" in new SmallExtTest {
+          Seq(rawStart + "0".repeat(16) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError("HTTP chunk size line exceeds the limit of 16 characters")
+          Seq(rawStart + "5" + " ".repeat(16) + "\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError("HTTP chunk size line exceeds the limit of 16 characters")
+        }
+        "accepts a size line of exactly 16 characters" in new SmallExtTest {
+          Seq(rawStart + "0".repeat(15) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
+      }
+
+      rejected("a malformed chunk extension")(
+        ("unterminated quoted string", "5;a=\"unterminated\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("bare CR in extension", "5;a=b\rc\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("bare CR followed by another extension", "5;a=b\r;c=d\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("control character", "5;a=\u0001\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("missing name", "5;=b\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("illegal name character", "5;a b=c\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("empty value", "5;a=\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("empty extension", "5;\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("trailing semicolon", "5;a;\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("data after closing quote", "5;a=\"b\"c\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("control character in quoted string", "5;a=\"x\u0001\"\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("CR in quoted pair", "5;a=\"\\\r\"\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("equals sign inside token value", "5;a=b=c\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("second equals sign after quoted value", "5;a=\"b\" =c\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("whitespace only after semicolon", "5;  \r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("token after whitespace in value", "5;a=b c\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
+        ("DEL in quoted string", "5;a=\"x\u007f\"\r\nhello\r\n0\r\n\r\n", "in chunk extension"))
+
+      "a well-formed chunk extension" - {
+        Seq(
+          "plain" -> "a=b",
+          "name only" -> "a",
+          "several" -> "a=b;c;d=\"e\"",
+          "whitespace around separators" -> "a = b",
+          "empty quoted string" -> "a=\"\"",
+          "quoted string with escapes and semicolon" -> "a=\"x y\\\"z;\"",
+          "obs-text in quoted string" -> "a=\"\u00e9\"",
+          "whitespace after semicolon" -> " a=b",
+          "whitespace after token value before next extension" -> "a=b ;c=d",
+          "trailing whitespace after token value" -> "a=b ",
+          "whitespace after quoted value" -> "a=\"q\" ;c",
+          "tab in quoted string" -> "a=\"x\ty\"").foreach {
+            case (name, extension) =>
+              name in new Test {
+                val body = s"5;$extension\r\nhello\r\n0\r\n\r\n"
+                Seq(rawStart + body) should rawEntityNotFailing
+              }
+              s"$name (byte by byte)" in new Test {
+                (rawStart + s"5;$extension\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
+              }
+          }
+        "leading zeros in chunk size" in new Test {
+          Seq(rawStart + "0".repeat(100) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
+        "whitespace after chunk size" in new Test {
+          Seq(rawStart + "5 \r\nhello\r\n0 ;a=b\r\n\r\n") should rawEntityNotFailing
+        }
+      }
+
       "too-large chunk size" in new Test {
         Seq(
           start,
@@ -562,8 +720,8 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "an illegal chunk termination" in new Test {
         Seq(
           start,
-          """3
-            |abcde""") should generalMultiParseTo(
+          crlf("""3
+            |abcde""")) should generalMultiParseTo(
             Right(baseRequest),
             Left(EntityStreamError(ErrorInfo("Illegal chunk termination"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
@@ -572,8 +730,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "an illegal header in the trailer" in new Test {
         Seq(
           start,
-          """0
-            |F@oo: pip""") should generalMultiParseTo(
+          "0\r\nF@oo: pip") should generalMultiParseTo(
             Right(baseRequest),
             Left(EntityStreamError(ErrorInfo("Illegal character '@' in header name"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
@@ -721,6 +878,33 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
       }
 
+      "with a Content-Length header value exceeding max-header-value-length" in new Test {
+        ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(40) + "5\r\n\r\nhello") should parseToError(
+          RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with a Content-Length header value exactly at max-header-value-length" - {
+        val atLimit = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(31) + "5\r\n\r\nhello"
+        "whole" in new Test {
+          multiParse(newParser)(Seq(atLimit)).map(_.isRight) shouldEqual Seq(true)
+        }
+        "byte by byte" in new Test {
+          multiParse(newParser)(atLimit.map(_.toString).toSeq).map(_.isRight) shouldEqual Seq(true)
+        }
+        "one character more is rejected" in new Test {
+          ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(32) + "5\r\n\r\nhello") should parseToError(
+            RequestHeaderFieldsTooLarge,
+            ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+        }
+      }
+
+      "with a Content-Length header value of leading zeros delivered byte by byte" in new Test {
+        val input = ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(40) + "5\r\n\r\nhello").map(_.toString).toSeq
+        multiParse(newParser)(input).collectFirst { case Left(MessageStartError(status, info)) => (status, info) } shouldEqual
+          Some((RequestHeaderFieldsTooLarge, ErrorInfo("HTTP header value exceeds the configured limit of 32 characters")))
+      }
+
       "with an invalid Content-Length header value" in new Test {
         """GET / HTTP/1.0
           |Content-Length: 1.5
@@ -823,6 +1007,24 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |""" should parseToError(BadRequest, ErrorInfo("Multiple Transfer-Encoding entries not supported"))
       }
 
+      "a malformed Transfer-Encoding header is rejected instead of framing by Content-Length" - {
+        Seq("chunked,", ", chunked", "chunked,,", "chunked;q=1", "chunked ;x=y", "chunked chunked", "\"chunked\"", "chunked, \u00e9").foreach { value =>
+          s"[$value]" in new Test {
+            Seq(s"PATCH /data HTTP/1.1\r\nHost: ping\r\nTransfer-Encoding: $value\r\nContent-Length: 5\r\n\r\nhello") should
+              rawMessageStartError(BadRequest)
+          }
+        }
+      }
+
+      "Content-Length with interior whitespace or no digits" - {
+        Seq("42 42", "4\t2", "", " ", "+5", "-5").foreach { value =>
+          s"[$value]" in new Test {
+            Seq(s"PUT /data HTTP/1.1\r\nHost: ping\r\nContent-Length:$value\r\n\r\nhello") should
+              rawMessageStartError(BadRequest)
+          }
+        }
+      }
+
       "a chunked request with a content length" in new Test {
         """PATCH /data HTTP/1.1
           |Transfer-Encoding: chunked
@@ -876,6 +1078,42 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       Source(chunks).map(SessionBytes(TLSPlacebo.dummySession, _)).via(newParser).named("parser")
         .runWith(Sink.head).awaitResult(awaitAtMost)
     }
+
+    val rawStart = "PATCH /data HTTP/1.1\r\nTransfer-Encoding: chunked\r\nHost: ping\r\n\r\n"
+
+    def rawMessageStartError(status: StatusCode): Matcher[Seq[String]] =
+      Matcher { input =>
+        val result = multiParse(newParser)(input)
+        MatchResult(
+          result.exists { case Left(MessageStartError(`status`, _)) => true; case _ => false },
+          s"expected MessageStartError($status) but got $result", "got expected error")
+      }
+
+    def rawEntityStreamError(expectedText: String): Matcher[Seq[String]] =
+      Matcher { input =>
+        val errors = scala.util.Try(multiParse(newParser)(input)) match {
+          case scala.util.Failure(e) => Seq(e.toString)
+          case scala.util.Success(results) =>
+            results.collect { case Left(EntityStreamError(info)) => info.formatPretty }
+        }
+        MatchResult(
+          errors.exists(_.contains(expectedText)),
+          s"expected an entity error containing [$expectedText] but got $errors", "got expected error")
+      }
+
+    def assertNoError(input: Seq[String]): Unit = {
+      val r = multiParse(newParser)(input)
+      withClue(s"got $r: ") { (r.size == 1 && r.forall(_.isRight)) shouldEqual true }
+    }
+
+    // Accepts only input that parses to the single chunked request with body "hello" (or none for a size-only line).
+    def rawEntityNotFailing: Matcher[Seq[String]] =
+      Matcher { input =>
+        val outcome = scala.util.Try(multiParse(newParser)(input).map(_.map(_.req.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(awaitAtMost))))
+        MatchResult(
+          outcome.isSuccess && outcome.get == Seq(Right(ByteString("hello"))),
+          s"expected a single request with body hello but got $outcome", "got expected request")
+      }
 
     def parseToError(status: StatusCode, info: ErrorInfo): Matcher[String] =
       generalMultiParseTo(Left(MessageStartError(status, info))).compose(_ :: Nil)
@@ -932,7 +1170,8 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       data.limit(100000).runWith(Sink.seq)
         .fast.recover { case _: NoSuchElementException => Nil }
 
-    def prep(response: String) = response.stripMarginWithNewline(newLine)
+    def prep(response: String) = response.stripMargin.replaceAll("(?<!\r)\n", newLine)
+    def crlf(chunkFraming: String) = chunkFraming.stripMargin.replace("\n", "\r\n")
   }
 
   def source[T](elems: T*): Source[T, NotUsed] = Source(elems.toList)
