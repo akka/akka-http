@@ -1,0 +1,2 @@
+# internal api, the Content-Length parser takes the configured max-header-value-length
+ProblemFilters.exclude[MissingClassProblem]("akka.http.impl.engine.parsing.SpecializedHeaderValueParsers$ContentLengthParser$")

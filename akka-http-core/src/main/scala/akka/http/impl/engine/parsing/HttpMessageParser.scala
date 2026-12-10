@@ -241,10 +241,10 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   }
 
   protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult =
-    parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false)
+    parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false, sizeLineLength = 0)
 
-  // `sizeSoFar` and `sizeStarted` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
-  private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean, sizeAfterWsp: Boolean): StateResult = {
+  // `sizeSoFar`, `sizeStarted`, `sizeAfterWsp` and `sizeLineLength` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
+  private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean, sizeAfterWsp: Boolean, sizeLineLength: Int): StateResult = {
     var awaitingChunkData = false
     var sizeCursor = offset
     var sizeValue = sizeSoFar
@@ -295,9 +295,14 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
 
     def started(cursor: Int) = sizeStarted || cursor > offset
 
+    // 16 covers the 8 hex digits of the largest possible max-chunk-size plus some padding, whatever the extension limit is
+    val maxSizeLineLength = math.max(settings.maxChunkExtLength, 16)
+
     // whitespace is only tolerated after the size digits (issue #1812)
     @tailrec def parseSize(cursor: Int, size: Long, afterWsp: Boolean): StateResult =
-      if (size <= settings.maxChunkSize) {
+      if (sizeLineLength + cursor - offset > maxSizeLineLength)
+        failEntityStream(s"HTTP chunk size line exceeds the limit of $maxSizeLineLength characters")
+      else if (size <= settings.maxChunkSize) {
         sizeCursor = cursor
         sizeValue = size
         sizeWsp = afterWsp
@@ -314,8 +319,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     try parseSize(offset, sizeSoFar, sizeAfterWsp)
     catch {
       case NotEnoughDataException =>
-        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted, sizeAfterWsp))
-        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor), sizeWsp))
+        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted, sizeAfterWsp, sizeLineLength))
+        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor), sizeWsp, sizeLineLength + sizeCursor - offset))
     }
   }
 

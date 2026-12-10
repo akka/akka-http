@@ -9,7 +9,7 @@ import akka.annotation.InternalApi
 import scala.annotation.tailrec
 import akka.util.ByteString
 import akka.http.impl.model.parser.CharacterClasses._
-import akka.http.scaladsl.model.{ ErrorInfo, HttpHeader }
+import akka.http.scaladsl.model.{ ErrorInfo, HttpHeader, StatusCodes }
 import akka.http.scaladsl.model.headers.`Content-Length`
 
 /**
@@ -19,12 +19,15 @@ import akka.http.scaladsl.model.headers.`Content-Length`
 private[parsing] object SpecializedHeaderValueParsers {
   import HttpHeaderParser._
 
-  def specializedHeaderValueParsers = Seq(ContentLengthParser)
+  def specializedHeaderValueParsers(maxHeaderValueLength: Int) = Seq(new ContentLengthParser(maxHeaderValueLength))
 
-  object ContentLengthParser extends HeaderValueParser("Content-Length", maxValueCount = 1) {
+  private[parsing] final class ContentLengthParser(maxHeaderValueLength: Int) extends HeaderValueParser("Content-Length", maxValueCount = 1) {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit): (HttpHeader, Int) = {
       // state: 0 = leading whitespace, 1 = digits, 2 = trailing whitespace
       @tailrec def recurse(ix: Int = valueStart, result: Long = 0, state: Int = 0): (HttpHeader, Int) = {
+        // same count as scanHeaderValue: at most maxHeaderValueLength + 1 characters after the colon
+        if (ix - valueStart - 1 > maxHeaderValueLength)
+          fail(s"HTTP header value exceeds the configured limit of $maxHeaderValueLength characters", StatusCodes.RequestHeaderFieldsTooLarge)
         val c = byteChar(input, ix)
         if (DIGIT(c) && state < 2) {
           val digit = c - '0'

@@ -577,7 +577,85 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         ("leading whitespace", " 5\r\nhello\r\n0\r\n\r\n", "Illegal character ' ' in chunk start"),
         ("whitespace between digits and non-digit", "a b\r\n", "Illegal character 'b' in chunk start"),
         ("empty size line", "\r\nhello\r\n0\r\n\r\n", "Illegal character '\\r' in chunk start"),
-        ("extension without size", ";a=b\r\nhello\r\n0\r\n\r\n", "Illegal character ';' in chunk start"))
+        ("extension without size", ";a=b\r\nhello\r\n0\r\n\r\n", "Illegal character ';' in chunk start"),
+        ("too many leading zeros", "0".repeat(300) + "5\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        ("too much whitespace after the size", "5" + " ".repeat(300) + "\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        ("too many zeros in the last chunk size", "0".repeat(300) + "\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"))
+
+      "a chunk size line at the limit" - {
+        val max = 256
+        Seq(
+          "leading zeros" -> (("0".repeat(max - 1) + "5", "0".repeat(max) + "5")),
+          "whitespace after the size" -> (("5" + " ".repeat(max - 1), "5" + " ".repeat(max))),
+          "an extension after the size" -> (("0".repeat(max - 1) + "5;a=b", "0".repeat(max) + "5;a=b"))).foreach {
+            case (name, (ok, tooLong)) =>
+              s"accepts $name up to $max characters" in new Test {
+                Seq(rawStart + ok + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+              }
+              s"accepts $name up to $max characters (byte by byte)" in new Test {
+                (rawStart + ok + "\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
+              }
+              s"rejects $name beyond $max characters" in new Test {
+                Seq(rawStart + tooLong + "\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+              }
+              s"rejects $name beyond $max characters (byte by byte)" in new Test {
+                (rawStart + tooLong + "\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+              }
+          }
+        "applies the limit to every chunk size line" - {
+          val firstChunk = "3\r\nabc\r\n"
+          "accepts 256 characters after a previous chunk" in new Test {
+            assertNoError(Seq(rawStart + firstChunk + "0".repeat(max - 1) + "5\r\nhello\r\n0\r\n\r\n"))
+            assertNoError((rawStart + firstChunk + "0".repeat(max - 1) + "5\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq)
+          }
+          "rejects 257 characters after a previous chunk" in new Test {
+            Seq(rawStart + firstChunk + "0".repeat(max) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+            (rawStart + firstChunk + "0".repeat(max) + "5\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+          }
+        }
+        "accepts a last chunk size line of 256 characters" in new Test {
+          assertNoError(Seq(rawStart + "0".repeat(max) + "\r\n\r\n"))
+          assertNoError((rawStart + "0".repeat(max) + "\r\n\r\n").map(_.toString).toSeq)
+        }
+        "rejects a last chunk size line of 257 characters" in new Test {
+          Seq(rawStart + "0".repeat(max + 1) + "\r\n\r\n") should rawEntityStreamError("chunk size line exceeds the limit of 256 characters")
+          (rawStart + "0".repeat(max + 1) + "\r\n\r\n").map(_.toString).toSeq should rawEntityStreamError("chunk size line exceeds the limit of 256 characters")
+        }
+        "rejects an over-long size line before the line end arrives" in new Test {
+          val input = rawStart + "0".repeat(max + 1)
+          Seq(input) should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+          input.map(_.toString).toSeq should rawEntityStreamError(s"HTTP chunk size line exceeds the limit of $max characters")
+        }
+        "does not fail before the limit while the line end is missing" in new Test {
+          val partial = rawStart + "0".repeat(max)
+          // only the truncation error from the closed input, not a limit error
+          Seq(partial) shouldNot rawEntityStreamError("exceeds configured limit")
+          partial.map(_.toString).toSeq shouldNot rawEntityStreamError("exceeds configured limit")
+        }
+        "applies the extension limit separately from the size line" in new Test {
+          Seq(rawStart + "5;" + "x".repeat(max) + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          Seq(rawStart + "0".repeat(max - 1) + "5;" + "x".repeat(max) + "\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
+      }
+
+      "a small max-chunk-ext-length" - {
+        trait SmallExtTest extends Test {
+          override protected def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(1)
+        }
+        "accepts well-formed size lines" in new SmallExtTest {
+          Seq(rawStart + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          Seq(rawStart + "0000000005\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+          (rawStart + "0000000005\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
+          assertNoError(Seq(rawStart + "10\r\n0123456789abcdef\r\n0\r\n\r\n"))
+        }
+        "rejects a size line beyond the floor of 16 characters" in new SmallExtTest {
+          Seq(rawStart + "0".repeat(16) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError("HTTP chunk size line exceeds the limit of 16 characters")
+          Seq(rawStart + "5" + " ".repeat(16) + "\r\nhello\r\n0\r\n\r\n") should rawEntityStreamError("HTTP chunk size line exceeds the limit of 16 characters")
+        }
+        "accepts a size line of exactly 16 characters" in new SmallExtTest {
+          Seq(rawStart + "0".repeat(15) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
+      }
 
       rejected("a malformed chunk extension")(
         ("unterminated quoted string", "5;a=\"unterminated\r\nhello\r\n0\r\n\r\n", "in chunk extension"),
@@ -621,6 +699,9 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
                 (rawStart + s"5;$extension\r\nhello\r\n0\r\n\r\n").map(_.toString).toSeq should rawEntityNotFailing
               }
           }
+        "leading zeros in chunk size" in new Test {
+          Seq(rawStart + "0".repeat(100) + "5\r\nhello\r\n0\r\n\r\n") should rawEntityNotFailing
+        }
         "whitespace after chunk size" in new Test {
           Seq(rawStart + "5 \r\nhello\r\n0 ;a=b\r\n\r\n") should rawEntityNotFailing
         }
@@ -795,6 +876,33 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |Fancy: 123456789012345678901234567890123""" should parseToError(
           RequestHeaderFieldsTooLarge,
           ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with a Content-Length header value exceeding max-header-value-length" in new Test {
+        ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(40) + "5\r\n\r\nhello") should parseToError(
+          RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with a Content-Length header value exactly at max-header-value-length" - {
+        val atLimit = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(31) + "5\r\n\r\nhello"
+        "whole" in new Test {
+          multiParse(newParser)(Seq(atLimit)).map(_.isRight) shouldEqual Seq(true)
+        }
+        "byte by byte" in new Test {
+          multiParse(newParser)(atLimit.map(_.toString).toSeq).map(_.isRight) shouldEqual Seq(true)
+        }
+        "one character more is rejected" in new Test {
+          ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(32) + "5\r\n\r\nhello") should parseToError(
+            RequestHeaderFieldsTooLarge,
+            ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+        }
+      }
+
+      "with a Content-Length header value of leading zeros delivered byte by byte" in new Test {
+        val input = ("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + "0".repeat(40) + "5\r\n\r\nhello").map(_.toString).toSeq
+        multiParse(newParser)(input).collectFirst { case Left(MessageStartError(status, info)) => (status, info) } shouldEqual
+          Some((RequestHeaderFieldsTooLarge, ErrorInfo("HTTP header value exceeds the configured limit of 32 characters")))
       }
 
       "with an invalid Content-Length header value" in new Test {
@@ -992,6 +1100,11 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           errors.exists(_.contains(expectedText)),
           s"expected an entity error containing [$expectedText] but got $errors", "got expected error")
       }
+
+    def assertNoError(input: Seq[String]): Unit = {
+      val r = multiParse(newParser)(input)
+      withClue(s"got $r: ") { (r.size == 1 && r.forall(_.isRight)) shouldEqual true }
+    }
 
     // Accepts only input that parses to the single chunked request with body "hello" (or none for a size-only line).
     def rawEntityNotFailing: Matcher[Seq[String]] =
