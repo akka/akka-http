@@ -670,6 +670,35 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.cancel()
         network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
       }
+      "return credit for buffered response data when the entity is cancelled" inAssertAllStagesStopped new TestSetup with NetProbes {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        (0 until 5).foreach { i =>
+          user.emitRequest(Get("/"))
+          val streamId = network.expect[HeadersFrame]().streamId
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val response = user.expectResponse()
+          network.sendDATAInFrames(streamId, 60000)
+          response.entity.dataBytes.runWith(Sink.cancelled)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.CANCEL))
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
+      }
+      "free the stream for the next request when the entity is cancelled" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the only stream is in use
+
+        entityDataIn.cancel()
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+        network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
+      }
       "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall" inAssertAllStagesStopped new WaitingForResponseData {
         (1 to 10).foreach { _ =>
           val bytesSent = network.sendWindowFullOfData(TheStreamId)
@@ -777,6 +806,19 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           network.expectBytes(header.payloadLength) shouldEqual pingData
           network.expectNoBytes(100.millis)
         }
+      }
+      "cancel the request entity and send nothing after RST_STREAM if the response entity is cancelled" inAssertAllStagesStopped new WaitingForRequestData {
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(TheStreamId, endStream = false, ByteString("abc"))
+
+        entityDataIn.cancel()
+        network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+        entityDataOut.expectCancellation()
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        expectNoFramesExceptWindowUpdates()
       }
       "cancel the request entity and send nothing after RST_STREAM if the response has no body but a positive content-length" inAssertAllStagesStopped new WaitingForRequestData {
         network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5")))

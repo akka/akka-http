@@ -607,6 +607,61 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
           }
         }
+        "return credit for buffered request data when the response fails while the request is still streaming" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          (0 until 5).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATAInFrames(streamId, 60000)
+            user.expectRequest()
+            val failingEntity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.failed[ByteString](new RuntimeException("response failed") with scala.util.control.NoStackTrace))
+            EventFilter.warning(pattern = s"HTTP/2 Response stream for \\[stream $streamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+              user.emitResponse(streamId, HttpResponse(entity = failingEntity))
+              network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+            }
+            network.pollForWindowUpdates(300.millis)
+            network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          }
+        }
+        "return credit for buffered request data when the stream-level window is exceeded" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(600000))
+
+          // read only the first chunk so that the rest stays buffered
+          network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
+          val entityProbe = user.expectRequest().entity.dataBytes.runWith(akka.stream.testkit.scaladsl.TestSink[ByteString]())
+          entityProbe.request(1)
+          entityProbe.expectNext()
+          network.pollForWindowUpdates(500.millis)
+
+          // more than the default `incoming-stream-level-buffer-size = 512kB`
+          ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach { chunk =>
+            network.updateWindowForIncomingDataOnConnection(_ - chunk.length)
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))
+          }
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR))
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > 300000
+          entityProbe.cancel()
+        }
+        "return credit for buffered request data when a WINDOW_UPDATE overflows the stream window" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          (0 until 5).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATAInFrames(streamId, 60000)
+            user.expectRequest()
+            network.sendFrame(WindowUpdateFrame(streamId, Int.MaxValue))
+            network.sendFrame(WindowUpdateFrame(streamId, 1))
+            network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+            network.pollForWindowUpdates(300.millis)
+            network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          }
+        }
         "allow lifting the default limit with withSizeLimit" inAssertAllStagesStopped new WaitingForRequest(declaredLength(26)) {
           override def settings: ServerSettings = withMaxContentLength(super.settings)
           val in = ByteStringSinkProbe()
@@ -1158,6 +1213,22 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendRequestHEADERS(streamId, request, endStream = false)
           network.sendDATAInFrames(streamId, 40000)
           network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
+      }
+      "return credit for the collected data when a WINDOW_UPDATE overflows the stream window" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1).withMinCollectStrictEntitySize(50000))
+
+        val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)
+        (0 until 5).foreach { i =>
+          val streamId = 1 + i * 2
+          network.sendRequestHEADERS(streamId, request, endStream = false)
+          network.sendDATAInFrames(streamId, 40000)
+          network.sendFrame(WindowUpdateFrame(streamId, Int.MaxValue))
+          network.sendFrame(WindowUpdateFrame(streamId, 1))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
         }
