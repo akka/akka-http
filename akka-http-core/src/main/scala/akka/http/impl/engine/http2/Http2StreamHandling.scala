@@ -198,17 +198,26 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     Closed
   }
 
-  // Frames that the peer sent before it saw our RST_STREAM are ignored (RFC 9113, section 5.1), so remember recent resets.
+  // Frames that the peer sent before it saw the RST_STREAM are ignored (RFC 9113, section 5.1), so remember recent resets.
   private val MaxRememberedResets = 1000
-  private val streamsResetByUs = new java.util.LinkedHashSet[Int]
-  private def rememberReset(streamId: Int): Unit = {
-    streamsResetByUs.add(streamId)
-    if (streamsResetByUs.size > MaxRememberedResets) {
-      val oldest = streamsResetByUs.iterator()
-      oldest.next()
-      oldest.remove()
+  private var rememberedResets: Array[Int] = null // allocated on first reset
+  private var rememberedResetsNext = 0
+  private var rememberedResetsCount = 0
+  private def wasReset(streamId: Int): Boolean = {
+    var i = 0
+    while (i < rememberedResetsCount) {
+      if (rememberedResets(i) == streamId) return true
+      i += 1
     }
+    false
   }
+  private def rememberReset(streamId: Int): Unit =
+    if (!wasReset(streamId)) {
+      if (rememberedResets eq null) rememberedResets = new Array[Int](MaxRememberedResets)
+      rememberedResets(rememberedResetsNext) = streamId
+      rememberedResetsNext = (rememberedResetsNext + 1) % MaxRememberedResets
+      if (rememberedResetsCount < MaxRememberedResets) rememberedResetsCount += 1
+    }
   private def sendReset(streamId: Int, errorCode: ErrorCode): Unit = {
     rememberReset(streamId)
     multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
@@ -698,7 +707,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
         else creditConnectionWindow()
         this
-      case _ if streamsResetByUs.contains(event.streamId) => this
+      case _ if wasReset(event.streamId) => this
       case _ =>
         receivedUnexpectedFrame(event)
     }

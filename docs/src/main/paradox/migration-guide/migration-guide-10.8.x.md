@@ -52,11 +52,6 @@ exceeded.
   A route that consumes the entity, for example with `entity(as[String])`, then cancels the request stream and
   the server responds with `413 Content Too Large`. If the client is still sending the body, the server discards the
   rest of it and resets the stream with `RST_STREAM` (`NO_ERROR`) after the response, so that the client stops sending.
-* A route that cancels the request entity before the request was fully received, for example a gRPC bidirectional
-  call that stops reading, no longer causes `RST_STREAM` (`CANCEL`) at once. The stream stays open, the server sends
-  the response, discards the rest of the request data, and then resets the stream with `RST_STREAM` (`NO_ERROR`).
-  Requests rejected with `400`, `414` or `431` whose body has not been fully received are reset with
-  `RST_STREAM` (`NO_ERROR`) after the response in the same way.
 * To restore the 10.8.0 behavior for individual routes, use `withoutSizeLimit` (entity method or directive) on the
   routes that accept large uploads. Setting `akka.http.server.parsing.max-content-length = infinite` also lifts the
   HTTP/1 limit. There is no HTTP/2-only setting.
@@ -67,6 +62,11 @@ exceeded.
   alone does not protect an HTTP/2 server from a large body. To protect it, enable
   `akka.http.server.http2.limit-undeclared-length-entities` (and
   `akka.http.client.http2.limit-undeclared-length-entities` for responses), or apply `withSizeLimit` on the routes.
+* A route that cancels the request entity before the request was fully received, for example a gRPC bidirectional
+  call that stops reading, no longer causes `RST_STREAM` (`CANCEL`) at once. The stream stays open, the server sends
+  the response, discards the rest of the request data, and then resets the stream with `RST_STREAM` (`NO_ERROR`).
+  Requests rejected with `400`, `414` or `431` whose body has not been fully received are reset with
+  `RST_STREAM` (`NO_ERROR`) after the response in the same way.
 
 ## HTTP/2 header validation
 
