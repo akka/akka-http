@@ -332,24 +332,29 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         multiplexer.pushControlFrame(frame)
         // After a connection error the client won't get any more responses, so fail the outstanding requests.
         // Deferred because this can be called from within the stream state machine.
-        if (!isServer && errorCode != ErrorCode.NO_ERROR)
-          abortConnectionCallback.invoke(new Http2Compliance.Http2ProtocolException(errorCode, s"HTTP/2 connection closed after sending GOAWAY with $errorCode: $debug"))
+        if (!isServer && errorCode != ErrorCode.NO_ERROR) {
+          val cause = new Http2Compliance.Http2ProtocolException(errorCode, s"HTTP/2 connection closed after sending GOAWAY with $errorCode: $debug")
+          abortConnectionCallback.invoke((cause, cause))
+        }
       }
 
       override def failConnection(cause: Throwable): Unit = {
-        // RFC 9113 section 6.8: say goodbye before closing the connection
-        pushGOAWAY(ErrorCode.NO_ERROR, cause.getMessage)
-        abortConnectionCallback.invoke(cause)
+        // RFC 9113 section 6.8: say goodbye before closing the connection. The last stream id is 0
+        // because the client never receives peer-initiated streams.
+        multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString(cause.getMessage)))
+        abortConnectionCallback.invoke((cause, Http2StreamHandling.ConnectionWasAbortedException))
       }
 
       override protected def streamShutdownCause: Throwable =
-        if (connectionAborted ne null) connectionAborted else Http2StreamHandling.ConnectionWasAbortedException
+        if (streamsAbortedWith ne null) streamsAbortedWith else Http2StreamHandling.ConnectionWasAbortedException
 
       private var connectionAborted: Throwable = null
-      private val abortConnectionCallback = getAsyncCallback[Throwable](abortConnection)
-      private def abortConnection(cause: Throwable): Unit =
+      private var streamsAbortedWith: Throwable = null
+      private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
+      private def abortConnection(cause: Throwable, streamsCause: Throwable): Unit =
         if (connectionAborted eq null) {
           connectionAborted = cause
+          streamsAbortedWith = streamsCause
           shutdownStreamHandling()
           if (!isClosed(frameIn)) cancel(frameIn)
           if (!isClosed(substreamIn)) cancel(substreamIn)

@@ -401,7 +401,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendHEADERS(0x1, endStream = true, endHeaders = false, ByteString(Array.fill(40)(0.toByte)))
         network.sendCONTINUATION(0x1, endHeaders = false, ByteString(Array.fill(40)(0.toByte)))
 
-        val (_, errorCode) = network.expectGOAWAY(0)
+        val (_, errorCode) = network.expectGOAWAY(1)
         errorCode should ===(ErrorCode.ENHANCE_YOUR_CALM)
       }
 
@@ -685,6 +685,26 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         user.responseIn.ensureSubscription()
         user.responseIn.expectError() shouldBe a[PeerClosedStreamException]
         secondStreamId should not be TheStreamId
+        network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+      }
+      "carry the correlation attributes of the reset request only and fail other response entities generically" inAssertAllStagesStopped new TestSetup with NetProbes {
+        case class RequestTag(id: String) extends RequestResponseAssociation
+        user.emitRequest(Get("/first").addAttribute(AttributeKey[RequestTag]("tag"), RequestTag("first")))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(firstStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val firstEntityIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        firstEntityIn.ensureSubscription()
+
+        user.emitRequest(Get("/second").addAttribute(AttributeKey[RequestTag]("tag"), RequestTag("second")))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+        network.sendRST_STREAM(secondStreamId, ErrorCode.REFUSED_STREAM)
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[PeerClosedStreamException]
+        error.asInstanceOf[Http2StreamHandling.RequestStreamResetException].correlationAttributes.values.toSeq shouldBe Seq(RequestTag("second"))
+        firstEntityIn.expectError() should ===(Http2StreamHandling.ConnectionWasAbortedException)
         network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
         network.toNet.expectComplete()
       }

@@ -7,8 +7,9 @@ package akka.http.impl.engine.http2.client
 import akka.NotUsed
 import akka.annotation.InternalApi
 import akka.http.scaladsl.Http.OutgoingConnection
-import akka.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
-import akka.http.scaladsl.model.http2.{ Http2AttributeKeys, PeerClosedStreamException }
+import akka.http.scaladsl.model.http2.PeerClosedStreamException
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import akka.http.impl.engine.http2.Http2StreamHandling.RequestStreamResetException
 import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.stream.scaladsl.{ Flow, Keep, Source }
 import akka.stream.stage.TimerGraphStageLogic
@@ -270,11 +271,20 @@ private[http2] object PersistentConnection {
           // Cancel pending recycle / per-request-timeout timers so they don't fire on a later state.
           if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
           if (requestTimeout > Duration.Zero) ongoingRequests.keysIterator.foreach(tag => cancelTimer(RequestTimedOut(tag)))
-          val failedResponse = cause match {
-            case Some(e: PeerClosedStreamException) => errorResponse.addAttribute(Http2AttributeKeys.peerClosedStream, e)
-            case _                                  => errorResponse
+          // Only the request whose stream was reset gets the cause, the other requests may have been processed.
+          val resetTag = cause match {
+            case Some(e: RequestStreamResetException) => e.correlationAttributes.get(associationTagKey)
+            case _                                    => None
           }
-          emitMultiple[HttpResponse](responseOut, ongoingRequests.values.map(attrs => failedResponse.withAttributes(failedResponse.attributes ++ attrs)).toVector, () => setHandler(responseOut, Unconnected))
+          val failedResponses = ongoingRequests.map {
+            case (tag, attrs) =>
+              val response = errorResponse.withAttributes(attrs)
+              (resetTag, cause) match {
+                case (Some(`tag`), Some(e: PeerClosedStreamException)) => response.addAttribute(AttributeKeys.peerClosedStream, e)
+                case _ => response
+              }
+          }
+          emitMultiple[HttpResponse](responseOut, failedResponses.toVector, () => setHandler(responseOut, Unconnected))
           responseIn.cancel()
           requestOut.fail(new ConnectionBrokenException)
 

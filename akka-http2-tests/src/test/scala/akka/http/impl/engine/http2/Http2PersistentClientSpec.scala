@@ -12,7 +12,7 @@ import akka.http.impl.engine.ws.ByteStringSinkProbe
 import akka.http.impl.util.{ AkkaSpecWithMaterializer, ExampleHttpContexts }
 import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
 import akka.http.scaladsl.model.headers.{ HttpEncodings, RawHeader }
-import akka.http.scaladsl.model.http2.{ Http2AttributeKeys, PeerClosedStreamException }
+import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.http.scaladsl.unmarshalling.Unmarshal
@@ -413,16 +413,25 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
-      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode): Unit = {
+      def expect502(response: HttpResponse, id: String): Unit = {
         response.status shouldBe StatusCodes.BadGateway
         response.attribute(requestIdAttr).get.id shouldBe id
         Unmarshal(response.entity).to[String].futureValue shouldBe "The server closed the connection before delivering a response."
-        val cause = response.attribute(Http2AttributeKeys.peerClosedStream).get
+      }
+
+      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode): Unit = {
+        expect502(response, id)
+        val cause = response.attribute(AttributeKeys.peerClosedStream).get
         cause.numericErrorCode shouldBe code.id
         cause.errorCode shouldBe code.toString
       }
 
-      "answer every request in flight with a 502 that carries the cause" inAssertAllStagesStopped {
+      def expect502WithoutCause(response: HttpResponse, id: String): Unit = {
+        expect502(response, id)
+        response.attribute(AttributeKeys.peerClosedStream) shouldBe None
+      }
+
+      "answer the reset request with a 502 that carries the cause and the other requests in flight without it" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
           sendGet("req1")
@@ -435,7 +444,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           conn1.sendRST_STREAM(streamId1, ErrorCode.REFUSED_STREAM)
 
           expect502WithCause(client.expectResponse(), "req1", ErrorCode.REFUSED_STREAM)
-          expect502WithCause(client.expectResponse(), "req2", ErrorCode.REFUSED_STREAM)
+          expect502WithoutCause(client.expectResponse(), "req2")
 
           // the next request uses a new connection
           sendGet("req3")
@@ -448,7 +457,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
-      "fail a streaming response entity of another request" inAssertAllStagesStopped {
+      "fail a streaming response entity of another request without the cause" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
           sendGet("req1")
@@ -466,8 +475,8 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
 
           expect502WithCause(client.expectResponse(), "req2", ErrorCode.REFUSED_STREAM)
           val error = entity1.expectError()
-          error shouldBe a[PeerClosedStreamException]
-          error.getMessage should include("REFUSED_STREAM")
+          error should not be a[PeerClosedStreamException]
+          error.getMessage should not include "REFUSED_STREAM"
         }
       }
     }

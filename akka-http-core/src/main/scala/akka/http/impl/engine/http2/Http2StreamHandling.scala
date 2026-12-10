@@ -408,8 +408,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /** A client stream that the server resets before any response headers: the connection stream fails with the error code */
-    protected def resetBeforeResponse(rst: RstStreamFrame): StreamState = {
-      failConnection(new PeerClosedStreamException(rst.streamId, rst.errorCode))
+    protected def resetBeforeResponse(rst: RstStreamFrame, correlationAttributes: Map[AttributeKey[_], _]): StreamState = {
+      failConnection(new Http2StreamHandling.RequestStreamResetException(rst.streamId, rst.errorCode, correlationAttributes))
       Closed
     }
 
@@ -545,7 +545,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
         outStream.cancelStream()
-        resetBeforeResponse(r)
+        resetBeforeResponse(r, correlationAttributes)
       case _ =>
         outStream.cancelStream()
         receivedUnexpectedFrame(event)
@@ -558,7 +558,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
-      case r: RstStreamFrame => resetBeforeResponse(r)
+      case r: RstStreamFrame => resetBeforeResponse(r, correlationAttributes)
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes, headRequest)
     }
@@ -1059,4 +1059,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 }
 private[http2] object Http2StreamHandling {
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
+
+  /** The server reset the stream of a request before the response headers. Carries the correlation attributes of that request. */
+  final class RequestStreamResetException(streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _])
+    extends PeerClosedStreamException(streamId, errorCode)
 }

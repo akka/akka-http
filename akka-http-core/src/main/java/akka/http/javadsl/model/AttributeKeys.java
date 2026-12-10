@@ -4,6 +4,7 @@
 
 package akka.http.javadsl.model;
 
+import akka.annotation.ApiMayChange;
 import akka.http.javadsl.model.ws.WebSocketUpgrade;
 
 public final class AttributeKeys {
@@ -15,4 +16,13 @@ public final class AttributeKeys {
             (AttributeKey<SslSessionInfo>)(Object)akka.http.scaladsl.model.AttributeKeys.sslSession();
     public static final AttributeKey<Trailer> trailer =
             (AttributeKey<Trailer>)(Object)akka.http.scaladsl.model.AttributeKeys.trailer();
+
+    /**
+     * Set on the {@code 502 Bad Gateway} response of a managed persistent HTTP/2 connection when the server reset the
+     * stream of that request before it sent the response headers. The error code {@code REFUSED_STREAM} means that the
+     * server did not process this request. Other requests in flight on the same connection do not have the attribute.
+     */
+    @ApiMayChange
+    public static final AttributeKey<akka.http.scaladsl.model.http2.PeerClosedStreamException> peerClosedStream =
+            (AttributeKey<akka.http.scaladsl.model.http2.PeerClosedStreamException>)(Object)akka.http.scaladsl.model.AttributeKeys.peerClosedStream();
 }

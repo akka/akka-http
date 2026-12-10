@@ -97,6 +97,7 @@ Scala
     akka.http.scaladsl.model.headers.X-Forwarded-Proto
     akka.http.scaladsl.model.http2.PeerClosedStreamException
     akka.http.scaladsl.model.http2.Http2Exception
+    akka.http.scaladsl.model.AttributeKeys#peerClosedStream
     akka.http.scaladsl.model.SimpleRequestResponseAttribute
     akka.http.scaladsl.model.RequestResponseAssociation
     ```
@@ -116,6 +117,7 @@ Java
     akka.http.javadsl.settings.ConnectionPoolSettings#withResponseEntitySubscriptionTimeout
     akka.http.javadsl.settings.PoolImplementation
     akka.http.javadsl.settings.PreviewServerSettings
+    akka.http.javadsl.model.AttributeKeys#peerClosedStream
     ```
 
 #### akka-http-jwt
