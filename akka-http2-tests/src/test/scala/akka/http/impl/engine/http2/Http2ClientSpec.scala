@@ -1277,6 +1277,54 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         // Only now should the client close the connection gracefully
         expectGracefulCompletion()
       }
+
+      "fail a request on a stream above the last stream id of the GOAWAY and complete the lower stream first" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        network.toNet.expectComplete()
+      }
+
+      "fail the request at once when all streams are above the last stream id of the GOAWAY" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        network.expect[HeadersFrame]()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        network.toNet.expectComplete()
+      }
+
+      "not answer RST_STREAM for a stream above the last stream id with RST_STREAM" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendRST_STREAM(secondStreamId, ErrorCode.REFUSED_STREAM)
+        network.expectNoBytes(100.millis)
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError() shouldBe a[PeerClosedStreamException]
+        network.toNet.expectComplete()
+      }
     }
 
     "delay stage completion" should {

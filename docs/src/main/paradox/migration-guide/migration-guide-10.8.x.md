@@ -131,3 +131,11 @@ Java
       }
     });
     ```
+
+## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
+
+When the server sends a GOAWAY, it did not process the requests on streams above the last stream id in that frame (RFC 9113 section 6.8).
+The HTTP/2 client now fails these requests right away with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream, instead of waiting until the server closes the connection.
+Requests on streams up to the last stream id still complete normally, and the connection stream fails after their responses.
+The first refused request in the managed persistent client gets the `AttributeKeys.peerClosedStream` attribute on its 502 response, so it can be retried.
+The client also no longer answers a RST_STREAM frame from the server with a RST_STREAM frame after a GOAWAY (RFC 9113 section 5.4.2).

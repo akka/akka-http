@@ -288,6 +288,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     ret
   }
 
+  /**
+   * Closes the client streams above the last stream id of a received GOAWAY that still wait for response headers.
+   * The server did not process them (RFC 9113 section 6.8). `onRefused` gets the exception of the first one.
+   */
+  def refuseStreamsAbove(lastStreamId: Int)(onRefused: Throwable => Unit): Unit = {
+    var reported = false
+    streamStates.keys.toSeq.sorted.foreach { id =>
+      if (id > lastStreamId) {
+        val correlationAttributes = streamStates.getOrNull(id) match {
+          case OpenSendingData(outStream, attrs, _) =>
+            outStream.cancelStream(); Some(attrs)
+          case HalfClosedLocalWaitingForPeerStream(attrs, _) => Some(attrs)
+          case _ => None
+        }
+        correlationAttributes.foreach { attrs =>
+          if (!reported) {
+            reported = true
+            onRefused(new Http2StreamHandling.RequestStreamResetException(id.toInt, ErrorCode.REFUSED_STREAM, attrs))
+          }
+          updateState(id.toInt, _ => Closed, "refuseStream")
+        }
+      }
+    }
+  }
+
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
