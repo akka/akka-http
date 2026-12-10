@@ -385,9 +385,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
               nextStateEmpty
             }
-          } else if (settings.minCollectStrictEntitySize > 0)
+          } else if (settings.minCollectStrictEntitySize > 0) {
+            // the peer must be able to send the whole threshold, or the request would never be dispatched
+            if (collectingStreamWindow > Http2Protocol.InitialWindowSize)
+              multiplexer.pushControlFrame(WindowUpdateFrame(streamId, collectingStreamWindow - Http2Protocol.InitialWindowSize))
             CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
-          else
+          } else
             dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream, declaredLength)
 
         case x => receivedUnexpectedFrame(x)
@@ -400,9 +403,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[_], _],
       nextStateStream:       IncomingStreamBuffer => StreamState,
       declaredLength:        Long,
+      initialStreamWindow:   Int                                 = Http2Protocol.InitialWindowSize,
       initialPadding:        Int                                 = 0): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength)
+      val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength, initialStreamWindow)
       // fabricate a frame, its padding is the peer window use that was not credited yet, so that the buffer credits it
       if (initialData.nonEmpty || initialPadding > 0) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData, initialPadding))
       dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
@@ -436,6 +440,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = OpenSendingData(outStream, correlationAttributes, headRequest)
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes, headRequest)
   }
+  // the peer's stream window while collecting, the initial window or more to let it send the threshold
+  private def collectingStreamWindow: Int = Http2Protocol.InitialWindowSize max settings.minCollectStrictEntitySize
+
   /** Special state that allows collecting some incoming data before dispatching it either as strict or streamed entity */
   case class CollectingIncomingData(
     headers:               ParsedHeadersFrame,
@@ -445,10 +452,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     declaredLength:        Long,
     uncreditedPadding:     Int                     = 0) extends ReceivingData {
 
-    // The peer stream window while collecting, the collected data is not credited before dispatch.
-    private def collectingWindow: Int = Http2Protocol.InitialWindowSize
     // The peer keeps window - data - uncreditedPadding. Holding back at most window - threshold leaves the threshold - data bytes still needed.
-    private def maxUncreditedPadding: Int = math.max(0, math.min(collectingWindow / 2, collectingWindow - settings.minCollectStrictEntitySize))
+    private def maxUncreditedPadding: Int = math.max(0, math.min(collectingStreamWindow / 2, collectingStreamWindow - settings.minCollectStrictEntitySize))
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
@@ -463,7 +468,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       } else {
         val padding = uncreditedPadding + dataFrame.padding
         if (newData.length >= settings.minCollectStrictEntitySize)
-          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, padding)
+          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, padding)
         else if (padding > maxUncreditedPadding) {
           multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, padding))
           copy(collectedData = newData, uncreditedPadding = 0)
@@ -474,7 +479,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
       // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
-      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, uncreditedPadding)
+      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, uncreditedPadding)
         .handle(parsedHeadersFrame)
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
@@ -738,14 +743,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any], declaredLength: Long) extends OutHandler {
+  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any], declaredLength: Long, initialStreamWindow: Int = Http2Protocol.InitialWindowSize) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var receivedLength: Long = 0
     private var _contentLengthMismatch = false
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
-    private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
+    private var outstandingStreamWindow: Int = initialStreamWindow // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
 
     def onPull(): Unit = incomingStreamPulled(streamId)
