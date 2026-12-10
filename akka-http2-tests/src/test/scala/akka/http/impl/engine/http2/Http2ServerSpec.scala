@@ -746,6 +746,36 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
           user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abc"
         }
+        "send WINDOW_UPDATE frames for padding-only DATA frames" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          // 129 frames of 256 bytes take the windows below half of their size
+          (1 to 129).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+            network.remainingWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          }
+        }
+        "restore the windows after padded DATA frames were consumed" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          (1 to 100).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString("ab"), 200))
+          entityDataIn.expectBytes(ByteString("ab" * 100))
+          network.pollForWindowUpdates(100.millis)
+
+          // 100 padded frames used 20300 bytes of both windows, consuming one more frame of 16384 bytes takes
+          // the unused window below half of its size, which makes the peer top up both windows to the configured size
+          network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize)))
+          entityDataIn.expectBytes(Http2Protocol.InitialMaxFrameSize)
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+            network.remainingWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          }
+        }
         "accept a request without content-length and with data" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))

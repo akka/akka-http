@@ -5,7 +5,7 @@
 package akka.http.impl.engine.http2
 
 import akka.http.impl.engine.http2.FrameEvent._
-import akka.http.impl.engine.http2.Http2Protocol.FrameType
+import akka.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
 import akka.stream.impl.io.ByteStringParser.ByteReader
 import akka.util.ByteString
 
@@ -16,6 +16,14 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
     updateWindowForIncomingDataOnConnection(_ - data.length)
     updateWindowForIncomingData(streamId, _ - data.length)
     super.sendDATA(streamId, endStream, data)
+  }
+
+  /** Sends a padded DATA frame, the pad length field and the padding count against the windows. */
+  def sendPaddedDATA(streamId: Int, data: ByteString, paddingLength: Int): Unit = {
+    val sizeInWindow = data.length + 1 + paddingLength
+    updateWindowForIncomingDataOnConnection(_ - sizeInWindow)
+    updateWindowForIncomingData(streamId, _ - sizeInWindow)
+    sendFrame(FrameType.DATA, Flags.PADDED.ifSet(true), streamId, ByteString(paddingLength) ++ data ++ ByteString(new Array[Byte](paddingLength)))
   }
 
   override def sendWINDOW_UPDATE(streamId: Int, windowSizeIncrement: Int): Unit = {

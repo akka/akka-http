@@ -566,6 +566,18 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     "reject a PADDED PUSH_PROMISE frame with padding one byte longer than the header block" in {
       shouldFailWithProtocolError(frameHeader(7, tpe = 0x5, flags = 0x8, streamId = 1) ++ ByteString(3, 0, 0, 0, 2, 1, 2))
     }
+    "count the pad length field and the padding in the window size of a PADDED DATA frame" in {
+      val frames = parseToEvents(Seq(frameHeader(9, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(5, 1, 2, 3, 0, 0, 0, 0, 0)))
+      frames.map { case d: DataFrame => (d.payload, d.sizeInWindow) } shouldEqual Seq((ByteString(1, 2, 3), 9))
+    }
+    "count only the pad length field in the window size of a PADDED DATA frame with zero padding" in {
+      val frames = parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(0, 1, 2)))
+      frames.map { case d: DataFrame => d.sizeInWindow } shouldEqual Seq(3)
+    }
+    "count only the data in the window size of an unpadded DATA frame" in {
+      val frames = parseToEvents(Seq(frameHeader(2, tpe = 0x0, flags = 0x0, streamId = 1) ++ ByteString(1, 2)))
+      frames.map { case d: DataFrame => d.sizeInWindow } shouldEqual Seq(2)
+    }
     "accept a PADDED DATA frame with zero padding" in {
       parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(0, 1, 2))) shouldEqual
         Seq(DataFrame(1, endStream = false, ByteString(1, 2)))
