@@ -526,6 +526,17 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.statusOf(frames) should ===(Some("200"))
           frames.last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
         }
+        "discard padded request data that arrives after the entity was cancelled and return its credit" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.cancel()
+          (1 to 250).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
         "not give the peer stream-level credit for request data that is discarded" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
             super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -717,6 +728,18 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
           // data that was already in flight when the reset was sent
           network.sendDATAInFrames(TheStreamId, 50000)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
+        "count padding of DATA that arrives after a content-length mismatch reset toward the connection window" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcd"))
+          expectResetSkippingWindowUpdates()
+
+          (1 to 250).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
         }
