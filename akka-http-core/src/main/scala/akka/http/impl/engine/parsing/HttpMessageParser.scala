@@ -243,12 +243,18 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult =
     parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false, sizeLineLength = 0)
 
+  // Progress of the current parseChunkSize call. Fields instead of local vars, so no reference cells are allocated per read.
+  private[this] var awaitingChunkData = false
+  private[this] var sizeCursor = 0
+  private[this] var sizeValue = 0L
+  private[this] var sizeWsp = false
+
   // `sizeSoFar`, `sizeStarted`, `sizeAfterWsp` and `sizeLineLength` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
   private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean, sizeAfterWsp: Boolean, sizeLineLength: Int): StateResult = {
-    var awaitingChunkData = false
-    var sizeCursor = offset
-    var sizeValue = sizeSoFar
-    var sizeWsp = sizeAfterWsp
+    awaitingChunkData = false
+    sizeCursor = offset
+    sizeValue = sizeSoFar
+    sizeWsp = sizeAfterWsp
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
       if (chunkSize > 0) {
         val chunkBodyEnd = cursor + chunkSize
