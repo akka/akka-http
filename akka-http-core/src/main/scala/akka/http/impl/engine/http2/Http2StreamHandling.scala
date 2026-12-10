@@ -69,7 +69,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    */
   def lastStreamId(): Int = largestIncomingStreamId
 
-  private var maxConcurrentStreams = Http2Protocol.InitialMaxConcurrentStreams
+  private var maxConcurrentStreams = Http2Protocol.AssumedMaxConcurrentStreams
   def setMaxConcurrentStreams(newValue: Int): Unit = maxConcurrentStreams = newValue
   /**
    * @return true if the number of outgoing Active streams (Active includes Open

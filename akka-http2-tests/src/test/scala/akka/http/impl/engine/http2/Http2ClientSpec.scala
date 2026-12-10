@@ -1081,6 +1081,51 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.expect[HeadersFrame]().streamId shouldBe (11)
         network.expect[HeadersFrame]().streamId shouldBe (13)
       }
+      abstract class BeforeServerSettingsSetup extends TestSetupWithoutHandshake with NetProbes {
+        val request = HttpRequest(uri = "https://www.example.com/")
+        network.toNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+
+        // offers one request more than the assumed limit before any SETTINGS frame of the server arrived
+        (1 to Http2Protocol.AssumedMaxConcurrentStreams + 1).foreach(_ => user.emitRequest(request))
+        (0 until Http2Protocol.AssumedMaxConcurrentStreams).foreach { i =>
+          network.expect[HeadersFrame]().streamId shouldBe (2 * i + 1)
+        }
+        network.expectNoBytes(100.millis)
+
+        def completeStream(streamId: Int): Unit = {
+          network.sendFrame(HeadersFrame(streamId, endStream = true, endHeaders = true, HPackSpecExamples.C61FirstResponseWithHuffman, None))
+          user.expectResponse()
+        }
+      }
+      "assume 100 concurrent streams until the SETTINGS of the server arrive" in new BeforeServerSettingsSetup {
+        completeStream(1)
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "replace the assumed limit with a higher SETTINGS_MAX_CONCURRENT_STREAMS of the server" in new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 200))))
+        network.expectSettingsAck()
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "replace the assumed limit with a lower SETTINGS_MAX_CONCURRENT_STREAMS of the server" in new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 99))))
+        network.expectSettingsAck()
+        completeStream(1)
+        network.expectNoBytes(100.millis)
+        completeStream(3)
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "refuse the opened streams and not hang the request waiting for capacity when the server sends GOAWAY" in new BeforeServerSettingsSetup {
+        network.sendFrame(GoAwayFrame(1, ErrorCode.NO_ERROR))
+        network.expectNoBytes(100.millis)
+        completeStream(1)
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        user.requestOut.expectCancellation()
+        network.toNet.expectComplete()
+      }
       "increasing SETTINGS_MAX_CONCURRENT_STREAMS should flush backpressured outgoing streams" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 2)
       ) with NetProbes {
