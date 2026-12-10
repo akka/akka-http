@@ -64,7 +64,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
             00000000
             00000000
             00000000
-         """ should parseTo(DataFrame(0x234223ab, endStream = false, ByteString("bcdefg")), checkRendering = false)
+         """ should parseTo(DataFrame(0x234223ab, endStream = false, ByteString("bcdefg"), padding = 6))
       }
     }
     "HEADER frames" should {
@@ -566,9 +566,33 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     "reject a PADDED PUSH_PROMISE frame with padding one byte longer than the header block" in {
       shouldFailWithProtocolError(frameHeader(7, tpe = 0x5, flags = 0x8, streamId = 1) ++ ByteString(3, 0, 0, 0, 2, 1, 2))
     }
+    "count the pad length field and the padding in the window size of a PADDED DATA frame" in {
+      val frames = parseToEvents(Seq(frameHeader(9, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(5, 1, 2, 3, 0, 0, 0, 0, 0)))
+      frames.map { case d: DataFrame => (d.payload, d.sizeInWindow) } shouldEqual Seq((ByteString(1, 2, 3), 9))
+    }
+    "count only the pad length field in the window size of a PADDED DATA frame with zero padding" in {
+      val frames = parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(0, 1, 2)))
+      frames.map { case d: DataFrame => d.sizeInWindow } shouldEqual Seq(3)
+    }
+    "count only the data in the window size of an unpadded DATA frame" in {
+      val frames = parseToEvents(Seq(frameHeader(2, tpe = 0x0, flags = 0x0, streamId = 1) ++ ByteString(1, 2)))
+      frames.map { case d: DataFrame => d.sizeInWindow } shouldEqual Seq(2)
+    }
+    "render and parse a padded DATA frame back to the same event" in {
+      val frame = DataFrame(1, endStream = true, ByteString(1, 2, 3), padding = 5)
+      renderToByteString(Seq(frame)) shouldEqual frameHeader(8, tpe = 0x0, flags = 0x9, streamId = 1) ++ ByteString(4, 1, 2, 3, 0, 0, 0, 0)
+      parseToEvents(Seq(renderToByteString(Seq(frame)))) shouldEqual Seq(frame)
+    }
+    "render and parse a padding-only DATA frame with only the pad length field back to the same event" in {
+      val frame = DataFrame(1, endStream = false, ByteString.empty, padding = 1)
+      parseToEvents(Seq(renderToByteString(Seq(frame)))) shouldEqual Seq(frame)
+    }
+    "render an unpadded DATA frame without the PADDED flag" in {
+      renderToByteString(Seq(DataFrame(1, endStream = false, ByteString(1, 2)))) shouldEqual frameHeader(2, tpe = 0x0, flags = 0x0, streamId = 1) ++ ByteString(1, 2)
+    }
     "accept a PADDED DATA frame with zero padding" in {
       parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(0, 1, 2))) shouldEqual
-        Seq(DataFrame(1, endStream = false, ByteString(1, 2)))
+        Seq(DataFrame(1, endStream = false, ByteString(1, 2), padding = 1))
     }
     "accept a PADDED HEADERS frame with PRIORITY flag and zero padding" in {
       parseToEvents(Seq(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(0, 0, 0, 0, 3, 16, 1, 2))) shouldEqual
@@ -580,7 +604,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
     "accept a PADDED DATA frame where the padding fills the rest of the payload" in {
       parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(2, 1, 2))) shouldEqual
-        Seq(DataFrame(1, endStream = false, ByteString.empty))
+        Seq(DataFrame(1, endStream = false, ByteString.empty, padding = 3))
     }
     "accept a PADDED HEADERS frame with PRIORITY flag where the padding fills the rest of the payload" in {
       parseToEvents(Seq(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(2, 0, 0, 0, 3, 16, 1, 2))) shouldEqual

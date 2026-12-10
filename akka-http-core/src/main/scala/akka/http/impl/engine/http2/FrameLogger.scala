@@ -64,7 +64,7 @@ private[http2] object FrameLogger {
           LogEntry(streamId, "HEAD", prioInfo + hex(payload), flag(endStream, "ES"), flag(endHeaders, "EH"))
         case ContinuationFrame(streamId, endHeaders, payload) =>
           LogEntry(streamId, "CONT", hex(payload), flag(endHeaders, "EH"))
-        case DataFrame(streamId, endStream, payload) =>
+        case DataFrame(streamId, endStream, payload, _) =>
           LogEntry(streamId, "DATA", hex(payload), flag(endStream, "ES"))
 
         case GoAwayFrame(lastStreamId, errorCode, debug) =>

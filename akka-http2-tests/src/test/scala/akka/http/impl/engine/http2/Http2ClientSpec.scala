@@ -770,6 +770,36 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           network.remainingWindowForIncomingData(TheStreamId) should be > 0
         }
       }
+      "send WINDOW_UPDATE frames for padding-only DATA frames" inAssertAllStagesStopped new WaitingForResponseData {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        // 129 frames of 256 bytes take the windows below half of their size
+        (1 to 129).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+        eventually(Timeout(3.seconds.dilated)) {
+          network.pollForWindowUpdates(100.millis)
+          network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+        }
+      }
+      "restore the windows after padded DATA frames were consumed" inAssertAllStagesStopped new WaitingForResponseData {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        (1 to 100).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString("ab"), 200))
+        entityDataIn.expectBytes(ByteString("ab" * 100))
+        network.pollForWindowUpdates(100.millis)
+
+        // 100 padded frames used 20300 bytes of both windows, consuming one more frame of 16384 bytes takes
+        // the unused window below half of its size, which makes the peer top up both windows to the configured size
+        network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize)))
+        entityDataIn.expectBytes(Http2Protocol.InitialMaxFrameSize)
+        eventually(Timeout(3.seconds.dilated)) {
+          network.pollForWindowUpdates(100.millis)
+          network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+        }
+      }
       "send data frames to entity stream and ignore trailing headers" inAssertAllStagesStopped new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)

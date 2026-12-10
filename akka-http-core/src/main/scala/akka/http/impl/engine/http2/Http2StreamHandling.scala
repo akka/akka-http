@@ -452,10 +452,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         totalBufferedData -= newData.length
         dispatchSubstream(headers, Left(newData), correlationAttributes)
         HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-      } else if (newData.length >= settings.minCollectStrictEntitySize)
-        dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
-      else
-        copy(collectedData = newData)
+      } else {
+        // the peer's stream window only holds the collected data, so the padding is credited right away
+        if (dataFrame.padding > 0) multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, dataFrame.padding))
+        if (newData.length >= settings.minCollectStrictEntitySize)
+          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
+        else
+          copy(collectedData = newData)
+      }
     }
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
@@ -567,7 +571,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def handle(event: StreamFrameEvent): StreamState = event match {
       case d: DataFrame =>
         outstandingConnectionLevelWindow -= d.sizeInWindow
-        totalBufferedData += d.payload.length // padding can be seen as instantly discarded
+        totalBufferedData += d.payload.length // padding is not buffered, it only counts against the windows
 
         if (outstandingConnectionLevelWindow < 0) {
           shutdown()
@@ -802,6 +806,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           buffer ++= data.payload
           debug(s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
           dispatchNextChunk()
+          // no chunk is dispatched for a padding-only frame, so the padding would not be credited back otherwise
+          if (data.payload.isEmpty && data.padding > 0) updateWindows()
         }
       }
     private def exceedsOrMissesDeclaredLength(data: DataFrame): Boolean = {

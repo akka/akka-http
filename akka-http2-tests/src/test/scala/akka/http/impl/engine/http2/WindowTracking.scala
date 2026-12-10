@@ -18,6 +18,14 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
     super.sendDATA(streamId, endStream, data)
   }
 
+  /** Sends a padded DATA frame, the pad length field and the padding count against the windows. */
+  def sendPaddedDATA(streamId: Int, data: ByteString, paddingLength: Int): Unit = {
+    val padding = paddingLength + 1
+    updateWindowForIncomingDataOnConnection(_ - (data.length + padding))
+    updateWindowForIncomingData(streamId, _ - (data.length + padding))
+    sendFrame(DataFrame(streamId, endStream = false, data, padding))
+  }
+
   override def sendWINDOW_UPDATE(streamId: Int, windowSizeIncrement: Int): Unit = {
     super.sendWINDOW_UPDATE(streamId, windowSizeIncrement)
     if (streamId == 0) updateFromServerWindowForConnection(_ + windowSizeIncrement)
@@ -74,7 +82,8 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
   private var windowsForIncomingData: Map[Int, Int] = Map.empty.withDefaultValue(Http2Protocol.InitialWindowSize)
   private var windowForIncomingDataOnConnection = Http2Protocol.InitialWindowSize
   def remainingWindowForIncomingDataOnConnection: Int = windowForIncomingDataOnConnection
-  def remainingWindowForIncomingData(streamId: Int): Int = windowsForIncomingData(streamId) min remainingWindowForIncomingDataOnConnection
+  def remainingStreamWindowForIncomingData(streamId: Int): Int = windowsForIncomingData(streamId)
+  def remainingWindowForIncomingData(streamId: Int): Int = remainingStreamWindowForIncomingData(streamId) min remainingWindowForIncomingDataOnConnection
 
   def updateWindowMap(streamId: Int, update: Int => Int): Map[Int, Int] => Map[Int, Int] =
     map => map.updated(streamId, update(map(streamId)))

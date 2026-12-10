@@ -82,7 +82,7 @@ private[http] object Http2FrameParsing {
           else 0
 
         Http2Compliance.requirePaddingLength(paddingLength, payload.remainingSize)
-        DataFrame(streamId, endStream, payload.take(payload.remainingSize - paddingLength))
+        DataFrame(streamId, endStream, payload.take(payload.remainingSize - paddingLength), if (pad) paddingLength + 1 else 0)
 
       case FrameType.SETTINGS =>
         val ack = Flags.ACK.isSet(flags)
