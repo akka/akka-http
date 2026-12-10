@@ -647,7 +647,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def incrementWindow(delta: Int): StreamState
 
     def afterBufferEvent: StreamState =
-      if (buffer.contentLengthMismatch) {
+      if (buffer.flowControlViolated) {
+        cancelOutgoing()
+        Closed
+      } else if (buffer.contentLengthMismatch) {
         cancelOutgoing()
         resetMalformed(buffer.streamId)
       } else if (buffer.isDone) afterEndStreamReceived
@@ -752,6 +755,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var buffer: ByteString = ByteString.empty
     private var receivedLength: Long = 0
     private var _contentLengthMismatch = false
+    private var _flowControlViolated = false
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
@@ -796,6 +800,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       discard()
     }
 
+    /** True after DATA exceeded the stream window, the stream has been reset then. */
+    def flowControlViolated: Boolean = _flowControlViolated
+
     /** True after DATA did not add up to the declared content-length, the entity stream has been failed then. */
     def contentLengthMismatch: Boolean = _contentLengthMismatch
 
@@ -810,10 +817,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (outstandingStreamWindow < 0) {
           totalBufferedData -= data.payload.length // not buffered
           shutdown()
+          trailingHeaders = None
+          wasClosed = true
+          _flowControlViolated = true
           sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
           multiplexer.closeStream(streamId)
-          if (discarding) wasClosed = true
         } else if (declaredLength >= 0 && exceedsOrMissesDeclaredLength(data)) {
           totalBufferedData -= buffer.length + data.payload.length // the frame was already counted
           buffer = ByteString.empty

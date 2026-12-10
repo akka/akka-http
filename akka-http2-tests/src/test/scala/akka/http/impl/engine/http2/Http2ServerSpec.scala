@@ -1113,6 +1113,60 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))) // more than default `incoming-stream-level-buffer-size = 512kB`
           network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
         }
+        "not send a response on a stream that was reset after the stream-level window was exceeded, and free the stream" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
+          entityDataIn.expectUtf8EncodedString("0000")
+          network.pollForWindowUpdates(500.millis)
+
+          ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+          entityDataIn.expectError()
+
+          // the stream is closed already, so it does not count against max-concurrent-streams while the response is pending
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity("too late")))
+          user.emitResponse(3, HttpResponse(StatusCodes.OK))
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          frames.collect { case h: HeadersFrame => h.streamId } should ===(Seq(3))
+          network.expectNoBytes(100.millis)
+        }
+        "return credit for the request data that was buffered when the stream-level window was exceeded" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          // each stream buffers a full stream window that the route never reads, before the stream window is exceeded
+          (0 until 8).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            val chunks = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).toList
+            network.sendFrame(DataFrame(streamId, endStream = false, chunks.head))
+            user.expectRequest()
+            chunks.tail.foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
+            network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+            network.pollForWindowUpdates(100.millis)
+          }
+        }
+        "not send response data on a bidirectional stream that was reset after the stream-level window was exceeded" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
+          entityDataIn.expectUtf8EncodedString("0000")
+          network.pollForWindowUpdates(500.millis)
+
+          val entityDataOut = TestPublisher.probe[ByteString]()
+          val response = HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut)))
+          user.emitResponse(TheStreamId, response)
+          network.expectDecodedHEADERS(streamId = TheStreamId, endStream = false)
+
+          ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+          entityDataOut.expectCancellation()
+          network.expectNoBytes(100.millis)
+        }
         "fail stream if request entity is not fully pulled when connection dies" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
           entityDataIn.expectUtf8EncodedString("0000")
