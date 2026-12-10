@@ -178,8 +178,8 @@ private[http] object Http2FrameProbe extends Matchers {
         val payload = expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0)
         val reader = new ByteReader(payload)
         val incomingLastStreamId = reader.readIntBE()
-        if (lastStreamId > 0) incomingLastStreamId should ===(lastStreamId)
-        (lastStreamId, ErrorCode.byId(reader.readIntBE()))
+        if (lastStreamId >= 0) incomingLastStreamId should ===(lastStreamId)
+        (incomingLastStreamId, ErrorCode.byId(reader.readIntBE()))
       }
 
       override def expectSETTINGS(): SettingsFrame = {

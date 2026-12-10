@@ -99,3 +99,35 @@ A non-numeric `content-length` or `:status` previously failed the connection wit
 Since Akka HTTP 10.8.1, an HTTP/2 request or response with a `content-length` header must carry exactly that many bytes of DATA, as RFC 9113 section 8.1.1 requires. The padding of DATA frames is not counted.
 A message where the length differs, for example `content-length: 0` followed by DATA, is malformed. Akka HTTP then resets the stream with `PROTOCOL_ERROR` and fails the entity stream with an exception. This applies on the server for requests and on the client for responses.
 The check does not apply to responses to `HEAD` requests, to `1xx`, `204` and `304` responses, or to messages without a `content-length` header.
+
+## HTTP/2 client and `RST_STREAM` before the response
+
+Since Akka HTTP 10.8.1, the HTTP/2 client no longer sends `GOAWAY(PROTOCOL_ERROR)` when the server resets a stream with
+`RST_STREAM` before it sent the response headers, for example with `REFUSED_STREAM`. The client now fails the connection
+stream with a `PeerClosedStreamException` that names the error code, and closes the connection. Other requests in flight on that
+connection fail as well, but their response entities do not fail with the `PeerClosedStreamException`.
+The host connection pool does not use the HTTP/2 client. The client sends `GOAWAY(NO_ERROR)` with last stream id `0` before it closes the connection.
+A reset after the response headers still fails the response entity only.
+
+A managed persistent connection (`managedPersistentHttp2`) does not retry. It answers every request in flight with
+the `502 Bad Gateway` response and reconnects on the next request. The response of the request whose stream the server reset
+has the `AttributeKeys.peerClosedStream` attribute with the `PeerClosedStreamException`. The other requests in flight do not have the attribute.
+An error code of `REFUSED_STREAM` on the reset request means the server did not process that request (RFC 9113 section 8.7).
+The server may have processed the other requests in flight, so do not assume that they were not processed.
+
+Scala
+:   ```scala
+    response.attribute(AttributeKeys.peerClosedStream) match {
+      case Some(e) if e.errorCode == "REFUSED_STREAM" => // this request was not processed
+      case _                                          => // no information about whether the request was processed
+    }
+    ```
+
+Java
+:   ```java
+    response.getAttribute(AttributeKeys.peerClosedStream).ifPresent(e -> {
+      if (e.errorCode().equals("REFUSED_STREAM")) {
+        // this request was not processed
+      }
+    });
+    ```

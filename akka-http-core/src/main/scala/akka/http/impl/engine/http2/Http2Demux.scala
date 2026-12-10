@@ -330,7 +330,37 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit = {
         val frame = GoAwayFrame(lastStreamId(), errorCode, ByteString(debug))
         multiplexer.pushControlFrame(frame)
+        // After a connection error the client won't get any more responses, so fail the outstanding requests.
+        // Deferred because this can be called from within the stream state machine.
+        if (!isServer && errorCode != ErrorCode.NO_ERROR) {
+          val cause = new Http2Compliance.Http2ProtocolException(errorCode, s"HTTP/2 connection closed after sending GOAWAY with $errorCode: $debug")
+          abortConnectionCallback.invoke((cause, cause))
+        }
       }
+
+      override def failConnection(cause: Throwable): Unit = {
+        // RFC 9113 section 6.8: say goodbye before closing the connection. The last stream id is 0
+        // because the client never receives peer-initiated streams.
+        multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString(cause.getMessage)))
+        abortConnectionCallback.invoke((cause, Http2StreamHandling.ConnectionWasAbortedException))
+      }
+
+      override protected def streamShutdownCause: Throwable =
+        if (streamsAbortedWith ne null) streamsAbortedWith else Http2StreamHandling.ConnectionWasAbortedException
+
+      private var connectionAborted: Throwable = null
+      private var streamsAbortedWith: Throwable = null
+      private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
+      private def abortConnection(cause: Throwable, streamsCause: Throwable): Unit =
+        if (connectionAborted eq null) {
+          connectionAborted = cause
+          streamsAbortedWith = streamsCause
+          shutdownStreamHandling()
+          if (!isClosed(frameIn)) cancel(frameIn)
+          if (!isClosed(substreamIn)) cancel(substreamIn)
+          if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
+          completeIfDone() // completes frameOut once the GOAWAY was flushed
+        }
       private[this] var allowReadingIncomingFrames: Boolean = true
       override def allowReadingIncomingFrames(allow: Boolean): Unit = {
         if (allow != allowReadingIncomingFrames)
@@ -449,7 +479,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def onAllStreamsClosed(): Unit = completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
-      private def completeIfDone(): Unit = {
+      private def completeIfDone(): Unit =
+        if (connectionAborted ne null) {
+          if (!isClosed(frameOut) && multiplexer.hasFlushedAllData) complete(frameOut)
+        } else completeIfStreamsDone()
+
+      private def completeIfStreamsDone(): Unit = {
         val noMoreOutgoingStreams = (terminating || isClosed(substreamIn)) && activeStreamCount() == 0
         // When the client received GOAWAY from the server, skip the data-flush requirement:
         // the server is closing the connection so flushing our pending outgoing data is pointless.
