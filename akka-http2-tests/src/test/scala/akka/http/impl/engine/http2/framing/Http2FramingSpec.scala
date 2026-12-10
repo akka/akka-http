@@ -64,7 +64,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
             00000000
             00000000
             00000000
-         """ should parseTo(DataFrame(0x234223ab, endStream = false, ByteString("bcdefg")), checkRendering = false)
+         """ should parseTo(DataFrame(0x234223ab, endStream = false, ByteString("bcdefg"), padding = 6), checkRendering = false)
       }
     }
     "HEADER frames" should {
@@ -580,7 +580,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
     "accept a PADDED DATA frame with zero padding" in {
       parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(0, 1, 2))) shouldEqual
-        Seq(DataFrame(1, endStream = false, ByteString(1, 2)))
+        Seq(DataFrame(1, endStream = false, ByteString(1, 2), padding = 1))
     }
     "accept a PADDED HEADERS frame with PRIORITY flag and zero padding" in {
       parseToEvents(Seq(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(0, 0, 0, 0, 3, 16, 1, 2))) shouldEqual
@@ -592,7 +592,7 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
     }
     "accept a PADDED DATA frame where the padding fills the rest of the payload" in {
       parseToEvents(Seq(frameHeader(3, tpe = 0x0, flags = 0x8, streamId = 1) ++ ByteString(2, 1, 2))) shouldEqual
-        Seq(DataFrame(1, endStream = false, ByteString.empty))
+        Seq(DataFrame(1, endStream = false, ByteString.empty, padding = 3))
     }
     "accept a PADDED HEADERS frame with PRIORITY flag where the padding fills the rest of the payload" in {
       parseToEvents(Seq(frameHeader(8, tpe = 0x1, flags = 0x28, streamId = 1) ++ ByteString(2, 0, 0, 0, 3, 16, 1, 2))) shouldEqual

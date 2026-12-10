@@ -33,7 +33,7 @@ private[http2] object FrameRenderer {
           .put(debug)
           .build()
 
-      case DataFrame(streamId, endStream, payload) =>
+      case DataFrame(streamId, endStream, payload, _) =>
         // TODO: should padding be emitted? In which cases?
         Frame(
           payload.length,
