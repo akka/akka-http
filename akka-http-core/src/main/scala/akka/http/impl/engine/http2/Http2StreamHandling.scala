@@ -312,6 +312,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    * of each of them, in ascending order of the stream id.
    */
   def refuseStreamsAbove(lastStreamId: Int)(onRefused: (Int, Map[AttributeKey[_], _]) => Unit): Unit =
+    // onAllStreamsClosed may abort the connection within this loop on the last id, refusedRequests already holds the id then
     streamStates.keys.toSeq.sorted.foreach { id =>
       if (id > lastStreamId) {
         val correlationAttributes = streamStates.getOrNull(id) match {

@@ -65,8 +65,8 @@ private[http2] class BufferedOutlet[T](outlet: GenericOutlet[T]) extends OutHand
       doPush(buffer.pop())
 
     if (buffer.isEmpty) {
-      if (completed) outlet.complete()
-      else if (pendingFailure ne null) outlet.fail(pendingFailure)
+      if (pendingFailure ne null) outlet.fail(pendingFailure)
+      else if (completed) outlet.complete()
     }
   }
 

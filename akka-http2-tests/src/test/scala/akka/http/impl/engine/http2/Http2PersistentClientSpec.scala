@@ -498,6 +498,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           val streamId3 = conn1.expectHeadersStreamId()
 
           conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.expectPingRoundTrip() // the client handled the GOAWAY before the next request is sent
           sendGet("req4")
           conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
 
@@ -741,6 +742,14 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
       frameProbe.expectBytes(header.payloadLength)
       header.streamId
+    }
+
+    def expectPingRoundTrip(): Unit = {
+      val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
+      sendFrame(PingFrame(ack = false, pingData))
+      val header = frameProbe.expectFrameHeader()
+      require(header.frameType == Http2Protocol.FrameType.PING, s"expected PING but got ${header.frameType}")
+      require(frameProbe.expectBytes(header.payloadLength) == pingData)
     }
 
     def close(): Unit = {

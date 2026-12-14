@@ -165,6 +165,8 @@ This includes requests that the application sends after the GOAWAY: the client d
 The failure comes after the responses on streams up to and including the last stream id have ended, response entities included.
 A response entity that is still open, such as a gRPC server stream, delays the failure until it ends.
 Those responses complete normally.
+New requests that the application sends after the GOAWAY wait in the same way until the open streams end, and then fail.
+A request that the application sends just as the GOAWAY arrives on a connection without active streams can fail as a plain 502, without the `AttributeKeys.peerClosedStream` attribute, or be dropped when the response stream has already completed.
 
 In the managed persistent client, every refused request gets the `AttributeKeys.peerClosedStream` attribute on its 502 response, so it can be retried.
 

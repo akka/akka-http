@@ -485,7 +485,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def onAllStreamsClosed(): Unit = completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
-      // Requests the server refused with a GOAWAY, failed once the streams up to and including the last stream id are done
+      // Requests the server refused with a GOAWAY, failed once the streams up to and including the last stream id are done.
+      // Once substreamOut is completed and delivered, the failure cannot be reported any more and the requests are dropped.
       private var refusedRequests = Vector.empty[(Int, Map[AttributeKey[_], _])]
 
       private def refusedStreamFailure: Throwable = {
@@ -496,7 +497,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private def completeIfDone(): Unit =
         if (connectionAborted ne null) {
           if (!isClosed(frameOut) && multiplexer.hasFlushedAllData) complete(frameOut)
-        } else if (refusedRequests.nonEmpty && activeStreamCount() == 0 && !bufferedSubStreamOutput.completed)
+        } else if (refusedRequests.nonEmpty && activeStreamCount() == 0 && !isClosed(substreamOut))
           abortConnection(refusedStreamFailure, Http2StreamHandling.ConnectionWasAbortedException, deliverBufferedResponses = true)
         else completeIfStreamsDone()
 

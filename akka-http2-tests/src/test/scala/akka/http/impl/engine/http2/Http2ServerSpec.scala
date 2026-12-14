@@ -3156,7 +3156,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectGOAWAY(1)
 
         network.sendRST_STREAM(3, ErrorCode.CANCEL)
-        network.expectNoBytes(100.millis)
+        network.expectNoBytes(100.millis.dilated)
 
         user.emitResponse(1, HttpResponse())
         network.expectDecodedHEADERS(1)
