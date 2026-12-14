@@ -357,10 +357,17 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           streamsAbortedWith = streamsCause
           shutdownStreamHandling()
           if (!isClosed(frameIn)) cancel(frameIn)
-          if (!isClosed(substreamIn)) cancel(substreamIn)
-          if (!isClosed(substreamOut))
-            if (deliverBufferedResponses) bufferedSubStreamOutput.failAfterBuffered(cause)
-            else bufferedSubStreamOutput.fail(cause)
+          if (deliverBufferedResponses && !isClosed(substreamOut)) {
+            // The request side stays open until the failure is delivered, so that the connection owner
+            // does not fail responses that are still buffered. Requests arriving meanwhile are refused too.
+            bufferedSubStreamOutput.failAfterBuffered {
+              if (!isClosed(substreamIn)) cancel(substreamIn)
+              refusedStreamFailure
+            }
+          } else {
+            if (!isClosed(substreamIn)) cancel(substreamIn)
+            if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
+          }
           completeIfDone() // completes frameOut once the GOAWAY was flushed
         }
       private[this] var allowReadingIncomingFrames: Boolean = true

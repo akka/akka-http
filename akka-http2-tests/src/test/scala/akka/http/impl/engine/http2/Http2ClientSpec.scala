@@ -1612,6 +1612,45 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
       }
 
+      "keep the request side open until the responses that wait for the user are delivered" inAssertAllStagesStopped new TestSetup {
+        val streamIds = (1 to 3).map { i =>
+          user.emitRequest(Get(s"/$i"))
+          network.expect[HeadersFrame]().streamId
+        }
+        streamIds.take(2).foreach(id => network.sendHEADERS(id, endStream = true, Seq(RawHeader(":status", "200"))))
+        expectPingRoundTrip(network)
+
+        network.sendFrame(GoAwayFrame(streamIds(1), ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+        user.requestOut.expectRequest() // refilling the input buffer, but no cancellation
+        user.requestOut.expectNoMessage(200.millis.dilated)
+
+        user.expectResponse()
+        user.expectResponse()
+        val error = user.responseIn.expectError()
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe streamIds(2)
+        user.requestOut.expectCancellation()
+      }
+
+      "report a request that arrives while the refusal waits for responses to be delivered" inAssertAllStagesStopped new TestSetup {
+        val streamIds = (1 to 3).map { i =>
+          user.emitRequest(Get(s"/$i"))
+          network.expect[HeadersFrame]().streamId
+        }
+        streamIds.take(2).foreach(id => network.sendHEADERS(id, endStream = true, Seq(RawHeader(":status", "200"))))
+        expectPingRoundTrip(network)
+
+        network.sendFrame(GoAwayFrame(streamIds(1), ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+        user.emitRequest(Get("/late"))
+
+        user.expectResponse()
+        user.expectResponse()
+        val error = user.responseIn.expectError()
+        error.asInstanceOf[Http2StreamHandling.RequestStreamResetException].refusedRequests.map(_._1) shouldBe
+          Seq(streamIds(2), streamIds(2) + 2)
+      }
+
       "drop a request that arrives after the completion was delivered" inAssertAllStagesStopped new TestSetup {
         user.responseIn.ensureSubscription()
         network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))

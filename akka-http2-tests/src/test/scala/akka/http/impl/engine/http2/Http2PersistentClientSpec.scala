@@ -513,6 +513,37 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "deliver the responses received before the GOAWAY when the caller takes them one at a time" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          def sendWithoutDemand(id: String): Unit =
+            client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          sendWithoutDemand("req3")
+          val streamId3 = conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          Thread.sleep(1000)
+
+          val response1 = client.expectResponse()
+          response1.status shouldBe StatusCodes.OK
+          response1.attribute(requestIdAttr).get.id shouldBe "req1"
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.OK
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
+          val response3 = client.expectResponse()
+          expect502WithCause(response3, "req3", ErrorCode.REFUSED_STREAM)
+          response3.attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3
+        }
+      }
+
       "fail a streaming response entity of another request without the cause" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
