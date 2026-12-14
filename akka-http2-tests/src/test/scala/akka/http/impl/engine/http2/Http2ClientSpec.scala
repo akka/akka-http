@@ -924,8 +924,12 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.expectComplete()
         network.pollForWindowUpdates(300.millis)
         network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+        network.streamWindowUpdates should be(empty) // the peer already ended the stream
         network.sendWINDOW_UPDATE(TheStreamId, 1000)
-        expectNoFramesExceptWindowUpdates()
+        network.sendFrame(PingFrame(ack = false, ByteString(1, 2, 3, 4, 5, 6, 7, 8)))
+        val frames = network.collectFramesUntil(_.isInstanceOf[PingFrame])
+        frames.init.foreach(_ shouldBe a[WindowUpdateFrame])
+        frames.collect { case w: WindowUpdateFrame if w.streamId == TheStreamId => w } should be(empty)
       }
       "return credit for a fully received response entity that is cancelled after the request entity failed" inAssertAllStagesStopped new WaitingForRequestData {
         override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -946,7 +950,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
         expectNoFramesExceptWindowUpdates() // the stream was reset already
       }
-      "fail an incomplete response entity with a stream-level exception that carries the cause when the request entity fails" inAssertAllStagesStopped new WaitingForRequestData {
+      "fail an incomplete response entity with a stream-level exception that carries the cause and return credit when the request entity fails" inAssertAllStagesStopped new WaitingForRequestData {
         override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
 
         network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
@@ -963,6 +967,33 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         failure shouldBe a[Http2StreamHandling.OutgoingFailedException]
         failure.getCause should ===(cause)
         network.pollForWindowUpdates(300.millis)
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+      }
+      "fail a kept response entity, return its credit and free the stream when the peer resets the stream" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]()(system.classicSystem))
+        entityDataIn.ensureSubscription() // no demand, so the data stays buffered
+        network.sendDATAInFrames(streamId, 59000)
+        network.sendDATA(streamId, endStream = true, ByteString(new Array[Byte](1000)))
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $streamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("request failed") with scala.util.control.NoStackTrace)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+        }
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the stream slot is held by the kept entity
+
+        network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
+        entityDataIn.expectError() shouldBe a[PeerClosedStreamException]
+        val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame]) // the pending request is sent, so the slot is free
+        frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+        frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
         network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
       }
       "cancel the request entity and send nothing after RST_STREAM if the response entity is cancelled" inAssertAllStagesStopped new WaitingForRequestData {
