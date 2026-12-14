@@ -62,6 +62,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private var largestIncomingStreamId = 0
   private var outstandingConnectionLevelWindow = Http2Protocol.InitialWindowSize
   private var totalBufferedData = 0
+  // bytes that the peer still has to send until every collecting stream has reached the threshold
+  private var collectingNeeded = 0
   /**
    * The "last peer-initiated stream that was or might be processed on the sending endpoint in this connection"
    *
@@ -232,13 +234,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     else if (buffer.isDone) Closed
     else resetWithNoError(buffer.streamId)
 
-  private def creditConnectionWindow(): Unit = {
-    val windowSizeIncrement = flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData)
+  // Keeps the connection window at the bytes that collecting streams still need, as far as the connection buffer allows.
+  private def collectingCredit(): Int =
+    math.max(0, math.min(collectingNeeded, settings.incomingConnectionLevelBufferSize - totalBufferedData) - outstandingConnectionLevelWindow)
+
+  private def creditConnectionWindow(): Unit =
+    sendConnectionCredit(flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData) max collectingCredit())
+
+  private def sendConnectionCredit(windowSizeIncrement: Int): Unit =
     if (windowSizeIncrement > 0) {
       multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, windowSizeIncrement))
       outstandingConnectionLevelWindow += windowSizeIncrement
     }
-  }
 
   /** Entry-point to handle IncomingStreamBuffer.onPull through the state machine */
   def incomingStreamPulled(streamId: Int): Unit =
@@ -389,6 +396,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             // the peer must be able to send the whole threshold, or the request would never be dispatched
             if (collectingStreamWindow > Http2Protocol.InitialWindowSize)
               multiplexer.pushControlFrame(WindowUpdateFrame(streamId, collectingStreamWindow - Http2Protocol.InitialWindowSize))
+            collectingNeeded += settings.minCollectStrictEntitySize
+            sendConnectionCredit(collectingCredit())
             CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
           } else
             dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream, declaredLength)
@@ -455,8 +464,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     // The peer keeps window - data - uncreditedPadding. Holding back at most window - threshold leaves the threshold - data bytes still needed.
     private def maxUncreditedPadding: Int = math.max(0, math.min(collectingStreamWindow / 2, collectingStreamWindow - settings.minCollectStrictEntitySize))
 
+    private def stillNeeded(collected: Int): Int = math.max(0, settings.minCollectStrictEntitySize - collected)
+
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
+      collectingNeeded -= stillNeeded(collectedData.length)
 
       if (declaredLength >= 0 && (newData.length > declaredLength || (dataFrame.endStream && newData.length != declaredLength))) {
         totalBufferedData -= newData.length
@@ -467,6 +479,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
       } else {
         val padding = uncreditedPadding + dataFrame.padding
+        collectingNeeded += stillNeeded(newData.length)
         if (newData.length >= settings.minCollectStrictEntitySize)
           dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, padding)
         else if (padding > maxUncreditedPadding) {
@@ -477,17 +490,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
+      collectingNeeded -= stillNeeded(collectedData.length)
       dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, uncreditedPadding)
         .handle(parsedHeadersFrame)
+    }
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
         sendReset(headers.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        releaseCollected()
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = releaseCollected()
+
+    private def releaseCollected(): Unit = {
+      collectingNeeded -= stillNeeded(collectedData.length)
       totalBufferedData -= collectedData.length
       creditConnectionWindow()
     }
@@ -877,9 +896,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     private def updateWindows(): Unit = {
-      val IncomingFlowController.WindowIncrements(connectionLevel, streamLevel) = flowController.onStreamDataDispatched(
+      val IncomingFlowController.WindowIncrements(flowConnectionLevel, streamLevel) = flowController.onStreamDataDispatched(
         outstandingConnectionLevelWindow, totalBufferedData,
         outstandingStreamWindow, buffer.length)
+      val connectionLevel = flowConnectionLevel max collectingCredit()
 
       if (connectionLevel > 0) {
         multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, connectionLevel))
