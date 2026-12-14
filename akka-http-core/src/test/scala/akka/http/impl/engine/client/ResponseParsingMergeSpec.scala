@@ -70,7 +70,7 @@ class ResponseParsingMergeSpec extends AkkaSpec {
           |4
           |0123
           |5
-          |01234""".stripMargin
+          |01234""".stripMargin.replace("\n", "\r\n")
       )))
 
       inSessionBytesSub.sendNext(SessionBytes(null, ByteString(
@@ -82,7 +82,7 @@ class ResponseParsingMergeSpec extends AkkaSpec {
           |8
           |01234567
           |9
-          |012345678""".stripMargin
+          |012345678""".stripMargin.replace("\n", "\r\n")
       )))
 
       inSessionBytesSub.sendComplete()

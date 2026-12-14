@@ -484,6 +484,32 @@ abstract class ClientServerSpecBase(http2: Boolean) extends AkkaSpecWithMaterial
       }(materializer2)
     }
 
+    "close the connection and not serve a pipelined request after a bad chunk" in {
+      val served = new java.util.concurrent.ConcurrentLinkedQueue[String]
+      val handler: HttpRequest => Future[HttpResponse] = { req =>
+        req.entity.toStrict(1.second.dilated).map { _ =>
+          served.add(req.uri.path.toString)
+          HttpResponse(entity = "served " + req.uri.path)
+        }
+      }
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bind(handler), 3.seconds.dilated)
+      val socket = new Socket("127.0.0.1", binding.localAddress.getPort)
+      try {
+        socket.setSoTimeout(5000)
+        val badChunk = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n"
+        val pipelined = "GET /second HTTP/1.1\r\nHost: x\r\n\r\n"
+        socket.getOutputStream.write((badChunk + pipelined).getBytes("UTF8"))
+        socket.getOutputStream.flush()
+        // readAllBytes only returns once the server closed the connection, otherwise the read times out
+        val response = new String(socket.getInputStream.readAllBytes(), "UTF8")
+        response should not include "served"
+        served.isEmpty shouldBe true
+      } finally {
+        socket.close()
+        Await.result(binding.unbind(), 3.seconds.dilated)
+      }
+    }
+
     "properly complete a simple request/response cycle" in Utils.assertAllStagesStopped {
       new TestSetup {
         val (clientOut, clientIn) = openNewClientConnection()

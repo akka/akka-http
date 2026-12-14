@@ -240,20 +240,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message chunk with and without extension" in new Test {
         Seq(
           start +
-            """3
-            |abc
-            |10;some=stuff;bla
-            |0123456789ABCDEF
-            |""",
+            crlf("""3
+              |abc
+              |10;some=stuff;bla
+              |0123456789ABCDEF
+              |"""),
           "10;foo=",
-          """bar
+          crlf("""bar
             |0123456789ABCDEF
             |10
-            |0123456789""",
-          """ABCDEF
+            |0123456789"""),
+          crlf("""ABCDEF
             |0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(`application/pdf`, source(
               Chunk(ByteString("abc")),
               Chunk(ByteString("0123456789ABCDEF"), "some=stuff;bla"),
@@ -265,9 +265,9 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message end" in new Test {
         Seq(
           start,
-          """0
+          crlf("""0
             |
-            |""") should generalMultiParseTo(
+            |""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(`application/pdf`, source(LastChunk)))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
@@ -275,12 +275,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       "message end with extension, trailer and remaining content" in new Test {
         Seq(
           start,
-          """000;nice=true
-            |Foo: pip
+          "000;nice=true\r\n" +
+            crlf("""Foo: pip
             | apo
             |Bar: xyz
             |
-            |HT""") should generalMultiParseTo(
+            |HT""")) should generalMultiParseTo(
             Right(baseResponse.withEntity(Chunked(
               `application/pdf`,
               source(LastChunk("nice=true", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))),
@@ -326,7 +326,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       drip("a very long header value", "HTTP/1.1 200 OK\r\nX-Pad: " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxHeaderValueLength(16384))
       drip("a very long reason phrase", "HTTP/1.1 200 " + "a".repeat(12000) + "\r\nContent-Length: 0\r\n\r\n", _.withMaxResponseReasonLength(16384))
       drip("a chunk trailer of more than 64 KiB", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + (0 until 100).map(i => s"X-Pad-$i: " + "a".repeat(1000) + "\r\n").mkString + "\r\n", _.withMaxHeaderValueLength(8192).withMaxHeaderCount(128))
-      drip("a chunk size line of zeros", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(100000) + "\r\n\r\n", identity, 1500.millis)
+      drip("a chunk size line of zeros at the limit", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + "0".repeat(100000) + "\r\n\r\n", _.withMaxChunkExtLength(100001), 1500.millis)
+      drip("a chunk size line of whitespace at the limit", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0" + " ".repeat(100000) + "\r\n\r\n", _.withMaxChunkExtLength(100001), 1500.millis)
       drip("a chunk extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;" + "a".repeat(200) + "\r\n\r\n", identity)
     }
 
@@ -359,7 +360,74 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       allocated should be < 64L * 1024 * 1024
     }
 
+    "accept a chunk size line of exactly 256 characters in a chunked response" in new Test {
+      val result = collectBlocking(rawParse(GET, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "0".repeat(255) + "5\r\nhello\r\n0\r\n\r\n").mapAsync(1) {
+        case Right(response) => response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).fast.map(Right(_))
+        case Left(error)     => FastFuture.successful(Left(error))
+      })
+      result shouldEqual Seq(Right(ByteString("hello")))
+    }
+
+    "reject a chunked response with" should {
+      val responseStart = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/pdf\r\n\r\n"
+
+      Seq(
+        "a bare LF after the chunk size" -> ("5\nhello\r\n0\r\n\r\n", "Illegal chunk framing: bare LF after chunk size, CRLF required"),
+        "a bare LF after the chunk data" -> ("5\r\nhello\n0\r\n\r\n", "Illegal chunk termination: bare LF after chunk data, CRLF required"),
+        "a bare LF after the extensions" -> ("5;a=b\nhello\r\n0\r\n\r\n", "Illegal chunk framing: bare LF after chunk extensions, CRLF required"),
+        "a bare LF ending the trailer" -> ("0\r\n\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "a bare LF after a trailer field" -> ("0\r\nFoo: bar\n\r\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "a bare LF before a folded trailer line" -> ("0\r\nFoo: a\n b\r\n\r\n", "Illegal chunk framing: bare LF in chunk trailer, CRLF required"),
+        "whitespace between chunk size digits" -> ("1 0\r\n0123456789abcdef\r\n", "Illegal character '0' in chunk start"),
+        "an unterminated quoted extension" -> ("5;a=\"b\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
+        "an empty extension value" -> ("5;a=\r\nhello\r\n", "Illegal character '\\r' in chunk extension"),
+        "too many leading zeros in the chunk size" -> ("0".repeat(256) + "5\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters"),
+        "too much whitespace after the chunk size" -> ("5" + " ".repeat(256) + "\r\nhello\r\n0\r\n\r\n", "HTTP chunk size line exceeds the limit of 256 characters")).foreach {
+          case (name, (body, error)) =>
+            name in new Test {
+              Seq(responseStart, body) should generalRawMultiParseTo(
+                Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
+                Left(EntityStreamError(ErrorInfo(error))))
+            }
+            s"$name (byte by byte)" in new Test {
+              (responseStart +: body.map(_.toString)) should generalRawMultiParseTo(
+                Right(HttpResponse().withEntity(Chunked(`application/pdf`, source()))),
+                Left(EntityStreamError(ErrorInfo(error))))
+            }
+        }
+
+      Seq(
+        "a Content-Length with whitespace between digits" -> "4 2",
+        "an empty Content-Length" -> "",
+        "a signed Content-Length" -> "+5").foreach {
+          case (name, value) =>
+            name in new Test {
+              Seq(s"HTTP/1.1 200 OK\r\nContent-Length:$value\r\n\r\nhello") should
+                generalRawMultiParseTo(Left(MessageStartError(400: StatusCode, ErrorInfo("Illegal `Content-Length` header value"))))
+            }
+        }
+    }
+
     "reject a response with" should {
+      "a Content-Length header value exceeding max-header-value-length" in new Test {
+        val result = collectBlocking(rawParse(GET, "HTTP/1.1 200 OK\r\nContent-Length: " + "0".repeat(8193) + "\r\n\r\n"))
+        result shouldEqual Seq(Left(MessageStartError(
+          StatusCodes.RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 8192 characters"))))
+      }
+
+      "a Content-Length header value exceeding max-header-value-length delivered in small pieces" in new Test {
+        val input = ("HTTP/1.1 200 OK\r\nContent-Length: " + "0".repeat(8193) + "\r\n\r\n").grouped(100).toSeq
+        collectBlocking(rawParse(GET, input: _*)).head shouldEqual Left(MessageStartError(
+          StatusCodes.RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 8192 characters")))
+      }
+
+      "a Content-Length header value at max-header-value-length is accepted" in new Test {
+        val result = collectBlocking(rawParse(GET, "HTTP/1.1 200 OK\r\nContent-Length: " + "0".repeat(8191) + "5\r\n\r\nhello"))
+        result.map(_.isRight) shouldEqual Seq(true)
+      }
+
       "HTTP version 1.2" in new Test {
         Seq("HTTP/1.2 200 OK") should generalMultiParseTo(Left(MessageStartError(
           400: StatusCode, ErrorInfo("The server-side protocol or HTTP version is not supported", "start of response: [48 54 54 50 2F 31 2E 32 20 32 30 30 20 4F 4B     | HTTP/1.2 200 OK]"))))
@@ -455,6 +523,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           |Transfer-Encoding: fancy
           |
           |""" should parseToError(MessageStartError(BadRequest, ErrorInfo("Multiple Transfer-Encoding entries not supported")))
+      }
+
+      "a malformed Transfer-Encoding header is rejected instead of framing by Content-Length" should {
+        Seq("chunked,", ", chunked", "chunked,,", "chunked;q=1", "chunked ;x=y", "chunked chunked").foreach { value =>
+          s"[$value]" in new Test {
+            s"""HTTP/1.1 200 OK
+              |Transfer-Encoding: $value
+              |Content-Length: 5
+              |
+              |hello""" should parseToError(MessageStartError(BadRequest, ErrorInfo("Illegal Transfer-Encoding header")))
+          }
+        }
       }
 
       "transfer encoding chunked and a content length" in new Test {
@@ -589,7 +669,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         .fast.map(source(_: _*))
         .fast.recover { case _: NoSuchElementException => source() }
 
-    def prep(response: String) = response.stripMarginWithNewline(newLine)
+    def prep(response: String) = response.stripMargin.replaceAll("(?<!\r)\n", newLine)
+    def crlf(chunkFraming: String) = chunkFraming.stripMargin.replace("\n", "\r\n")
 
     def source[T](elems: T*): Source[T, NotUsed] = Source(elems.toList)
   }
