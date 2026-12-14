@@ -778,6 +778,32 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
         network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
       }
+      "cancel the request entity, fail the response entity and free the stream when the response data exceeds the stream-level window" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val response = user.expectResponse()
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(streamId, endStream = false, ByteString("abc"))
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the only stream is in use
+
+        // one byte more than the stream window allows, nothing reads the response entity
+        ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        ByteStringSinkProbe(response.entity.dataBytes).expectError()
+
+        // the stream slot is free, so the pending request is sent
+        val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+        frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+        frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
+      }
       "keep the stream slot of a fully received response entity until it is read when the request entity fails" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
       ) with NetProbes {
