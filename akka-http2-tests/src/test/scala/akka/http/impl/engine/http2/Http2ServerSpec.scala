@@ -1258,6 +1258,20 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           chunk
         }
 
+        /** Sends padding-only DATA frames of 256 bytes each. */
+        def sendPaddingFrames(streamId: Int, frames: Int): Unit =
+          (1 to frames).foreach(_ => network.sendPaddedDATA(streamId, ByteString.empty, 255))
+
+        /** Responds to the request so that the stream slot is free again. */
+        def answerRequest(streamId: Int): Unit = {
+          settle()
+          user.emitResponse(streamId, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(streamId)
+        }
+
+        /** Reads the WINDOW_UPDATE frames that the server has sent so far. */
+        def settle(): Unit = network.pollForWindowUpdates(100.millis.dilated)
+
         /** Sends `length` bytes in DATA frames and fails if the peer's real windows block the sender. */
         def sendWithinWindows(streamId: Int, length: Int, endStream: Boolean): Unit = {
           var sent = 0
@@ -1353,7 +1367,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
 
       def connectionWindowCoversThreshold(threshold: Int, connectionBufferSize: Int, length: Int, endStream: Boolean) =
-        s"let the peer send $length bytes with threshold $threshold and a connection buffer of $connectionBufferSize" inAssertAllStagesStopped new CollectingSetup(threshold) {
+        s"keep the connection window and the collected data within the buffer of $connectionBufferSize while the peer sends $length bytes with threshold $threshold" inAssertAllStagesStopped new CollectingSetup(threshold) {
           override def settings: ServerSettings = collectingSettingsWithBuffer(threshold, maxStreams = 1, connectionBufferSize)
 
           network.sendRequestHEADERS(1, request, endStream = false)
@@ -1398,6 +1412,159 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
       paddingIsCreditedInBatches(threshold = 100000, connectionBufferSize = 100000, streamBufferSize = 100000, paddingLength = 9, frames = 1000)
       paddingIsCreditedInBatches(threshold = 60000, connectionBufferSize = 100000, streamBufferSize = 100000, paddingLength = 255, frames = 250)
+
+      def fullBufferSettings(threshold: Int, maxStreams: Int, connectionBufferSize: Int, streamBufferSize: Int): ServerSettings =
+        collectingSettingsWithBuffer(threshold, maxStreams, connectionBufferSize)
+          .mapHttp2Settings(_.withIncomingStreamLevelBufferSize(streamBufferSize).withRequestEntityChunkSize(50000))
+
+      "grant the connection window up to the buffer when collecting starts" inAssertAllStagesStopped new CollectingSetup(140000) {
+        override def settings: ServerSettings = fullBufferSettings(140000, maxStreams = 1, connectionBufferSize = 150000, streamBufferSize = 150000)
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        eventually(Timeout(3.seconds.dilated)) {
+          settle()
+          network.remainingWindowForIncomingDataOnConnection shouldEqual 150000
+        }
+      }
+
+      "credit the connection window when padding takes it below half of the bytes that are still needed" inAssertAllStagesStopped new CollectingSetup(100000) {
+        override def settings: ServerSettings = fullBufferSettings(100000, maxStreams = 1, connectionBufferSize = 100000, streamBufferSize = 100000)
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 40000, endStream = false)
+        settle()
+        // 60000 bytes are still needed and the buffer has room for them, the data and the window stay below the buffer
+        sendPaddingFrames(1, 140)
+        settle()
+        network.remainingWindowForIncomingDataOnConnection should be >= 30000
+        network.remainingWindowForIncomingDataOnConnection + 40000 should be <= 100000
+
+        sendWithinWindows(1, 60000, endStream = false)
+        user.expectRequest()
+      }
+
+      "not credit more connection window than the buffer has room for when another stream holds unread data" inAssertAllStagesStopped new CollectingSetup(100000) {
+        override def settings: ServerSettings = fullBufferSettings(100000, maxStreams = 2, connectionBufferSize = 240000, streamBufferSize = 400000)
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 100000, endStream = false)
+        val dataIn = ByteStringSinkProbe()
+        user.expectRequest().entity.dataBytes.runWith(dataIn.sink)
+        dataIn.expectBytes(100000)
+        settle()
+        // stream 1 keeps at least 83616 bytes unread (the entity stream takes one frame ahead) and uses up the connection window
+        sendWithinWindows(1, 100000, endStream = false)
+        settle()
+        network.remainingWindowForIncomingDataOnConnection shouldEqual 40000
+
+        network.sendRequestHEADERS(3, request, endStream = false)
+        eventually(Timeout(3.seconds.dilated)) {
+          settle()
+          network.remainingWindowForIncomingDataOnConnection should be > 40000
+        }
+        network.remainingWindowForIncomingDataOnConnection should be <= 240000 - 83616
+      }
+
+      "keep crediting a collecting stream while another stream consumes the data that blocks it" inAssertAllStagesStopped new CollectingSetup(100000) {
+        override def settings: ServerSettings = fullBufferSettings(100000, maxStreams = 3, connectionBufferSize = 300000, streamBufferSize = 500000)
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 100000, endStream = false)
+        val dataIn = ByteStringSinkProbe()
+        user.expectRequest().entity.dataBytes.runWith(dataIn.sink)
+        dataIn.expectBytes(100000)
+        settle()
+        // stream 1 fills the buffer with data that is not read
+        sendWithinWindows(1, 200000, endStream = false)
+        dataIn.expectBytes(50000)
+        settle()
+        while (network.remainingWindowForIncomingData(1) > 0) sendChunkWithinWindows(1, Int.MaxValue, endStream = false)
+        settle()
+
+        // stream 3 can only be sent what fits into the buffer, reading stream 1 makes room for more
+        network.sendRequestHEADERS(3, request, endStream = false)
+        var sent = 0
+        while (sent < 100000) {
+          settle()
+          if (network.remainingWindowForIncomingData(3) == 0) {
+            dataIn.expectBytes(50000)
+            eventually(Timeout(3.seconds.dilated)) {
+              settle()
+              network.remainingWindowForIncomingData(3) should be > 0
+            }
+          }
+          sent += sendChunkWithinWindows(3, 100000 - sent, endStream = false)
+        }
+        user.expectRequest()
+      }
+
+      "credit the connection window back to the buffer when the stream is reset because of a window overflow" inAssertAllStagesStopped new CollectingSetup(100000) {
+        override def settings: ServerSettings = fullBufferSettings(100000, maxStreams = 1, connectionBufferSize = 120000, streamBufferSize = 150000)
+
+        network.sendRequestHEADERS(1, request, endStream = false)
+        sendWithinWindows(1, 70000, endStream = false)
+        network.sendFrame(WindowUpdateFrame(1, Int.MaxValue))
+        network.sendFrame(WindowUpdateFrame(1, Int.MaxValue))
+        network.collectFramesUntilRstStream().last shouldEqual RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR)
+        eventually(Timeout(3.seconds.dilated)) {
+          settle()
+          network.remainingWindowForIncomingDataOnConnection shouldEqual 120000
+        }
+      }
+
+      def noCreditForReleasedStream(name: String)(releaseStream: CollectingSetup => Unit) =
+        s"not credit the connection window for bytes that a stream that $name no longer needs" inAssertAllStagesStopped new CollectingSetup(100000) {
+          override def settings: ServerSettings = fullBufferSettings(100000, maxStreams = 1, connectionBufferSize = 150000, streamBufferSize = 150000)
+
+          network.sendRequestHEADERS(1, request, endStream = false)
+          sendWithinWindows(1, 40000, endStream = name == "ends")
+          releaseStream(this)
+          settle()
+          network.remainingWindowForIncomingDataOnConnection shouldEqual 110000
+
+          // the next stream needs 60000 more bytes and the window leaves 20000 more than that after the padding
+          network.sendRequestHEADERS(3, request, endStream = false)
+          sendWithinWindows(3, 40000, endStream = false)
+          sendPaddingFrames(3, 78)
+          settle()
+          network.remainingWindowForIncomingDataOnConnection shouldEqual 110000 - 40000 - 78 * 256
+        }
+
+      noCreditForReleasedStream("is reset") { setup =>
+        setup.network.sendRST_STREAM(1, ErrorCode.CANCEL)
+      }
+      noCreditForReleasedStream("ends") { setup =>
+        setup.user.expectRequest().entity shouldBe a[HttpEntity.Strict]
+        setup.answerRequest(1)
+      }
+      noCreditForReleasedStream("receives trailers") { setup =>
+        setup.network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
+        val dataIn = ByteStringSinkProbe()
+        setup.user.expectRequest().entity.dataBytes.runWith(dataIn.sink)
+        dataIn.expectBytes(40000)
+        dataIn.expectComplete()
+        setup.answerRequest(1)
+      }
+
+      def paddingStreamCredit(threshold: Int, frames: Int, expectedUpdates: Vector[Int]) =
+        s"credit the stream window for $frames padding-only frames of 256 bytes with threshold $threshold as ${expectedUpdates.size} updates" inAssertAllStagesStopped new CollectingSetup(threshold) {
+          override def settings: ServerSettings = fullBufferSettings(threshold, maxStreams = 1, connectionBufferSize = 16 * 1024 * 1024, streamBufferSize = 150000)
+
+          network.sendRequestHEADERS(1, request, endStream = false)
+          sendPaddingFrames(1, frames)
+          eventually(Timeout(3.seconds.dilated)) {
+            settle()
+            network.streamWindowUpdates.drop(if (threshold > Http2Protocol.InitialWindowSize) 1 else 0) shouldEqual expectedUpdates
+          }
+
+          sendWithinWindows(1, threshold, endStream = false)
+          user.expectRequest()
+        }
+
+      // no stream window headroom above the threshold, so that every frame is credited
+      paddingStreamCredit(threshold = 100000, frames = 20, expectedUpdates = Vector.fill(20)(256))
+      // 65535 - 60000 = 5535 bytes of headroom, so that the padding of 22 frames goes out in one update
+      paddingStreamCredit(threshold = 60000, frames = 44, expectedUpdates = Vector.fill(2)(22 * 256))
 
       "let interleaved streams reach the threshold when together they exceed the initial connection window" inAssertAllStagesStopped new CollectingSetup(60000) {
         override def settings: ServerSettings = collectingSettingsWithBuffer(60000, maxStreams = 2, connectionBufferSize = 120000)
