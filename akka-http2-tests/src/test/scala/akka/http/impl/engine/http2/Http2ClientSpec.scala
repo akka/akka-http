@@ -743,6 +743,62 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.cancel()
         network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
       }
+      "return credit for buffered response data when the entity is cancelled" inAssertAllStagesStopped new TestSetup with NetProbes {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        (0 until 5).foreach { i =>
+          val entityDataOut = TestPublisher.probe[ByteString]()
+          user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+          val streamId = network.expect[HeadersFrame]().streamId
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]()(system.classicSystem))
+          entityDataIn.ensureSubscription() // no demand, so the data stays buffered
+          network.sendDATAInFrames(streamId, 60000)
+          network.pollForWindowUpdates(100.millis) // the prefetched first chunk gets credited
+          entityDataIn.cancel()
+          val frames = network.collectFramesUntilRstStream()
+          frames.last should ===(RstStreamFrame(streamId, ErrorCode.CANCEL))
+          frames.collect { case w: WindowUpdateFrame if w.streamId == streamId => w } should be(empty) // the stream is closed
+          entityDataOut.expectCancellation()
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+        }
+      }
+      "free the stream for the next request when the entity is cancelled" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the only stream is in use
+
+        entityDataIn.cancel()
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+        network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
+      }
+      "keep the stream slot of a fully received response entity until it is read when the request entity fails" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val response = user.expectResponse()
+        network.sendDATA(streamId, endStream = true, ByteString("abc"))
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $streamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("request failed") with scala.util.control.NoStackTrace)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+        }
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the response entity is not read yet
+
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        entityDataIn.expectBytes(ByteString("abc"))
+        entityDataIn.expectComplete()
+        network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
+      }
       "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall" inAssertAllStagesStopped new WaitingForResponseData {
         (1 to 10).foreach { _ =>
           val bytesSent = network.sendWindowFullOfData(TheStreamId)
@@ -850,6 +906,108 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           network.expectBytes(header.payloadLength) shouldEqual pingData
           network.expectNoBytes(100.millis)
         }
+      }
+      "complete a fully received response entity when the request entity fails afterwards" inAssertAllStagesStopped new WaitingForRequestData {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val response = user.expectResponse()
+        network.sendDATAInFrames(TheStreamId, 59000)
+        network.sendDATA(TheStreamId, endStream = true, ByteString(new Array[Byte](1000)))
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $TheStreamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("request failed") with scala.util.control.NoStackTrace)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.INTERNAL_ERROR))
+        }
+
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        entityDataIn.expectBytes(60000).length should ===(60000)
+        entityDataIn.expectComplete()
+        network.pollForWindowUpdates(300.millis)
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+        network.streamWindowUpdates should be(empty) // the peer already ended the stream
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        network.sendFrame(PingFrame(ack = false, ByteString(1, 2, 3, 4, 5, 6, 7, 8)))
+        val frames = network.collectFramesUntil(_.isInstanceOf[PingFrame])
+        frames.init.foreach(_ shouldBe a[WindowUpdateFrame])
+        frames.collect { case w: WindowUpdateFrame if w.streamId == TheStreamId => w } should be(empty)
+      }
+      "return credit for a fully received response entity that is cancelled after the request entity failed" inAssertAllStagesStopped new WaitingForRequestData {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]()(system.classicSystem))
+        entityDataIn.ensureSubscription()
+        network.sendDATAInFrames(TheStreamId, 59000)
+        network.sendDATA(TheStreamId, endStream = true, ByteString(new Array[Byte](1000)))
+        network.pollForWindowUpdates(100.millis)
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $TheStreamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("request failed") with scala.util.control.NoStackTrace)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.INTERNAL_ERROR))
+        }
+
+        entityDataIn.cancel()
+        network.pollForWindowUpdates(300.millis)
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+        expectNoFramesExceptWindowUpdates() // the stream was reset already
+      }
+      "fail an incomplete response entity with a stream-level exception that carries the cause and return credit when the request entity fails" inAssertAllStagesStopped new WaitingForRequestData {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        network.sendDATAInFrames(TheStreamId, 60000)
+        val cause = new RuntimeException("request failed") with scala.util.control.NoStackTrace
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $TheStreamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(cause)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.INTERNAL_ERROR))
+        }
+
+        val failure = entityDataIn.expectError()
+        failure shouldBe a[Http2StreamHandling.OutgoingFailedException]
+        failure.getCause should ===(cause)
+        network.pollForWindowUpdates(300.millis)
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+      }
+      "fail a kept response entity, return its credit and free the stream when the peer resets the stream" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]()(system.classicSystem))
+        entityDataIn.ensureSubscription() // no demand, so the data stays buffered
+        network.sendDATAInFrames(streamId, 59000)
+        network.sendDATA(streamId, endStream = true, ByteString(new Array[Byte](1000)))
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $streamId\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("request failed") with scala.util.control.NoStackTrace)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+        }
+        user.emitRequest(Get("/"))
+        network.expectNoBytes(100.millis) // the stream slot is held by the kept entity
+
+        network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
+        entityDataIn.expectError() shouldBe a[PeerClosedStreamException]
+        val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame]) // the pending request is sent, so the slot is free
+        frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+        frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+      }
+      "cancel the request entity and send nothing after RST_STREAM if the response entity is cancelled" inAssertAllStagesStopped new WaitingForRequestData {
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(TheStreamId, endStream = false, ByteString("abc"))
+
+        entityDataIn.cancel()
+        network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+        entityDataOut.expectCancellation()
+        network.sendWINDOW_UPDATE(TheStreamId, 1000)
+        expectNoFramesExceptWindowUpdates()
       }
       "cancel the request entity and send nothing after RST_STREAM if the response has no body but a positive content-length" inAssertAllStagesStopped new WaitingForRequestData {
         network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5")))

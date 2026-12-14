@@ -147,3 +147,11 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 The server answers a rejected request with `400 Bad Request`, or `431 Request Header Fields Too Large` for a `Content-Length` value that is too long. When the problem is in a chunk, it fails the request entity stream. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
 
 There is no setting to turn the stricter parsing off. If you control the sending side, make it produce well-formed messages. If a client talks to a third-party server that sends such responses and you cannot change that server, put a proxy in between that normalizes the responses.
+
+## HTTP/2 incoming entity after a failure of the outgoing side
+
+When the outgoing side of an HTTP/2 stream fails after the incoming entity was completely received, the incoming entity now stays readable and completes. On the client this is the response entity, on the server the request entity. The buffered data is credited back to the connection as it is read. Before, such an entity never completed and kept its data counted against the connection window.
+
+If the incoming entity was not complete, it now fails with an exception whose cause is the failure of the outgoing side. Before, such an entity also never completed.
+
+A kept entity holds its stream slot until it is read or cancelled.

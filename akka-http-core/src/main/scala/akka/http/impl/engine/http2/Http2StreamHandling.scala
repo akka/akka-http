@@ -524,6 +524,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         outStream.cancelStream()
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = halfClosedLocal(buffer)
@@ -534,6 +535,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (extraInitialWindow.toLong + delta > Int.MaxValue) {
         shutdown()
         sendReset(buffer.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       } else copy(extraInitialWindow = extraInitialWindow + delta)
   }
@@ -661,9 +663,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       afterBufferEvent
     }
 
-    override def incomingStreamCancelled(): StreamState = {
-      buffer.discard()
-      afterBufferEvent
+    override def incomingStreamCancelled(): StreamState =
+      if (isServer) {
+        buffer.discard()
+        afterBufferEvent
+      } else cancelIncomingAndReset()
+
+    // The client stops the whole stream when its response entity is cancelled
+    protected def cancelIncomingAndReset(): StreamState = {
+      buffer.discardWithoutStreamCredit()
+      cancelOutgoing()
+      sendReset(buffer.streamId, ErrorCode.CANCEL)
+      Closed
     }
 
     override def shutdown(): Unit = {
@@ -684,6 +695,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
   case class Open(buffer: IncomingStreamBuffer, outStream: OutStream) extends ReceivingDataWithBuffer(HalfClosedRemoteSendingData(outStream)) with Sending {
     override def handleOutgoingEnded(): StreamState = halfClosedLocal(buffer)
+    override def handleOutgoingFailed(cause: Throwable): StreamState =
+      if (buffer.isEndStreamReceived) IncomingCompleteAfterReset(buffer) // the peer sent everything, keep the data for the entity
+      else {
+        buffer.fail(new Http2StreamHandling.OutgoingFailedException(cause))
+        creditConnectionWindow()
+        Closed
+      }
 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
       super.onRstStreamFrame(rstStreamFrame)
@@ -695,6 +713,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       else {
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        creditConnectionWindow()
         Closed
       }
   }
@@ -704,9 +723,24 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   case class HalfClosedLocal(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def incrementWindow(delta: Int): StreamState = this // no op, already finished sending
 
+    override def incomingStreamCancelled(): StreamState =
+      if (isServer) {
+        buffer.discard()
+        if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
+      } else cancelIncomingAndReset()
+  }
+
+  /**
+   * Our side of the stream failed and the stream was reset, but the peer already sent all of its data. The buffered
+   * data stays available to the entity until it is read or cancelled, then the stream is closed.
+   */
+  case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
+    override def incrementWindow(delta: Int): StreamState = this
+
+    // the stream was reset already
     override def incomingStreamCancelled(): StreamState = {
       buffer.discard()
-      if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
+      Closed
     }
   }
 
@@ -775,29 +809,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
+    private var streamCreditSuppressed = false
     private var outstandingStreamWindow: Int = initialStreamWindow // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
 
     def onPull(): Unit = incomingStreamPulled(streamId)
-    override def onDownstreamFinish(cause: Throwable): Unit =
-      if (isServer) {
-        debug(s"Incoming side of stream [$streamId]: discarding request data because downstream finished")
-        incomingStreamCancelled(streamId)
-      } else {
-        debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-        sendReset(streamId, ErrorCode.CANCEL)
-        // FIXME: go through state machine and don't manipulate vars directly here
-        streamStates.remove(streamId)
-        wasClosed = true
-        trailingHeaders = None
-        releaseBuffer()
-      }
+    override def onDownstreamFinish(cause: Throwable): Unit = {
+      debug(s"Incoming side of stream [$streamId]: ${if (isServer) "discarding request data" else "cancelling"} because downstream finished")
+      incomingStreamCancelled(streamId)
+    }
+
+    private def dropBuffer(): Unit = {
+      totalBufferedData -= buffer.length
+      buffer = ByteString.empty
+    }
 
     // gives back the connection window credit that the buffered data held
     private def releaseBuffer(): Unit =
       if (buffer.nonEmpty) {
-        totalBufferedData -= buffer.length
-        buffer = ByteString.empty
+        dropBuffer()
         updateWindows()
       }
 
@@ -813,6 +843,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       releaseBuffer()
     }
 
+    /** Like `discard` for a stream that is reset right away, so only the connection window is credited. */
+    def discardWithoutStreamCredit(): Unit = {
+      streamCreditSuppressed = true
+      discard()
+    }
+
     /** True after DATA did not add up to the declared content-length, the entity stream has been failed then. */
     def contentLengthMismatch: Boolean = _contentLengthMismatch
 
@@ -825,6 +861,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         outstandingStreamWindow -= data.sizeInWindow
         if (outstandingStreamWindow < 0) {
+          totalBufferedData -= data.payload.length // not buffered
           shutdown()
           sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
@@ -908,7 +945,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val connectionLevel = flowConnectionLevel max collectingCredit()
 
       sendConnectionCredit(connectionLevel)
-      if (streamLevel > 0 && !wasClosed /* No reason to update window on closed streams */ ) {
+      if (streamLevel > 0 && !wasClosed && !streamCreditSuppressed /* No reason to update window on closed streams */ ) {
         multiplexer.pushControlFrame(WindowUpdateFrame(streamId, streamLevel))
         outstandingStreamWindow += streamLevel
       }
@@ -919,8 +956,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           s"remaining connection window space now $outstandingConnectionLevelWindow, total buffered: $totalBufferedData")
     }
 
-    def shutdown(): Unit =
-      if (!outlet.isClosed) outlet.fail(streamShutdownCause)
+    /** True once the peer finished the stream, buffered data may still be waiting to be read. */
+    def isEndStreamReceived: Boolean = wasClosed
+
+    /** Fails the entity and drops the buffered data without crediting it, the caller credits the connection window. */
+    def fail(cause: Throwable): Unit = {
+      dropBuffer()
+      if (!outlet.isClosed) outlet.fail(cause)
+    }
+
+    def shutdown(): Unit = fail(streamShutdownCause)
   }
 
   trait OutStream {
@@ -1107,4 +1152,8 @@ private[http2] object Http2StreamHandling {
   /** The server reset the stream of a request before the response headers. Carries the correlation attributes of that request. */
   final class RequestStreamResetException(streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _])
     extends PeerClosedStreamException(streamId, errorCode)
+
+  /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */
+  final class OutgoingFailedException(cause: Throwable)
+    extends IllegalStateException("The HTTP/2 stream was closed because its other direction failed before the incoming data was complete", cause) with NoStackTrace
 }
