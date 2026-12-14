@@ -395,10 +395,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       initialData:           ByteString,
       correlationAttributes: Map[AttributeKey[_], _],
       nextStateStream:       IncomingStreamBuffer => StreamState,
-      declaredLength:        Long): StreamState = {
+      declaredLength:        Long,
+      initialPadding:        Int                                 = 0): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
       val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength)
-      if (initialData.nonEmpty) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData)) // fabricate frame
+      // fabricate a frame, its padding is the peer window use that was not credited yet, so that the buffer credits it
+      if (initialData.nonEmpty || initialPadding > 0) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData, initialPadding))
       dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
       nextStateStream(buffer)
     }
@@ -430,7 +432,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     correlationAttributes: Map[AttributeKey[_], _],
     collectedData:         ByteString,
     extraInitialWindow:    Int,
-    declaredLength:        Long) extends ReceivingData {
+    declaredLength:        Long,
+    uncreditedPadding:     Int                     = 0) extends ReceivingData {
+
+    // The peer stream window while collecting, the collected data is not credited before dispatch.
+    private def collectingWindow: Int = Http2Protocol.InitialWindowSize
+    // The peer keeps window - data - uncreditedPadding. Holding back at most window - threshold leaves the threshold - data bytes still needed.
+    private def maxUncreditedPadding: Int = math.max(0, math.min(collectingWindow / 2, collectingWindow - settings.minCollectStrictEntitySize))
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
@@ -443,18 +451,20 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         dispatchSubstream(headers, Left(newData), correlationAttributes)
         HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
       } else {
-        // the peer's stream window only holds the collected data, so the padding is credited right away
-        if (dataFrame.padding > 0) multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, dataFrame.padding))
+        val padding = uncreditedPadding + dataFrame.padding
         if (newData.length >= settings.minCollectStrictEntitySize)
-          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
-        else
-          copy(collectedData = newData)
+          dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, padding)
+        else if (padding > maxUncreditedPadding) {
+          multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, padding))
+          copy(collectedData = newData, uncreditedPadding = 0)
+        } else
+          copy(collectedData = newData, uncreditedPadding = padding)
       }
     }
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
       // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
-      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength)
+      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, uncreditedPadding)
         .handle(parsedHeadersFrame)
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
