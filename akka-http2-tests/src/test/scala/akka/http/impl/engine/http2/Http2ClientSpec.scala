@@ -1303,6 +1303,11 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         completeStream(3)
         network.expect[HeadersFrame]().streamId shouldBe (201)
       }
+      "not limit the streams when the server announces SETTINGS_MAX_CONCURRENT_STREAMS of 2^32-1" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 0xFFFFFFFF))))
+        network.expectSettingsAck()
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
       "not limit the streams when the first SETTINGS of the server has no SETTINGS_MAX_CONCURRENT_STREAMS" inAssertAllStagesStopped new BeforeServerSettingsSetup {
         network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 65535))))
         network.expectSettingsAck()
@@ -1349,6 +1354,21 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
         network.expectNoBytes(100.millis)
 
+        entity.cancel()
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+        expectGracefulCompletion()
+      }
+      "complete the terminating connection when the caller cancels the entity of the last stream with eager network demand" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
+        expectPingRoundTrip(network)
+
+        network.toNet.request(50)
         entity.cancel()
         network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
         expectGracefulCompletion()

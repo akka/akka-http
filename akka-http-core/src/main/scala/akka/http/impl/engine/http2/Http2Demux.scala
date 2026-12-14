@@ -420,7 +420,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
             case SettingsFrame(settings) =>
               if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
 
-              if (!remoteSettingsReceived) {
+              if (!isServer && !remoteSettingsReceived) {
                 remoteSettingsReceived = true
                 // Without the setting in the first SETTINGS frame the server announced no limit (RFC 9113 section 6.5.2)
                 if (!settings.exists(_.identifier == SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS)) {
@@ -616,7 +616,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, value) =>
             multiplexer.updateMaxFrameSize(value)
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
-            setMaxConcurrentStreams(value)
+            // values from 2^31 to 2^32-1 are negative as Int and mean practically unlimited
+            setMaxConcurrentStreams(if (value < 0) Int.MaxValue else value)
             // once maxConcurrentStreams is updated, see if we can pull again
             tryPullSubStreams()
           case Setting(id, value) =>

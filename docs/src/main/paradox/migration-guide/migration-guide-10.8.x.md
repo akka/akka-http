@@ -184,3 +184,4 @@ Further requests wait until a stream completes or the first SETTINGS frame arriv
 If the first SETTINGS frame has `SETTINGS_MAX_CONCURRENT_STREAMS`, the value of the server replaces the limit, whether it is higher or lower than 100.
 If the frame does not have the setting, the server announced no limit, and the client opens as many streams as the caller offers requests.
 A later SETTINGS frame without the setting keeps the limit that is in place.
+A `SETTINGS_MAX_CONCURRENT_STREAMS` value of 2^31 or more, for example 2^32-1, also means no limit.
