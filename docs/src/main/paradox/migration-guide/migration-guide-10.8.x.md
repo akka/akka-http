@@ -67,10 +67,10 @@ exceeded.
   the response, discards the rest of the request data, and then resets the stream with `RST_STREAM` (`NO_ERROR`).
   Requests rejected with `400`, `414` or `431` whose body has not been fully received are reset with
   `RST_STREAM` (`NO_ERROR`) after the response in the same way.
-* The same applies when a route completes its response without reading or cancelling the request entity, and when the
-  server answers `500 Internal Server Error` because the handler failed. Once the response is complete and the
-  request entity has not been fully received, the server resets the stream with `RST_STREAM` (`NO_ERROR`) and
-  releases the buffered request data. A request entity that is still being read then fails with an exception.
+* When a route completes its response before the request entity was fully received, without cancelling the entity, the
+  server drops the request data that it still holds and frees the stream. It does not reset the stream. The client
+  may keep sending the rest of the request, which the server discards. A request entity that the route still reads
+  after the response was completed fails with an exception.
 
 ## HTTP/2 header validation
 
