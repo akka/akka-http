@@ -244,32 +244,18 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false, sizeLineLength = 0)
 
   // Progress of the current parseChunkSize call. Fields instead of local vars, so no reference cells are allocated per read.
-  private[this] var awaitingChunkData = false
   private[this] var sizeCursor = 0
   private[this] var sizeValue = 0L
   private[this] var sizeWsp = false
 
   // `sizeSoFar`, `sizeStarted`, `sizeAfterWsp` and `sizeLineLength` carry the chunk size line parsed on earlier reads, so each read continues where the last stopped.
   private def parseChunkSize(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, sizeSoFar: Long, sizeStarted: Boolean, sizeAfterWsp: Boolean, sizeLineLength: Int): StateResult = {
-    awaitingChunkData = false
     sizeCursor = offset
     sizeValue = sizeSoFar
     sizeWsp = sizeAfterWsp
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
-      if (chunkSize > 0) {
-        val chunkBodyEnd = cursor + chunkSize
-        def result(terminatorLen: Int) = {
-          awaitingChunkData = false
-          emit(EntityChunk(HttpEntity.Chunk(input.slice(cursor, chunkBodyEnd).compact, extension)))
-          Trampoline(_ => parseChunk(input, chunkBodyEnd + terminatorLen, isLastMessage, totalBytesRead + chunkSize))
-        }
-        awaitingChunkData = true
-        byteChar(input, chunkBodyEnd) match {
-          case '\r' if byteChar(input, chunkBodyEnd + 1) == '\n' => result(2)
-          case '\n' => failEntityStream("Illegal chunk termination: bare LF after chunk data, CRLF required")
-          case x => failEntityStream("Illegal chunk termination")
-        }
-      } else parseChunkTrailer(input, isLastMessage, extension, cursor)
+      if (chunkSize > 0) parseChunkData(input, isLastMessage, totalBytesRead, chunkSize, extension, cursor)
+      else parseChunkTrailer(input, isLastMessage, extension, cursor)
 
     // Validates RFC 9112 chunk-ext: *( BWS ";" BWS token [ BWS "=" BWS ( token / quoted-string ) ] )
     @tailrec def parseChunkExtensions(chunkSize: Int, cursor: Int, startIx: Int, state: Int): StateResult =
@@ -325,8 +311,27 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     try parseSize(offset, sizeSoFar, sizeAfterWsp)
     catch {
       case NotEnoughDataException =>
-        if (awaitingChunkData) continueUncompacted(input, offset)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeSoFar, sizeStarted, sizeAfterWsp, sizeLineLength))
-        else continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor), sizeWsp, sizeLineLength + sizeCursor - offset))
+        continue(input, sizeCursor)(parseChunkSize(_, _, isLastMessage, totalBytesRead, sizeValue, started(sizeCursor), sizeWsp, sizeLineLength + sizeCursor - offset))
+    }
+  }
+
+  // Waits for the chunk data and its terminator. The size line and extensions are parsed only once, each read just checks the chunk end.
+  private def parseChunkData(input: ByteString, isLastMessage: Boolean, totalBytesRead: Long, chunkSize: Int, extension: String, cursor: Int): StateResult = {
+    val chunkBodyEnd = cursor + chunkSize
+    def awaitMore() =
+      continueUncompacted(input, cursor)(parseChunkData(_, isLastMessage, totalBytesRead, chunkSize, extension, _))
+    def result(terminatorLen: Int) = {
+      emit(EntityChunk(HttpEntity.Chunk(input.slice(cursor, chunkBodyEnd).compact, extension)))
+      Trampoline(_ => parseChunk(input, chunkBodyEnd + terminatorLen, isLastMessage, totalBytesRead + chunkSize))
+    }
+    if (input.length <= chunkBodyEnd) awaitMore()
+    else byteChar(input, chunkBodyEnd) match {
+      case '\r' =>
+        if (input.length <= chunkBodyEnd + 1) awaitMore()
+        else if (byteChar(input, chunkBodyEnd + 1) == '\n') result(2)
+        else failEntityStream("Illegal chunk termination")
+      case '\n' => failEntityStream("Illegal chunk termination: bare LF after chunk data, CRLF required")
+      case _    => failEntityStream("Illegal chunk termination")
     }
   }
 
@@ -389,8 +394,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     continueWith(input, offset, compactRest = true)(next)
 
   // Used while waiting for chunk data: copying the rest on every arrival would cost time
-  // proportional to the chunk size. Each read still parses the size line and extensions again
-  // and checks the chunk end.
+  // proportional to the chunk size.
   protected final def continueUncompacted(input: ByteString, offset: Int)(next: (ByteString, Int) => StateResult): StateResult =
     continueWith(input, offset, compactRest = false)(next)
 
