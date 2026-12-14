@@ -318,6 +318,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   // Waits for the chunk data and its terminator. The size line and extensions are parsed only once, each read just checks the chunk end.
   private def parseChunkData(input: ByteString, isLastMessage: Boolean, totalBytesRead: Long, chunkSize: Int, extension: String, cursor: Int): StateResult = {
     val chunkBodyEnd = cursor + chunkSize
+    // Later reads call parseChunkData without a NotEnoughDataException catch, so its length checks must stay.
     def awaitMore() =
       continueUncompacted(input, cursor)(parseChunkData(_, isLastMessage, totalBytesRead, chunkSize, extension, _))
     def result(terminatorLen: Int) = {
