@@ -544,12 +544,19 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))
+          // unread data that the discard gives back credit for, so the credit shows that the cancel was processed
+          network.sendDATAInFrames(TheStreamId, 40000)
           entityDataIn.cancel()
-          val streamWindowBefore = network.remainingWindowForIncomingData(TheStreamId)
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          }
+          val streamUpdatesBefore = network.streamWindowUpdates.size
           network.sendDATAInFrames(TheStreamId, 60000)
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
-          network.remainingWindowForIncomingData(TheStreamId) should ===(streamWindowBefore - 60000)
+          network.streamWindowUpdates.size should ===(streamUpdatesBefore)
+          network.remainingStreamWindowForIncomingData(TheStreamId) should ===(Http2Protocol.InitialWindowSize - 60000)
         }
         "ignore trailing HEADERS that arrive after RST_STREAM was sent" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
