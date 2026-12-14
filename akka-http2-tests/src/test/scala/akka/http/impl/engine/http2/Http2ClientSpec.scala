@@ -1191,6 +1191,20 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         }
       }
 
+      "keep receiving the response entity when the request entity completes first" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendFrame(HeadersFrame(streamId = 1, endStream = false, endHeaders = true, HPackSpecExamples.C61FirstResponseWithHuffman, None))
+        val response = user.expectResponse()
+        val entityProbe = ByteStringSinkProbe(response.entity.dataBytes)
+
+        requestStream.sendComplete()
+        network.expectDATA(streamId, endStream = true, ByteString.empty)
+        network.sendDATA(streamId, endStream = false, ByteString("abc"))
+        entityProbe.expectBytes(ByteString("abc"))
+        network.sendDATA(streamId, endStream = true, ByteString("def"))
+        entityProbe.expectBytes(ByteString("def"))
+        entityProbe.expectComplete()
+      }
+
       "treat request entity failing with PeerClosedStreamException(NO_ERROR) as a graceful cancellation" in new StreamingRequestSent {
         requestStream.sendNext(ByteString("abc"))
         network.expectDATA(streamId, false, ByteString("abc"))

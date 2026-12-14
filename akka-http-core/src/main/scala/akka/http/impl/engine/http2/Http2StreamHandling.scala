@@ -176,19 +176,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       try updateStateAndReturn(streamId, _.pullNextFrame(maxSize), "pullNextFrame")
       finally pullingFrame = false
 
-    // the reset has to be sent after the frame that was just pulled
-    if (resetAfterFrame eq null) result
+    // control frames are sent after the frame that was just pulled, the multiplexer must not be re-entered
+    if (controlFramesAfterPull.isEmpty) result
     else {
-      val reset = resetAfterFrame
-      resetAfterFrame = null
+      val controlFrames = controlFramesAfterPull.reverse
+      controlFramesAfterPull = Nil
       result match {
-        case PullFrameResult.SendFrame(frame, _)                  => PullFrameResult.SendFrameAndControlFrames(frame, reset :: Nil)
-        case PullFrameResult.SendFrameAndControlFrames(frame, cs) => PullFrameResult.SendFrameAndControlFrames(frame, cs :+ reset)
+        // the stream has ended whenever control frames are emitted here, so `hasMore` does not matter
+        case PullFrameResult.SendFrame(frame, _)                  => PullFrameResult.SendFrameAndControlFrames(frame, controlFrames)
+        case PullFrameResult.SendFrameAndControlFrames(frame, cs) => PullFrameResult.SendFrameAndControlFrames(frame, cs ::: controlFrames)
       }
     }
   }
   private var pullingFrame = false
-  private var resetAfterFrame: FrameEvent = null
+  private var controlFramesAfterPull: List[FrameEvent] = Nil // reversed
+
+  // The multiplexer calls `pullNextFrame` and may not be re-entered from it, so control frames wait until the pull returns.
+  private def pushControlFrame(frame: FrameEvent): Unit =
+    if (pullingFrame) controlFramesAfterPull ::= frame
+    else multiplexer.pushControlFrame(frame)
 
   /** Entry-point to handle cancellation of the incoming stream by the user through the state machine */
   def incomingStreamCancelled(streamId: Int): Unit =
@@ -196,11 +202,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   // Asks the peer to stop sending the rest of a request after the response was completed (RFC 9113, section 8.1)
   private def resetWithNoError(streamId: Int): StreamState = {
-    val reset = RstStreamFrame(streamId, ErrorCode.NO_ERROR)
-    if (pullingFrame) {
-      rememberReset(streamId)
-      resetAfterFrame = reset
-    } else sendReset(streamId, ErrorCode.NO_ERROR)
+    sendReset(streamId, ErrorCode.NO_ERROR)
     Closed
   }
 
@@ -226,16 +228,45 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   private def sendReset(streamId: Int, errorCode: ErrorCode): Unit = {
     rememberReset(streamId)
-    multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+    pushControlFrame(RstStreamFrame(streamId, errorCode))
   }
 
-  private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState = {
-    // a server that completed its response does not keep a request body that is still being sent
-    if (isServer && !buffer.isDiscarding && !buffer.isReceived) buffer.abandon()
-    if (!buffer.isDiscarding) HalfClosedLocal(buffer)
-    else if (buffer.isDone) Closed
-    else resetWithNoError(buffer.streamId)
+  private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
+    if (buffer.isDiscarding) {
+      if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
+    } else if (isServer && !buffer.isEndStreamReceived) abandonRequest(buffer)
+    else HalfClosedLocal(buffer)
+
+  // The response is done before the request was received: drop the buffered data, free the stream and keep crediting
+  // the rest of the request, which the peer may still send.
+  private def abandonRequest(buffer: IncomingStreamBuffer): StreamState = {
+    buffer.abandon()
+    if (discardedStreams.size >= MaxDiscardedStreams) {
+      val (oldest, _) = discardedStreams.head
+      discardedStreams.remove(oldest)
+      sendReset(oldest, ErrorCode.NO_ERROR)
+    }
+    discardedStreams.put(buffer.streamId, buffer.remainingStreamWindow)
+    Closed
   }
+
+  // Streams that were closed locally while the peer may still send DATA, with the stream window the peer has left.
+  private val MaxDiscardedStreams = 1000
+  private val discardedStreams = new mutable.LinkedHashMap[Int, Int]
+
+  private def creditDiscardedStream(data: DataFrame): Unit =
+    discardedStreams.get(data.streamId).foreach { window =>
+      val remaining = window - data.sizeInWindow
+      if (remaining < 0) {
+        discardedStreams.remove(data.streamId)
+        sendReset(data.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+      } else if (data.endStream) discardedStreams.remove(data.streamId)
+      else {
+        val increment = flowController.onStreamDataDispatched(outstandingConnectionLevelWindow, totalBufferedData, remaining, 0).streamLevel
+        if (increment > 0) pushControlFrame(WindowUpdateFrame(data.streamId, increment))
+        discardedStreams.update(data.streamId, remaining + increment)
+      }
+    }
 
   // Tops the connection window up to the free buffer space once it is below half of the bytes that collecting streams
   // still need. Padding lowers the window but not the need, so waiting for half avoids one update per padded frame.
@@ -252,7 +283,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   private def sendConnectionCredit(windowSizeIncrement: Int): Unit =
     if (windowSizeIncrement > 0) {
-      multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, windowSizeIncrement))
+      pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, windowSizeIncrement))
       outstandingConnectionLevelWindow += windowSizeIncrement
     }
 
@@ -404,7 +435,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           } else if (settings.minCollectStrictEntitySize > 0) {
             // the peer must be able to send the whole threshold, or the request would never be dispatched
             if (collectingStreamWindow > Http2Protocol.InitialWindowSize)
-              multiplexer.pushControlFrame(WindowUpdateFrame(streamId, collectingStreamWindow - Http2Protocol.InitialWindowSize))
+              pushControlFrame(WindowUpdateFrame(streamId, collectingStreamWindow - Http2Protocol.InitialWindowSize))
             collectingNeeded += settings.minCollectStrictEntitySize
             sendConnectionCredit(collectingCredit())
             CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
@@ -492,7 +523,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (newData.length >= settings.minCollectStrictEntitySize)
           dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, padding)
         else if (padding > maxUncreditedPadding) {
-          multiplexer.pushControlFrame(WindowUpdateFrame(dataFrame.streamId, padding))
+          pushControlFrame(WindowUpdateFrame(dataFrame.streamId, padding))
           copy(collectedData = newData, uncreditedPadding = 0)
         } else
           copy(collectedData = newData, uncreditedPadding = padding)
@@ -790,14 +821,24 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def handle(event: StreamFrameEvent): StreamState = event match {
       // https://http2.github.io/http2-spec/#StreamStates
       // Endpoints MUST ignore WINDOW_UPDATE or RST_STREAM frames received in this state,
-      case _: RstStreamFrame | _: WindowUpdateFrame => this
+      case _: WindowUpdateFrame => this
+      case r: RstStreamFrame =>
+        discardedStreams.remove(r.streamId)
+        this
       case d: DataFrame =>
         // Flow-controlled frames received after sending RST_STREAM are counted toward the connection window, see
         // https://httpwg.org/specs/rfc7540.html#StreamStates
         outstandingConnectionLevelWindow -= d.sizeInWindow
         if (outstandingConnectionLevelWindow < 0)
           pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
-        else creditConnectionWindow()
+        else {
+          creditConnectionWindow()
+          creditDiscardedStream(d)
+        }
+        this
+      // trailers that the peer sends for a stream that was closed locally
+      case h: ParsedHeadersFrame if discardedStreams.contains(h.streamId) =>
+        if (h.endStream) discardedStreams.remove(h.streamId) else receivedUnexpectedFrame(event)
         this
       case _ if wasReset(event.streamId) => this
       case _ =>
@@ -838,8 +879,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var discarding = false
     def isDiscarding: Boolean = discarding
     def isDone: Boolean = if (discarding) wasClosed else outlet.isClosed
-    /** True once the peer sent END_STREAM */
-    def isReceived: Boolean = wasClosed
 
     /** Drops buffered data and ignores the rest of the request, giving back the connection window credit */
     def discard(): Unit = {
@@ -859,6 +898,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (!outlet.isClosed) outlet.fail(Http2StreamHandling.RequestEntityAbandonedException)
       discard()
     }
+
+    /** The window that the peer has left for DATA on this stream */
+    def remainingStreamWindow: Int = outstandingStreamWindow
 
     /** True after DATA did not add up to the declared content-length, the entity stream has been failed then. */
     def contentLengthMismatch: Boolean = _contentLengthMismatch
@@ -957,7 +999,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
       sendConnectionCredit(connectionLevel)
       if (streamLevel > 0 && !wasClosed && !streamCreditSuppressed /* No reason to update window on closed streams */ ) {
-        multiplexer.pushControlFrame(WindowUpdateFrame(streamId, streamLevel))
+        pushControlFrame(WindowUpdateFrame(streamId, streamLevel))
         outstandingStreamWindow += streamLevel
       }
 
