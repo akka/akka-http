@@ -1286,16 +1286,16 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           user.expectResponse()
         }
       }
-      "assume 100 concurrent streams until the SETTINGS of the server arrive" in new BeforeServerSettingsSetup {
+      "assume 100 concurrent streams until the SETTINGS of the server arrive" inAssertAllStagesStopped new BeforeServerSettingsSetup {
         completeStream(1)
         network.expect[HeadersFrame]().streamId shouldBe (201)
       }
-      "replace the assumed limit with a higher SETTINGS_MAX_CONCURRENT_STREAMS of the server" in new BeforeServerSettingsSetup {
+      "replace the assumed limit with a higher SETTINGS_MAX_CONCURRENT_STREAMS of the server" inAssertAllStagesStopped new BeforeServerSettingsSetup {
         network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 200))))
         network.expectSettingsAck()
         network.expect[HeadersFrame]().streamId shouldBe (201)
       }
-      "replace the assumed limit with a lower SETTINGS_MAX_CONCURRENT_STREAMS of the server" in new BeforeServerSettingsSetup {
+      "replace the assumed limit with a lower SETTINGS_MAX_CONCURRENT_STREAMS of the server" inAssertAllStagesStopped new BeforeServerSettingsSetup {
         network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 99))))
         network.expectSettingsAck()
         completeStream(1)
@@ -1303,7 +1303,57 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         completeStream(3)
         network.expect[HeadersFrame]().streamId shouldBe (201)
       }
-      "refuse the opened streams and not hang the request waiting for capacity when the server sends GOAWAY" in new BeforeServerSettingsSetup {
+      "not limit the streams when the first SETTINGS of the server has no SETTINGS_MAX_CONCURRENT_STREAMS" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 65535))))
+        network.expectSettingsAck()
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "not limit the streams when the first SETTINGS of the server is empty" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq.empty))
+        network.expectSettingsAck()
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "keep an announced limit when a later SETTINGS of the server has no SETTINGS_MAX_CONCURRENT_STREAMS" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 100))))
+        network.expectSettingsAck()
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 65535))))
+        network.expectSettingsAck()
+        network.expectNoBytes(100.millis)
+        completeStream(1)
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "keep an announced limit when a later SETTINGS of the server is empty" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendFrame(SettingsFrame(immutable.Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 100))))
+        network.expectSettingsAck()
+        network.sendFrame(SettingsFrame(immutable.Seq.empty))
+        network.expectSettingsAck()
+        network.expectNoBytes(100.millis)
+      }
+      "send the waiting request when the caller cancels the entity of a response" inAssertAllStagesStopped new BeforeServerSettingsSetup {
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+        network.expectNoBytes(100.millis)
+
+        entity.cancel()
+        network.expectRST_STREAM(1, ErrorCode.CANCEL)
+        network.expect[HeadersFrame]().streamId shouldBe (201)
+      }
+      "complete the terminating connection when the caller cancels the entity of the last stream" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
+        network.expectNoBytes(100.millis)
+
+        entity.cancel()
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+        expectGracefulCompletion()
+      }
+      "refuse the opened streams and not hang the request waiting for capacity when the server sends GOAWAY" inAssertAllStagesStopped new BeforeServerSettingsSetup {
         network.sendFrame(GoAwayFrame(1, ErrorCode.NO_ERROR))
         network.expectNoBytes(100.millis)
         completeStream(1)
@@ -1861,7 +1911,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
   }
 
   implicit class InWithStoppedStages(name: String) {
-    def inAssertAllStagesStopped(runTest: => TestSetup) =
+    def inAssertAllStagesStopped(runTest: => TestSetupWithoutHandshake with NetProbes) =
       name in StreamTestKit.assertAllStagesStopped {
         val setup = runTest
 

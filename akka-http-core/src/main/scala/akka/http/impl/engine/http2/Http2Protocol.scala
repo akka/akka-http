@@ -20,9 +20,9 @@ private[http] object Http2Protocol {
   // constants defined in the spec
 
   /**
-   * The number of concurrent streams the client assumes until it receives SETTINGS_MAX_CONCURRENT_STREAMS from
-   * the server. Initially, there is no limit (RFC 9113 section 6.5.2), but servers are recommended to allow
-   * at least 100 concurrent streams.
+   * The number of concurrent streams the client assumes until it receives the first SETTINGS frame of the server.
+   * Initially, there is no limit (RFC 9113 section 6.5.2), but servers are recommended to allow at least 100
+   * concurrent streams. A SETTINGS frame without SETTINGS_MAX_CONCURRENT_STREAMS announces no limit.
    */
   final val AssumedMaxConcurrentStreams = 100
 

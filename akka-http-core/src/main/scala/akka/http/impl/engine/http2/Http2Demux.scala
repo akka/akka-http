@@ -253,6 +253,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       // Set when the CLIENT receives a GOAWAY from the server (as opposed to the server sending one).
       // In this case we do not need to flush pending outgoing data before closing.
       private var clientReceivedGoAway: Boolean = false
+      private var remoteSettingsReceived: Boolean = false
       private val terminateCallback = getAsyncCallback[FiniteDuration](triggerTermination)
       override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
         terminateCallback.invoke(deadline)
@@ -419,6 +420,14 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
             case SettingsFrame(settings) =>
               if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
 
+              if (!remoteSettingsReceived) {
+                remoteSettingsReceived = true
+                // Without the setting in the first SETTINGS frame the server announced no limit (RFC 9113 section 6.5.2)
+                if (!settings.exists(_.identifier == SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS)) {
+                  setMaxConcurrentStreams(Int.MaxValue)
+                  tryPullSubStreams()
+                }
+              }
               val settingsAppliedOk = applyRemoteSettings(settings)
               if (settingsAppliedOk) {
                 multiplexer.pushControlFrame(SettingsAckFrame(settings))

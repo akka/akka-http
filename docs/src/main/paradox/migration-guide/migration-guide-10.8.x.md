@@ -175,7 +175,12 @@ The client also no longer answers a RST_STREAM frame from the server with a RST_
 
 ## HTTP/2 client concurrent streams before the server settings
 
-The HTTP/2 client now opens at most 100 concurrent streams until the SETTINGS frame of the server with `SETTINGS_MAX_CONCURRENT_STREAMS` arrives (RFC 9113 section 6.5.2).
+The HTTP/2 client now opens at most 100 concurrent streams until it receives the first SETTINGS frame of the server.
 Before, the client opened as many streams as the caller offered requests.
-Further requests wait until a stream completes or the SETTINGS frame allows more streams.
-The limit of the server replaces the assumed limit, whether it is higher or lower than 100.
+RFC 9113 section 6.5.2 sets no initial limit, but recommends that servers allow at least 100 concurrent streams.
+The limit of 100 applies only until the first SETTINGS frame and cannot be configured.
+Further requests wait until a stream completes or the first SETTINGS frame arrives.
+
+If the first SETTINGS frame has `SETTINGS_MAX_CONCURRENT_STREAMS`, the value of the server replaces the limit, whether it is higher or lower than 100.
+If the frame does not have the setting, the server announced no limit, and the client opens as many streams as the caller offers requests.
+A later SETTINGS frame without the setting keeps the limit that is in place.
