@@ -1001,7 +1001,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           totalBufferedData -= data.payload.length // not buffered
           fail(Http2StreamHandling.FlowControlViolatedException)
           trailingHeaders = None
-          wasClosed = true
           _flowControlViolated = true
           sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
