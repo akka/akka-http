@@ -526,18 +526,37 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.statusOf(frames) should ===(Some("200"))
           frames.last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
         }
-        "not give the peer stream-level credit for request data that is discarded" inAssertAllStagesStopped new WaitingForRequestData {
+        "discard padded request data that arrives after the entity was cancelled and return its credit" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
             super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
 
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))
           entityDataIn.cancel()
-          val streamWindowBefore = network.remainingWindowForIncomingData(TheStreamId)
+          (1 to 250).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize - 6 - 250 * 256
+        }
+        "not give the peer stream-level credit for request data that is discarded" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          // unread data that the discard gives back credit for, so the credit shows that the cancel was processed
+          network.sendDATAInFrames(TheStreamId, 40000)
+          entityDataIn.cancel()
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          }
+          val streamUpdatesBefore = network.streamWindowUpdates.size
           network.sendDATAInFrames(TheStreamId, 60000)
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
-          network.remainingWindowForIncomingData(TheStreamId) should ===(streamWindowBefore - 60000)
+          network.streamWindowUpdates.size should ===(streamUpdatesBefore)
+          network.remainingStreamWindowForIncomingData(TheStreamId) should ===(Http2Protocol.InitialWindowSize - 60000)
         }
         "ignore trailing HEADERS that arrive after RST_STREAM was sent" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
@@ -720,6 +739,19 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
         }
+        "count padding of DATA that arrives after a content-length mismatch reset toward the connection window" inAssertAllStagesStopped new WaitingForRequestWithContentLength(3) {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcd"))
+          expectResetSkippingWindowUpdates()
+
+          (1 to 250).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize - 4 - 250 * 256
+        }
         "reset the stream if content-length is 0 but DATA is received" inAssertAllStagesStopped new WaitingForRequestWithContentLength(0) {
           network.sendDATA(TheStreamId, endStream = true, ByteString("a"))
           network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
@@ -745,6 +777,147 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendFrame(FrameType.DATA, new ByteFlag(0x8), TheStreamId, ByteString(4, 'a'.toInt, 'b'.toInt, 'c'.toInt, 0, 0, 0, 0))
           network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
           user.expectRequest().entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe "abc"
+        }
+        "send WINDOW_UPDATE frames for padding-only DATA frames" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          // 129 frames of 256 bytes take the windows below half of their size, the last frame is credited later when collecting
+          (1 to 129).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+          val expectedStreamWindow = if (minCollectStrictEntityBytes == 0) Http2Protocol.InitialWindowSize else Http2Protocol.InitialWindowSize - 256
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual expectedStreamWindow
+          }
+        }
+        "restore the windows after padded DATA frames were consumed" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          (1 to 100).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString("ab"), 200))
+          entityDataIn.expectBytes(ByteString("ab" * 100))
+          network.pollForWindowUpdates(100.millis)
+
+          // 100 padded frames used 20300 bytes of both windows, consuming one more frame of 16384 bytes takes
+          // the unused window below half of its size, which makes the peer top up both windows to the configured size
+          network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize)))
+          entityDataIn.expectBytes(Http2Protocol.InitialMaxFrameSize)
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+          }
+        }
+        if (minCollectStrictEntityBytes != 0) {
+          abstract class CollectingWithPadding extends WaitingForRequestData {
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(100).withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+          }
+          "keep a strict entity when padding-only DATA frames precede a small DATA frame that ends the stream" inAssertAllStagesStopped new CollectingWithPadding {
+            (1 to 5).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+            user.requestIn.ensureSubscription()
+            user.requestIn.expectNoMessage(100.millis)
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abc"))
+            val entity = user.expectRequest().entity
+            entity shouldBe a[HttpEntity.Strict]
+            entity.asInstanceOf[HttpEntity.Strict].data.utf8String shouldBe "abc"
+          }
+          "credit padding that is collected before the request is dispatched in batches" inAssertAllStagesStopped new CollectingWithPadding {
+            // 300 frames of 256 bytes are more than the stream window of 65535 bytes
+            (1 to 10).foreach { _ =>
+              (1 to 30).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+              network.pollForWindowUpdates(100.millis)
+            }
+            user.requestIn.ensureSubscription()
+            user.requestIn.expectNoMessage(100.millis)
+
+            // credit goes out once more than half of the window is held back, after 128 and 256 frames
+            network.streamWindowUpdates shouldEqual Vector(128 * 256, 128 * 256)
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize - 44 * 256
+
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abc"))
+            user.expectRequest().entity.asInstanceOf[HttpEntity.Strict].data.utf8String shouldBe "abc"
+          }
+          "send far fewer WINDOW_UPDATE frames than there are padding-only DATA frames while collecting" inAssertAllStagesStopped new CollectingWithPadding {
+            (1 to 4).foreach { _ =>
+              (1 to 1000).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 9))
+              network.pollForWindowUpdates(100.millis)
+            }
+            // 4000 frames of 10 bytes, the held back padding passes half of the window with frame 3277
+            network.streamWindowUpdates shouldEqual Vector(3277 * 10)
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize - 723 * 10
+          }
+          "keep enough stream window to reach a large strict entity threshold when padding is collected" inAssertAllStagesStopped new CollectingWithPadding {
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(16 * 1024 * 1024).withMinCollectStrictEntitySize(60000))
+
+            // holding back more than 65535 - 60000 = 5535 bytes of padding would leave less than the data that is still needed
+            (1 to 2).foreach { _ =>
+              network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](16384)))
+              (1 to 11).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+            }
+            eventually(Timeout(3.seconds.dilated)) {
+              network.pollForWindowUpdates(100.millis)
+              network.remainingStreamWindowForIncomingData(TheStreamId) should be >= (60000 - 32768)
+            }
+            network.sendDATAInFrames(TheStreamId, 60000 - 32768)
+            val entity = user.expectRequest().entity
+            entity should not be a[HttpEntity.Strict]
+            val dataIn = ByteStringSinkProbe()
+            entity.dataBytes.runWith(dataIn.sink)
+            dataIn.expectBytes(60000)
+          }
+          "credit padding more often when the threshold leaves little stream window headroom" inAssertAllStagesStopped new CollectingWithPadding {
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(16 * 1024 * 1024).withMinCollectStrictEntitySize(65000))
+
+            // 535 bytes of headroom, so the padding of 3 frames of 256 bytes goes out in one update
+            (1 to 9).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+            eventually(Timeout(3.seconds.dilated)) {
+              network.pollForWindowUpdates(100.millis)
+              network.streamWindowUpdates shouldEqual Vector.fill(3)(3 * 256)
+            }
+          }
+          "credit the padding that was held back when the request is dispatched" inAssertAllStagesStopped new CollectingWithPadding {
+            (1 to 100).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString.empty, 255))
+            network.pollForWindowUpdates(100.millis)
+            network.streamWindowUpdates shouldBe empty
+            network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize - 100 * 256
+
+            network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](100)))
+            val entity = user.expectRequest().entity
+            entity should not be a[HttpEntity.Strict]
+            val dataIn = ByteStringSinkProbe()
+            entity.dataBytes.runWith(dataIn.sink)
+            dataIn.expectBytes(100)
+
+            // the peer window is 39835 bytes, consuming 16384 more takes it below half, so that it is topped up to exactly 65535
+            network.sendDATAInFrames(TheStreamId, Http2Protocol.InitialMaxFrameSize)
+            dataIn.expectBytes(Http2Protocol.InitialMaxFrameSize)
+            eventually(Timeout(3.seconds.dilated)) {
+              network.pollForWindowUpdates(100.millis)
+              network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+              network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+            }
+          }
+          "keep the windows consistent when padded DATA that crosses the strict entity threshold is dispatched as stream" inAssertAllStagesStopped new CollectingWithPadding {
+            (1 to 60).foreach(_ => network.sendPaddedDATA(TheStreamId, ByteString("ab"), 200))
+            val entity = user.expectRequest().entity
+            entity should not be a[HttpEntity.Strict]
+            val dataIn = ByteStringSinkProbe()
+            entity.dataBytes.runWith(dataIn.sink)
+            dataIn.expectBytes(ByteString("ab" * 60))
+
+            // consuming more data takes the windows below half of their size, the peer then tops up both to the configured size
+            network.sendDATAInFrames(TheStreamId, 3 * Http2Protocol.InitialMaxFrameSize)
+            dataIn.expectBytes(3 * Http2Protocol.InitialMaxFrameSize)
+            eventually(Timeout(3.seconds.dilated)) {
+              network.pollForWindowUpdates(100.millis)
+              network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+              network.remainingStreamWindowForIncomingData(TheStreamId) shouldEqual Http2Protocol.InitialWindowSize
+            }
+          }
         }
         "accept a request without content-length and with data" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))

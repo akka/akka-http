@@ -1,0 +1,6 @@
+# internal api, the HTTP/2 DATA frame carries its padding size to count it against the flow-control windows
+ProblemFilters.exclude[DirectMissingMethodProblem]("akka.http.impl.engine.http2.FrameEvent#DataFrame.*")
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.FrameEvent#DataFrame.*")
+ProblemFilters.exclude[IncompatibleSignatureProblem]("akka.http.impl.engine.http2.FrameEvent#DataFrame$.*")
+ProblemFilters.exclude[DirectMissingMethodProblem]("akka.http.impl.engine.http2.FrameEvent#DataFrame$.*")
+ProblemFilters.exclude[MissingTypesProblem]("akka.http.impl.engine.http2.FrameEvent$DataFrame$")

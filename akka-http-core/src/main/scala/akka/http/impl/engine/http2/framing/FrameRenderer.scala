@@ -33,15 +33,17 @@ private[http2] object FrameRenderer {
           .put(debug)
           .build()
 
-      case DataFrame(streamId, endStream, payload) =>
-        // TODO: should padding be emitted? In which cases?
+      case DataFrame(streamId, endStream, payload, padding) =>
+        val padded = padding > 0
         Frame(
-          payload.length,
+          payload.length + padding,
           Http2Protocol.FrameType.DATA,
-          Http2Protocol.Flags.END_STREAM.ifSet(endStream),
+          Http2Protocol.Flags.END_STREAM.ifSet(endStream) | Http2Protocol.Flags.PADDED.ifSet(padded),
           streamId
         )
+          .putPadLength(padding)
           .put(payload)
+          .putPadding(padding)
           .build()
       case HeadersFrame(streamId, endStream, endHeaders, headerBlockFragment, prioInfo) =>
         Frame(
@@ -178,6 +180,14 @@ private[http2] object FrameRenderer {
         case Some(p) => putPriorityInfo(p)
         case None    => this
       }
+
+    /** `padding` includes the pad length field, nothing is written for 0 */
+    def putPadLength(padding: Int): this.type =
+      if (padding > 0) putByte((padding - 1).toByte) else this
+    def putPadding(padding: Int): this.type = {
+      if (padding > 1) pos += padding - 1 // the buffer is zero-initialized
+      this
+    }
 
     def putByte(byte: Byte): this.type = {
       buffer(pos) = byte
