@@ -234,9 +234,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     else if (buffer.isDone) Closed
     else resetWithNoError(buffer.streamId)
 
-  // Keeps the connection window at the bytes that collecting streams still need, as far as the connection buffer allows.
+  // Tops the connection window up to the free buffer space once it is below half of the bytes that collecting streams
+  // still need. Padding lowers the window but not the need, so waiting for half avoids one update per padded frame.
   private def collectingCredit(): Int =
-    math.max(0, math.min(collectingNeeded, settings.incomingConnectionLevelBufferSize - totalBufferedData) - outstandingConnectionLevelWindow)
+    if (collectingNeeded == 0) 0
+    else {
+      val room = settings.incomingConnectionLevelBufferSize - totalBufferedData
+      val target = math.min(collectingNeeded, room)
+      if (outstandingConnectionLevelWindow < target - target / 2) room - outstandingConnectionLevelWindow else 0
+    }
 
   private def creditConnectionWindow(): Unit =
     sendConnectionCredit(flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData) max collectingCredit())
@@ -901,10 +907,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         outstandingStreamWindow, buffer.length)
       val connectionLevel = flowConnectionLevel max collectingCredit()
 
-      if (connectionLevel > 0) {
-        multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, connectionLevel))
-        outstandingConnectionLevelWindow += connectionLevel
-      }
+      sendConnectionCredit(connectionLevel)
       if (streamLevel > 0 && !wasClosed /* No reason to update window on closed streams */ ) {
         multiplexer.pushControlFrame(WindowUpdateFrame(streamId, streamLevel))
         outstandingStreamWindow += streamLevel

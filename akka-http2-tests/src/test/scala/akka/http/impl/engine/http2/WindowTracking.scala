@@ -43,8 +43,10 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
     val frame = expect[FrameEvent]()
     frame match {
       case w: WindowUpdateFrame =>
-        if (w.streamId == 0) updateWindowForIncomingDataOnConnection(_ + w.windowSizeIncrement)
-        else {
+        if (w.streamId == 0) {
+          updateWindowForIncomingDataOnConnection(_ + w.windowSizeIncrement)
+          connectionWindowUpdates :+= w.windowSizeIncrement
+        } else {
           updateWindowForIncomingData(w.streamId, _ + w.windowSizeIncrement)
           streamWindowUpdates :+= w.windowSizeIncrement
         }
@@ -64,8 +66,10 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
         // TODO: DRY up with autoFrameHandler
         val windowSizeIncrement = new ByteReader(payload).readIntBE()
 
-        if (streamId == 0) updateWindowForIncomingDataOnConnection(_ + windowSizeIncrement)
-        else {
+        if (streamId == 0) {
+          updateWindowForIncomingDataOnConnection(_ + windowSizeIncrement)
+          connectionWindowUpdates :+= windowSizeIncrement
+        } else {
           updateWindowForIncomingData(streamId, _ + windowSizeIncrement)
           streamWindowUpdates :+= windowSizeIncrement
         }
@@ -86,6 +90,8 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
 
   /** The increments of all stream-level WINDOW_UPDATE frames received so far */
   var streamWindowUpdates: Vector[Int] = Vector.empty
+  /** The increments of all connection-level WINDOW_UPDATE frames received so far */
+  var connectionWindowUpdates: Vector[Int] = Vector.empty
 
   // keep counters that are updated on outgoing network.sendDATA and incoming WINDOW_UPDATE frames
   private var windowsForIncomingData: Map[Int, Int] = Map.empty.withDefaultValue(Http2Protocol.InitialWindowSize)

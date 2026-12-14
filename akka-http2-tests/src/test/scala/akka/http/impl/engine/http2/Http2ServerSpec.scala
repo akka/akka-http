@@ -1372,6 +1372,33 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       connectionWindowCoversThreshold(threshold = 100000, connectionBufferSize = 100000, length = 90000, endStream = true)
       connectionWindowCoversThreshold(threshold = 140000, connectionBufferSize = 140000, length = 140000, endStream = false)
 
+      def paddingIsCreditedInBatches(threshold: Int, connectionBufferSize: Int, streamBufferSize: Int, paddingLength: Int, frames: Int) =
+        s"credit the connection window in batches for $frames padding-only frames of ${paddingLength + 1} bytes with threshold $threshold" inAssertAllStagesStopped new CollectingSetup(threshold) {
+          override def settings: ServerSettings =
+            collectingSettingsWithBuffer(threshold, maxStreams = 1, connectionBufferSize).mapHttp2Settings(_.withIncomingStreamLevelBufferSize(streamBufferSize))
+
+          network.sendRequestHEADERS(1, request, endStream = false)
+          (1 to frames).foreach { i =>
+            network.sendPaddedDATA(1, ByteString.empty, paddingLength)
+            if (i % 50 == 0) network.pollForWindowUpdates(100.millis.dilated)
+          }
+          network.pollForWindowUpdates(100.millis.dilated)
+          user.requestIn.ensureSubscription()
+          user.requestIn.expectNoMessage(100.millis.dilated)
+
+          // one update per frame would be `frames` updates
+          network.connectionWindowUpdates.size should be <= 5
+          network.remainingWindowForIncomingDataOnConnection should be <= connectionBufferSize
+
+          // the window still lets the peer reach the threshold
+          sendWithinWindows(1, threshold, endStream = false)
+          val entity = user.expectRequest().entity
+          entity should not be a[HttpEntity.Strict]
+        }
+
+      paddingIsCreditedInBatches(threshold = 100000, connectionBufferSize = 100000, streamBufferSize = 100000, paddingLength = 9, frames = 1000)
+      paddingIsCreditedInBatches(threshold = 60000, connectionBufferSize = 100000, streamBufferSize = 100000, paddingLength = 255, frames = 250)
+
       "let interleaved streams reach the threshold when together they exceed the initial connection window" inAssertAllStagesStopped new CollectingSetup(60000) {
         override def settings: ServerSettings = collectingSettingsWithBuffer(60000, maxStreams = 2, connectionBufferSize = 120000)
 
