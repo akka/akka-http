@@ -731,13 +731,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * Our side of the stream failed and was reset, but the peer already sent all of its data. The buffered
+   * Our side of the stream failed and the stream was reset, but the peer already sent all of its data. The buffered
    * data stays available to the entity until it is read or cancelled, then the stream is closed.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def incrementWindow(delta: Int): StreamState = this
 
-    // the stream was already reset
+    // the stream was reset already
     override def incomingStreamCancelled(): StreamState = {
       buffer.discard()
       Closed
@@ -809,6 +809,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
+    private var streamCreditSuppressed = false
     private var outstandingStreamWindow: Int = initialStreamWindow // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
 
@@ -844,7 +845,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     /** Like `discard` for a stream that is reset right away, so only the connection window is credited. */
     def discardWithoutStreamCredit(): Unit = {
-      wasClosed = true
+      streamCreditSuppressed = true
       discard()
     }
 
@@ -944,7 +945,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val connectionLevel = flowConnectionLevel max collectingCredit()
 
       sendConnectionCredit(connectionLevel)
-      if (streamLevel > 0 && !wasClosed /* No reason to update window on closed streams */ ) {
+      if (streamLevel > 0 && !wasClosed && !streamCreditSuppressed /* No reason to update window on closed streams */ ) {
         multiplexer.pushControlFrame(WindowUpdateFrame(streamId, streamLevel))
         outstandingStreamWindow += streamLevel
       }
@@ -955,10 +956,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           s"remaining connection window space now $outstandingConnectionLevelWindow, total buffered: $totalBufferedData")
     }
 
-    /** True once the peer sent END_STREAM, buffered data may still be waiting to be read. */
+    /** True once the peer finished the stream, buffered data may still be waiting to be read. */
     def isEndStreamReceived: Boolean = wasClosed
 
-    /** Drops the buffered data without crediting the windows, the caller credits the connection window if the connection goes on. */
+    /** Fails the entity and drops the buffered data without crediting it, the caller credits the connection window. */
     def fail(cause: Throwable): Unit = {
       dropBuffer()
       if (!outlet.isClosed) outlet.fail(cause)
