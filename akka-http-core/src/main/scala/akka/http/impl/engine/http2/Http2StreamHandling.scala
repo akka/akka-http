@@ -172,21 +172,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called by the multiplexer if ready to send a data frame */
   def pullNextFrame(streamId: Int, maxSize: Int): PullFrameResult = {
     pullingFrame = true
+    var controlFrames: List[FrameEvent] = Nil
     val result =
       try updateStateAndReturn(streamId, _.pullNextFrame(maxSize), "pullNextFrame")
-      finally pullingFrame = false
+      finally {
+        pullingFrame = false
+        controlFrames = controlFramesAfterPull.reverse
+        controlFramesAfterPull = Nil
+      }
 
     // control frames are sent after the frame that was just pulled, the multiplexer must not be re-entered
-    if (controlFramesAfterPull.isEmpty) result
-    else {
-      val controlFrames = controlFramesAfterPull.reverse
-      controlFramesAfterPull = Nil
+    if (controlFrames.isEmpty) result
+    else
       result match {
-        // the stream has ended whenever control frames are emitted here, so `hasMore` does not matter
-        case PullFrameResult.SendFrame(frame, _)                  => PullFrameResult.SendFrameAndControlFrames(frame, controlFrames)
+        case PullFrameResult.SendFrame(frame, hasMore) =>
+          // control frames are only queued while the stream ends, the multiplexer does not pull a stream again after them
+          require(!hasMore, s"Control frames were queued while stream [$streamId] still had data to send")
+          PullFrameResult.SendFrameAndControlFrames(frame, controlFrames)
         case PullFrameResult.SendFrameAndControlFrames(frame, cs) => PullFrameResult.SendFrameAndControlFrames(frame, cs ::: controlFrames)
       }
-    }
   }
   private var pullingFrame = false
   private var controlFramesAfterPull: List[FrameEvent] = Nil // reversed
@@ -234,11 +238,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
     if (buffer.isDiscarding) {
       if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
-    } else if (isServer && !buffer.isEndStreamReceived) abandonRequest(buffer)
+    } else if (isServer && !buffer.isEndStreamReceived && !buffer.wasPulled) abandonRequest(buffer)
     else HalfClosedLocal(buffer)
 
-  // The response is done before the request was received: drop the buffered data, free the stream and keep crediting
-  // the rest of the request, which the peer may still send.
+  // The response is done before the request was received and nothing started to read it: drop the buffered data,
+  // free the stream and keep crediting the rest of the request, which the peer may still send.
   private def abandonRequest(buffer: IncomingStreamBuffer): StreamState = {
     buffer.abandon()
     if (discardedStreams.size >= MaxDiscardedStreams) {
@@ -857,7 +861,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var outstandingStreamWindow: Int = initialStreamWindow // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
 
-    def onPull(): Unit = incomingStreamPulled(streamId)
+    private var pulled = false
+    /** True once a consumer has requested data from the entity, the entity is being read then. */
+    def wasPulled: Boolean = pulled
+
+    def onPull(): Unit = {
+      pulled = true
+      incomingStreamPulled(streamId)
+    }
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: ${if (isServer) "discarding request data" else "cancelling"} because downstream finished")
       incomingStreamCancelled(streamId)
@@ -893,7 +904,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       discard()
     }
 
-    /** Fails the entity stream and discards the rest of the request, used when the response is done before the request */
+    /** Fails the entity stream and discards the rest of the request, used when the response is done before an unread request */
     def abandon(): Unit = {
       if (!outlet.isClosed) outlet.fail(Http2StreamHandling.RequestEntityAbandonedException)
       discard()
