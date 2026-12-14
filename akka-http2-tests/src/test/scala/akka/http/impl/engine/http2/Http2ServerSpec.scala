@@ -1711,16 +1711,16 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
           val chunks = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).toList
           network.sendFrame(DataFrame(TheStreamId, endStream = false, chunks.head))
-          user.expectRequest() // the route reads nothing and does not answer
+          val heldRequest = user.expectRequest() // the route reads nothing and does not answer
           chunks.tail.foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
           network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR))
-          network.pollForWindowUpdates(100.millis)
+          network.pollForWindowUpdates(100.millis.dilated)
 
           def expectSlotHeld(streamId: Int): Unit = {
             user.requestIn.request(1)
             network.sendRequestHEADERS(streamId, request, endStream = true)
             network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.REFUSED_STREAM))
-            user.requestIn.expectNoMessage(100.millis)
+            user.requestIn.expectNoMessage(100.millis.dilated)
           }
           def expectSlotReleased(streamId: Int): Unit = {
             network.sendRequestHEADERS(streamId, request, endStream = true)
@@ -1739,10 +1739,55 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
           expectSlotReleased(5)
         }
+        "not send a strict response for a stream that was reset after the stream-level window was exceeded and free its slot" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
+          expectSlotHeld(3)
+
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.expectNoFramesExceptWindowUpdates()
+
+          expectSlotReleased(5)
+        }
+        "fail the request entity read after the stream-level window was exceeded, without disturbing the connection" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
+          val entityIn = ByteStringSinkProbe()
+          heldRequest.entity.dataBytes.runWith(entityIn.sink)
+          entityIn.request(1)
+          entityIn.expectError() should be theSameInstanceAs Http2StreamHandling.FlowControlViolatedException
+          network.expectNoFramesExceptWindowUpdates()
+          expectSlotHeld(3)
+
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.expectNoFramesExceptWindowUpdates()
+          expectSlotReleased(5)
+        }
+        "keep the slots of several streams that were reset after the stream-level window was exceeded until the route answers each, and credit their data" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(8).withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          val streamIds = (0 until 8).map(1 + _ * 2)
+          streamIds.foreach { streamId =>
+            if (streamId != TheStreamId) network.sendRequestHEADERS(streamId, request, endStream = false)
+            def send(chunk: ByteString): Unit = network.sendFrame(DataFrame(streamId, endStream = false, chunk))
+            val chunks = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).toList
+            send(chunks.head)
+            user.expectRequest() // the route holds all requests
+            chunks.tail.foreach(send)
+            network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+            network.pollForWindowUpdates(100.millis.dilated)
+          }
+
+          user.requestIn.request(1)
+          network.sendRequestHEADERS(17, request, endStream = true)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(17, ErrorCode.REFUSED_STREAM))
+
+          streamIds.foreach(user.emitResponse(_, HttpResponse(StatusCodes.OK)))
+          network.expectNoFramesExceptWindowUpdates()
+          network.sendRequestHEADERS(19, request, endStream = true)
+          user.expectRequest()
+        }
         "credit further DATA of a stream that was reset after the stream-level window was exceeded on the connection window" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
           // more than the connection window can hold, so the data has to be credited
           network.sendDataInFlight(TheStreamId, 3 * Http2Protocol.InitialWindowSize * 4)
-          network.pollForWindowUpdates(300.millis)
+          network.pollForWindowUpdates(300.millis.dilated)
           network.expectNoFramesExceptWindowUpdates()
           expectSlotHeld(3)
         }
@@ -1757,49 +1802,46 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.expectNoFramesExceptWindowUpdates()
           expectSlotHeld(3)
         }
-        "ignore WINDOW_UPDATE and RST_STREAM on a stream that was reset after the stream-level window was exceeded and keep its slot" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
+        "ignore HEADERS without END_STREAM on a stream that was reset after the stream-level window was exceeded" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader("grpc-status", "0")))
+          network.expectNoFramesExceptWindowUpdates()
+          expectSlotHeld(3)
+        }
+        "ignore WINDOW_UPDATE on a stream that was reset after the stream-level window was exceeded and keep its slot" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
           network.sendWINDOW_UPDATE(TheStreamId, 1000)
+          network.expectNoFramesExceptWindowUpdates()
+          expectSlotHeld(3)
+        }
+        "ignore RST_STREAM on a stream that was reset after the stream-level window was exceeded and keep its slot" inAssertAllStagesStopped new OverrunWhileRouteHoldsRequest {
           network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
           network.expectNoFramesExceptWindowUpdates()
           expectSlotHeld(3)
         }
-        "return credit for the request data that was buffered when the stream-level window was exceeded" inAssertAllStagesStopped new WaitingForRequestData {
-          override def settings: ServerSettings =
-            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
-
-          // each stream buffers a full stream window that the route never reads, before the stream window is exceeded
-          (0 until 8).foreach { i =>
-            val streamId = 1 + i * 2
-            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
-            val chunks = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).toList
-            network.sendFrame(DataFrame(streamId, endStream = false, chunks.head))
-            user.expectRequest()
-            chunks.tail.foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
-            network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
-            network.pollForWindowUpdates(100.millis)
-          }
-        }
         "not send response data on a bidirectional stream that was reset after the stream-level window was exceeded" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
-            super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1))
+            super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1).withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
 
           network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
           entityDataIn.expectUtf8EncodedString("0000")
-          network.pollForWindowUpdates(500.millis)
+          network.pollForWindowUpdates(500.millis.dilated)
 
           val entityDataOut = TestPublisher.probe[ByteString]()
           val response = HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut)))
           user.emitResponse(TheStreamId, response)
           network.expectDecodedHEADERS(streamId = TheStreamId, endStream = false)
 
-          ByteString(new Array[Byte](512001)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
-          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+          // the only slot is in use while the stream is open
+          network.sendRequestHEADERS(3, request, endStream = true)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(3, ErrorCode.REFUSED_STREAM))
+
+          ByteString(new Array[Byte](network.remainingStreamWindowForIncomingData(TheStreamId) + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk)))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR))
 
           entityDataOut.expectCancellation()
-          network.expectNoBytes(100.millis)
+          network.expectNoFramesExceptWindowUpdates()
 
           // the response was cancelled, so the slot is free
-          network.sendRequestHEADERS(3, request, endStream = true)
+          network.sendRequestHEADERS(5, request, endStream = true)
           user.expectRequest()
         }
         "fail stream if request entity is not fully pulled when connection dies" inAssertAllStagesStopped new WaitingForRequestData {
@@ -2118,16 +2160,21 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.sendRequestHEADERS(1, request, endStream = false)
         sendWithinWindows(1, 99999, endStream = false)
         user.requestIn.request(1)
-        user.requestIn.expectNoMessage(100.millis)
+        user.requestIn.expectNoMessage(100.millis.dilated)
         settle()
         // one byte more than the stream window allows
         network.updateWindowForIncomingDataOnConnection(_ - 2)
         network.sendFrame(DataFrame(1, endStream = false, ByteString(new Array[Byte](2))))
         network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR))
-        user.requestIn.expectNoMessage(200.millis)
+        user.requestIn.expectNoMessage(200.millis.dilated)
         settle()
+        // the collected data was released exactly once: the credit stays within the buffer and the window is not leaked
+        network.remainingWindowForIncomingDataOnConnection should (be <= collectingBufferSize and be >= collectingBufferSize / 2)
 
         // DATA that the peer sent before it saw the RST_STREAM is credited and ignored
+        network.sendDataInFlight(1, network.remainingWindowForIncomingDataOnConnection)
+        settle()
+        network.remainingWindowForIncomingDataOnConnection should (be <= collectingBufferSize and be >= collectingBufferSize / 2)
         network.sendDataInFlight(1, 3 * collectingBufferSize)
         network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
         network.expectNoFramesExceptWindowUpdates()

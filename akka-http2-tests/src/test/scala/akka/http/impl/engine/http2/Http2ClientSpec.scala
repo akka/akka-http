@@ -791,13 +791,13 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataOut.sendNext(ByteString("abc"))
         network.expectDATA(streamId, endStream = false, ByteString("abc"))
         user.emitRequest(Get("/"))
-        network.expectNoBytes(100.millis) // the only stream is in use
+        network.expectNoBytes(100.millis.dilated) // the only stream is in use
 
         // one byte more than the stream window allows, nothing reads the response entity
         ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
         network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
         entityDataOut.expectCancellation()
-        ByteStringSinkProbe(response.entity.dataBytes).expectError()
+        ByteStringSinkProbe(response.entity.dataBytes).expectError() should be theSameInstanceAs Http2StreamHandling.FlowControlViolatedException
 
         // the stream slot is free, so the pending request is sent
         val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
