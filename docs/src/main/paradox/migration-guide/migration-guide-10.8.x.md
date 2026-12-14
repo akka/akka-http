@@ -198,4 +198,9 @@ A `SETTINGS_MAX_CONCURRENT_STREAMS` value of 2^31 or more, for example 2^32-1, a
 
 ## HTTP/2 stream flow-control errors
 
-When a peer sends more DATA on a stream than its flow-control window allows, the server resets the stream with `RST_STREAM` (`FLOW_CONTROL_ERROR`) as before. It now also stops sending the response on that stream, as RFC 9113 section 5.1 requires, and releases the buffered request data and the stream slot at once.
+When a peer sends more DATA on a stream than its flow-control window allows, Akka HTTP resets the stream with `RST_STREAM` (`FLOW_CONTROL_ERROR`) as before. It now also stops using the stream, as RFC 9113 section 5.1 requires.
+
+On the server, no response is sent on that stream. The buffered request data is released and the request entity fails. DATA that the peer sent before it saw the reset is added back to the connection window and ignored.
+A request that was still being collected for a strict entity is not dispatched to the route. If the route already received the request and has not answered yet, the stream keeps counting against `max-concurrent-streams` until the route answers. The response is then dropped without sending anything.
+
+On the client, the request entity that is still being sent on that stream is cancelled, the response entity fails, and the stream is free for the next request at once. Before, the client kept sending the request entity.
