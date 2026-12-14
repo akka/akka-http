@@ -3147,6 +3147,23 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expectComplete()
         terminated.futureValue
       }
+      "not answer RST_STREAM above the last stream id with RST_STREAM" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendRequest(1, HttpRequest())
+        user.expectRequest()
+
+        val terminated = serverTerminator.terminate(1.minute)
+        network.expectGOAWAY(Int.MaxValue)
+        network.expectGOAWAY(1)
+
+        network.sendRST_STREAM(3, ErrorCode.CANCEL)
+        network.expectNoBytes(100.millis)
+
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedHEADERS(1)
+
+        network.expectComplete()
+        terminated.futureValue
+      }
       "finally close after deadline" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendRequest(1, HttpRequest())
         user.expectRequest()

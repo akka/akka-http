@@ -485,6 +485,33 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "answer every request above the GOAWAY last stream id with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          sendGet("req3")
+          val streamId3 = conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          sendGet("req4")
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+
+          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req1"
+          val refused = (1 to 3).map(_ => client.expectResponse()).sortBy(_.attribute(requestIdAttr).get.id)
+          expect502WithCause(refused(0), "req2", ErrorCode.REFUSED_STREAM)
+          expect502WithCause(refused(1), "req3", ErrorCode.REFUSED_STREAM)
+          expect502WithCause(refused(2), "req4", ErrorCode.REFUSED_STREAM)
+          refused(0).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId2
+          refused(1).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3
+          refused(2).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3 + 2
+        }
+      }
+
       "fail a streaming response entity of another request without the cause" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
