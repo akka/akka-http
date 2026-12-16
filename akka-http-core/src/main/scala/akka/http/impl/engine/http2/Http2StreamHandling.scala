@@ -106,6 +106,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
   def activeStreamCount(): Int = streamStates.size
+  def isActiveStream(streamId: Int): Boolean = streamStates.contains(streamId)
 
   /** Called by Http2ServerDemux to let the state machine handle StreamFrameEvents */
   def handleStreamEvent(e: StreamFrameEvent): Unit =
@@ -125,9 +126,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     } else
       // stream was cancelled by peer before our response was ready
-      stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+      discardOutgoing(stream)
 
   }
+
+  /** Cancels the entity of a request that is not sent. */
+  def discardOutgoing(stream: Http2SubStream): Unit =
+    stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
 
   private def isHeadRequest(stream: Http2SubStream): Boolean =
     !isServer && stream.initialHeaders.keyValuePairs.exists { case (":method", "HEAD") => true; case _ => false }
@@ -300,6 +305,28 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
     ret
   }
+
+  /**
+   * Closes the client streams above the last stream id of a received GOAWAY that still wait for response headers.
+   * The server did not process them (RFC 9113 section 6.8). `onRefused` gets the stream id and correlation attributes
+   * of each of them, in ascending order of the stream id.
+   */
+  def refuseStreamsAbove(lastStreamId: Int)(onRefused: (Int, Map[AttributeKey[_], _]) => Unit): Unit =
+    // onAllStreamsClosed may abort the connection within this loop on the last id, refusedRequests already holds the id then
+    streamStates.keys.toSeq.sorted.foreach { id =>
+      if (id > lastStreamId) {
+        val correlationAttributes = streamStates.getOrNull(id) match {
+          case OpenSendingData(outStream, attrs, _) =>
+            outStream.cancelStream(); Some(attrs)
+          case HalfClosedLocalWaitingForPeerStream(attrs, _) => Some(attrs)
+          case _ => None
+        }
+        correlationAttributes.foreach { attrs =>
+          onRefused(id.toInt, attrs)
+          updateState(id.toInt, _ => Closed, "refuseStream")
+        }
+      }
+    }
 
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
@@ -1149,8 +1176,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 private[http2] object Http2StreamHandling {
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
 
-  /** The server reset the stream of a request before the response headers. Carries the correlation attributes of that request. */
-  final class RequestStreamResetException(streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _])
+  /**
+   * The server reset the stream of a request before the response headers, or refused it with a GOAWAY.
+   * Carries the correlation attributes of that request, and for a GOAWAY of all refused requests as `refusedRequests`.
+   */
+  final class RequestStreamResetException(
+    streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _],
+    val refusedRequests: Seq[(Int, Map[AttributeKey[_], _])] = Nil)
     extends PeerClosedStreamException(streamId, errorCode)
 
   /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */

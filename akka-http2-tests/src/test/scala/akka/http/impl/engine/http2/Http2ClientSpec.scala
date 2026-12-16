@@ -1465,6 +1465,204 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         // Only now should the client close the connection gracefully
         expectGracefulCompletion()
       }
+
+      "fail a request on a stream above the last stream id of the GOAWAY and complete the lower stream first" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        network.toNet.expectComplete()
+      }
+
+      "fail the request at once when all streams are above the last stream id of the GOAWAY" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        network.expect[HeadersFrame]()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        network.toNet.expectComplete()
+      }
+
+      "not answer RST_STREAM for a stream above the last stream id with RST_STREAM" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendRST_STREAM(secondStreamId, ErrorCode.REFUSED_STREAM)
+        expectPingRoundTrip(network)
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError() shouldBe a[PeerClosedStreamException]
+        network.toNet.expectComplete()
+      }
+
+      "refuse a request sent after the GOAWAY without opening a stream" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        expectPingRoundTrip(network)
+        user.emitRequest(Get("/third"))
+        network.expectNoBytes(100.millis.dilated)
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        user.responseIn.ensureSubscription()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        error.asInstanceOf[Http2StreamHandling.RequestStreamResetException].refusedRequests.map(_._1) shouldBe Seq(secondStreamId, secondStreamId + 2)
+        network.toNet.expectComplete()
+      }
+
+      "free a streaming stream above the last stream id when the server resets it" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(secondStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendRST_STREAM(secondStreamId, ErrorCode.REFUSED_STREAM)
+        expectPingRoundTrip(network)
+        entity.expectError()
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        expectGracefulCompletion()
+      }
+
+      "ignore RST_STREAM for a stream above the last stream id that was never opened" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendRST_STREAM(firstStreamId + 2, ErrorCode.CANCEL)
+        expectPingRoundTrip(network)
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        expectGracefulCompletion()
+      }
+
+      "fail the refused request only after an open response entity at or below the last stream id has ended" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(firstStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        expectPingRoundTrip(network)
+        user.responseIn.expectNoMessage(100.millis.dilated)
+
+        network.sendDATA(firstStreamId, endStream = true, ByteString.empty)
+        entity.expectComplete()
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        // the client may credit the connection window for the data it consumed
+        val windowUpdate = network.expectFrameHeader()
+        windowUpdate.frameType shouldEqual FrameType.WINDOW_UPDATE
+        network.expectBytes(windowUpdate.payloadLength)
+        network.toNet.expectComplete()
+      }
+
+      "report a request refused by the GOAWAY while responses wait for the user" inAssertAllStagesStopped new TestSetup {
+        val streamIds = (1 to 4).map { i =>
+          user.emitRequest(Get(s"/$i"))
+          network.expect[HeadersFrame]().streamId
+        }
+        streamIds.foreach(id => network.sendHEADERS(id, endStream = true, Seq(RawHeader(":status", "200"))))
+        expectPingRoundTrip(network)
+
+        network.sendFrame(GoAwayFrame(streamIds.last, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+        user.emitRequest(Get("/late"))
+
+        streamIds.foreach(_ => user.expectResponse())
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe streamIds.last + 2
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+      }
+
+      "keep the request side open until the responses that wait for the user are delivered" inAssertAllStagesStopped new TestSetup {
+        val streamIds = (1 to 3).map { i =>
+          user.emitRequest(Get(s"/$i"))
+          network.expect[HeadersFrame]().streamId
+        }
+        streamIds.take(2).foreach(id => network.sendHEADERS(id, endStream = true, Seq(RawHeader(":status", "200"))))
+        expectPingRoundTrip(network)
+
+        network.sendFrame(GoAwayFrame(streamIds(1), ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+        user.requestOut.expectRequest() // refilling the input buffer, but no cancellation
+        user.requestOut.expectNoMessage(200.millis.dilated)
+
+        user.expectResponse()
+        user.expectResponse()
+        val error = user.responseIn.expectError()
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe streamIds(2)
+        user.requestOut.expectCancellation()
+      }
+
+      "report a request that arrives while the refusal waits for responses to be delivered" inAssertAllStagesStopped new TestSetup {
+        val streamIds = (1 to 3).map { i =>
+          user.emitRequest(Get(s"/$i"))
+          network.expect[HeadersFrame]().streamId
+        }
+        streamIds.take(2).foreach(id => network.sendHEADERS(id, endStream = true, Seq(RawHeader(":status", "200"))))
+        expectPingRoundTrip(network)
+
+        network.sendFrame(GoAwayFrame(streamIds(1), ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+        user.emitRequest(Get("/late"))
+
+        user.expectResponse()
+        user.expectResponse()
+        val error = user.responseIn.expectError()
+        error.asInstanceOf[Http2StreamHandling.RequestStreamResetException].refusedRequests.map(_._1) shouldBe
+          Seq(streamIds(2), streamIds(2) + 2)
+      }
+
+      "drop a request that arrives after the completion was delivered" inAssertAllStagesStopped new TestSetup {
+        user.responseIn.ensureSubscription()
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+        expectGracefulCompletion()
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        entityDataOut.expectCancellation()
+        user.requestOut.expectRequest() // refilling the input buffer, but no cancellation
+        user.requestOut.expectNoMessage(100.millis.dilated)
+        user.requestOut.sendComplete()
+      }
     }
 
     "delay stage completion" should {
@@ -1696,6 +1894,15 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
     lazy val network = new NetworkSide(fromNet, toNet, framesOut)
   }
+  /** A PING round trip shows that the client handled all earlier frames and sent nothing else in between. */
+  def expectPingRoundTrip(network: NetworkSide): Unit = {
+    val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
+    network.sendFrame(PingFrame(ack = false, pingData))
+    val header = network.expectFrameHeader()
+    header.frameType shouldEqual FrameType.PING
+    network.expectBytes(header.payloadLength) shouldEqual pingData
+  }
+
   class NetworkSide(val fromNet: TestPublisher.Probe[ByteString], val toNet: ByteStringSinkProbe, val framesOut: Http2FrameProbe) extends WindowTracking with Http2FrameHpackSupport {
     override def frameProbeDelegate: Http2FrameProbe = framesOut
 

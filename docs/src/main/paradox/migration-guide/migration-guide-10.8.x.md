@@ -155,3 +155,20 @@ When the outgoing side of an HTTP/2 stream fails after the incoming entity was c
 If the incoming entity was not complete, it now fails with an exception whose cause is the failure of the outgoing side. Before, such an entity also never completed.
 
 A kept entity holds its stream slot until it is read or cancelled.
+
+## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
+
+When the server sends a GOAWAY, it did not process the requests on streams above the last stream id in that frame (RFC 9113 section 6.8).
+The HTTP/2 client now fails these requests with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream, instead of waiting until the server closes the connection.
+This includes requests that the application sends after the GOAWAY: the client does not send them.
+
+The failure comes after the responses on streams up to and including the last stream id have ended, response entities included.
+A response entity that is still open, such as a gRPC server stream, delays the failure until it ends.
+Those responses complete normally.
+New requests that the application sends after the GOAWAY wait in the same way until the open streams end, and then fail.
+A request that the application sends after the connection has ended its response stream gets no answer from the plain connection flow.
+The managed persistent client answers it with a 502 that has no `AttributeKeys.peerClosedStream` attribute.
+
+In the managed persistent client, every refused request gets the `AttributeKeys.peerClosedStream` attribute on its 502 response, so it can be retried.
+
+The client also no longer answers a RST_STREAM frame from the server with a RST_STREAM frame after a GOAWAY (RFC 9113 section 5.4.2), and closes a stream above the last stream id when the server resets it.
