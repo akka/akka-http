@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Lightbend Inc. <https://akka.io>
+ * Copyright (C) 2026 Lightbend Inc. <https://akka.io>
  */
 
 package akka.http.impl.engine.http2
@@ -51,6 +51,19 @@ class Http2HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     }
     "run the handler on that dispatcher for HTTP/1.1 requests" in {
       handlerThread(configured, http2 = false) should include("handler-dispatcher")
+    }
+    "run a route on that dispatcher" in {
+      import akka.http.scaladsl.server.Directives._
+      val route = extractRequest(_ => complete(threadName))
+      val binding = Http().newServerAt("127.0.0.1", 0).withSettings(configured).bind(route).futureValue
+      try {
+        val response = Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")).futureValue
+        response.entity.toStrict(3.seconds).futureValue.data.utf8String should include("handler-dispatcher")
+      } finally binding.terminate(1.second).futureValue
+    }
+    "fail binding if the dispatcher does not exist" in {
+      val bad = ServerSettings(system).withHandlerDispatcher(Some("no-such-dispatcher"))
+      Http().newServerAt("127.0.0.1", 0).withSettings(bad).bind(_ => Future.successful(HttpResponse())).failed.futureValue shouldBe an[IllegalArgumentException]
     }
     "not use the handler dispatcher by default" in {
       handlerThread(ServerSettings(system), http2 = true) should not include "handler-dispatcher"

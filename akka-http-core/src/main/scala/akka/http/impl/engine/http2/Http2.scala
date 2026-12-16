@@ -57,7 +57,18 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
     interface: String, port: Int = DefaultPortForProtocol,
     connectionContext: ConnectionContext,
     settings:          ServerSettings    = ServerSettings(system),
-    log:               LoggingAdapter    = system.log)(implicit fm: Materializer): Future[ServerBinding] = {
+    log:               LoggingAdapter    = system.log)(implicit fm: Materializer): Future[ServerBinding] =
+    http.handlerDispatcherError(settings) match {
+      case Some(error) => Future.failed(error)
+      case None        => bindAndHandleAsyncValidated(handler, interface, port, connectionContext, settings, log)
+    }
+
+  private def bindAndHandleAsyncValidated(
+    handler:   HttpRequest => Future[HttpResponse],
+    interface: String, port: Int,
+    connectionContext: ConnectionContext,
+    settings:          ServerSettings,
+    log:               LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
 
     val httpPlusSwitching: HttpPlusSwitching =
       if (connectionContext.isSecure) httpsWithAlpn(connectionContext.asInstanceOf[HttpsConnectionContext])

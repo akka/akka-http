@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 Lightbend Inc. <https://akka.io>
+ * Copyright (C) 2026 Lightbend Inc. <https://akka.io>
  */
 
 package akka.http.scaladsl
@@ -43,6 +43,15 @@ class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     }
     "run a handler flow on that dispatcher" in {
       requestThreadName(configured)(_.bindFlow(Flow[HttpRequest].map(_ => HttpResponse(entity = threadName)))) should include("handler-dispatcher")
+    }
+    "fail binding if the dispatcher does not exist" in {
+      val bad = ServerSettings(system).withHandlerDispatcher(Some("no-such-dispatcher"))
+      val ex = Http().newServerAt("127.0.0.1", 0).withSettings(bad).bind(_ => Future.successful(HttpResponse())).failed.futureValue
+      ex shouldBe an[IllegalArgumentException]
+      ex.getMessage should include("no-such-dispatcher")
+    }
+    "have no dispatcher by default" in {
+      ServerSettings(system).handlerDispatcher should ===(None)
     }
     "pick up the dispatcher from config" in {
       val settings = ServerSettings(ConfigFactory.parseString("akka.http.server.handler-dispatcher = handler-dispatcher")

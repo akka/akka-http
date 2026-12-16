@@ -109,6 +109,11 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   private def delayCancellationStage(settings: ServerSettings): BidiFlow[SslTlsOutbound, SslTlsOutbound, SslTlsInbound, SslTlsInbound, NotUsed] =
     BidiFlow.fromFlows(Flow[SslTlsOutbound], StreamUtils.delayCancellation(settings.lingerTimeout))
 
+  /** INTERNAL API: the error to bind with if the configured handler dispatcher does not exist */
+  private[http] def handlerDispatcherError(settings: ServerSettings): Option[Throwable] =
+    settings.handlerDispatcher.filterNot(system.dispatchers.hasDispatcher).map(id =>
+      new IllegalArgumentException(s"Configured handler-dispatcher [$id] does not exist"))
+
   private def fuseServerFlow(
     baseFlow: ServerLayerBidiFlow,
     handler:  Flow[HttpRequest, HttpResponse, Any],
@@ -223,7 +228,18 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     interface: String, port: Int = DefaultPortForProtocol,
     connectionContext: ConnectionContext = defaultServerHttpContext,
     settings:          ServerSettings    = ServerSettings(system),
-    log:               LoggingAdapter    = system.log)(implicit fm: Materializer = systemMaterializer): Future[ServerBinding] = {
+    log:               LoggingAdapter    = system.log)(implicit fm: Materializer = systemMaterializer): Future[ServerBinding] =
+    handlerDispatcherError(settings) match {
+      case Some(error) => Future.failed(error)
+      case None        => bindAndHandleValidated(handler, interface, port, connectionContext, settings, log)
+    }
+
+  private def bindAndHandleValidated(
+    handler:   Flow[HttpRequest, HttpResponse, Any],
+    interface: String, port: Int,
+    connectionContext: ConnectionContext,
+    settings:          ServerSettings,
+    log:               LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
     if (settings.http2Enabled)
       log.warning(s"Binding with a connection source not supported with HTTP/2. Falling back to HTTP/1.1 for port [$port].")
 

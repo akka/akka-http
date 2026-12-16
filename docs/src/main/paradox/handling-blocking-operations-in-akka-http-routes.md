@@ -136,10 +136,15 @@ There is good documentation available in Akka docs section,
 
 ## Running the request handler on a separate dispatcher
 
-Instead of isolating individual blocking operations, the whole request handler, including a route,
+Instead of isolating individual blocking operations, the request handler (a function, a flow or a route)
 can be run on a dispatcher of its own, using the `akka.http.server.handler-dispatcher` setting or
 `ServerSettings.withHandlerDispatcher`. This keeps the work of the handler away from the dispatcher
-used for the connection handling.
+used for the connection handling. For HTTP/1.1 this adds an asynchronous boundary between the connection
+handling and the handler, which costs a little for each request. Binding fails if the dispatcher does not exist.
+
+For a route, the handler dispatcher only runs the route itself. Futures started in the route, for example with
+`onComplete` or `complete(Future)`, run on the execution context the route was converted with. Use
+`Route.toFlow(route, executionContext, materializer)` with the dispatcher as `executionContext` to use it there too.
 
 This does not make blocking calls safe on a dispatcher not meant for blocking, it only moves
 the handler. Blocking calls still need a dispatcher configured as described above.
