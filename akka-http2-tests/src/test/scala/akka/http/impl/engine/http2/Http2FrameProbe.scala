@@ -118,13 +118,12 @@ private[http] object Http2FrameProbe extends Matchers {
       def expectNoBytes(timeout: FiniteDuration): Unit = probe.expectNoBytes(timeout)
 
       def expect[T <: FrameEvent]()(implicit tag: ClassTag[T]): T = {
-        // Not supporting large frames or high streamId's here for now, throw when we encounter those.
+        // Not supporting large frames here for now, throw when we encounter those.
         probe.expectBytes(2) should be(ByteString(0, 0))
         val length = probe.expectByte()
         val _type = FrameType.byId(probe.expectByte()).get
         val flags = new ByteFlag(probe.expectByte())
-        probe.expectBytes(3) should be(ByteString(0, 0, 0))
-        val streamId = probe.expectByte()
+        val streamId = new ByteReader(probe.expectBytes(4)).readIntBE()
         val payload = probe.expectBytes(length)
         val frame = Http2FrameParsing.parseFrame(_type, flags, streamId, new ByteReader(payload), system.log)
         frame shouldBe a[T]
