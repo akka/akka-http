@@ -111,8 +111,10 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
 
   /** The error to bind with if the configured handler dispatcher does not exist */
   @InternalApi private[http] def handlerDispatcherError(settings: ServerSettings): Option[Throwable] =
-    settings.handlerDispatcher.filterNot(system.dispatchers.hasDispatcher).map(id =>
-      new IllegalArgumentException(s"Configured handler-dispatcher [$id] does not exist"))
+    settings.handlerDispatcher.flatMap { id =>
+      Try(system.dispatchers.lookup(id)).failed.toOption.map(cause =>
+        new IllegalArgumentException(s"Configured handler-dispatcher [$id] cannot be used: ${cause.getMessage}", cause))
+    }
 
   private def fuseServerFlow(
     baseFlow: ServerLayerBidiFlow,
