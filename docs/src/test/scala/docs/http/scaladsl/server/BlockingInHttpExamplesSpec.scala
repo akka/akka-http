@@ -5,7 +5,10 @@
 package docs.http.scaladsl.server
 
 import akka.actor.ActorSystem
+import akka.http.scaladsl.Http
 import akka.http.scaladsl.server.{ Directives, Route }
+import akka.http.scaladsl.settings.ServerSettings
+import akka.stream.SystemMaterializer
 import docs.CompileOnlySpec
 
 import scala.concurrent.Future
@@ -49,6 +52,19 @@ class BlockingInHttpExamplesSpec extends AnyWordSpec with CompileOnlySpec
       }
     }
     //#blocking-example-in-dedicated-dispatcher
+  }
+
+  compileOnlySpec {
+    val system: ActorSystem = ActorSystem()
+    implicit val classicSystem: ActorSystem = system
+    val route: Route = complete("ok")
+
+    //#handler-dispatcher
+    val dispatcher = system.dispatchers.lookup("my-dispatcher")
+    Http().newServerAt("localhost", 8080)
+      .withSettings(ServerSettings(system).withHandlerDispatcher(Some("my-dispatcher")))
+      .bind(Route.toFunction(route, dispatcher, SystemMaterializer(system).materializer))
+    //#handler-dispatcher
   }
 
 }

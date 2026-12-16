@@ -156,19 +156,9 @@ or `entity(as[T])` on a streamed body, run on the execution context the route wa
 dispatcher there too, convert the route with it and bind the result:
 
 Scala
-:   ```scala
-    val dispatcher = system.dispatchers.lookup("my-dispatcher")
-    Http().newServerAt("localhost", 8080)
-      .withSettings(ServerSettings(system).withHandlerDispatcher(Some("my-dispatcher")))
-      .bind(Route.toFunction(route, dispatcher, SystemMaterializer(system).materializer))
-    ```
+:   @@snip [BlockingInHttpExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/BlockingInHttpExamplesSpec.scala) { #handler-dispatcher }
 
 Java
-:   ```java
-    ExecutionContextExecutor dispatcher = system.dispatchers().lookup("my-dispatcher");
-    Http.get(system).newServerAt("localhost", 8080)
-        .withSettings(ServerSettings.create(system).withHandlerDispatcher(Optional.of("my-dispatcher")))
-        .bind(route.handler(system, dispatcher, SystemMaterializer.get(system).materializer()));
-    ```
+:   @@snip [BlockingInHttpExamples.java](/docs/src/test/java/docs/http/javadsl/server/BlockingInHttpExamples.java) { #handler-dispatcher }
 
 Use `bind` with the function, not `bindFlow`, so that HTTP/2 is used on an HTTP/2 enabled server.

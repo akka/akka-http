@@ -60,9 +60,10 @@ class Http2HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
         "127.0.0.1", port = 0, HttpConnectionContext(), configured).futureValue
       try {
         val upgradeRequest = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\n\r\n"
-        Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
+        val upgradeResponse = Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
           .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
-          .runWith(Sink.ignore)
+          .runWith(Sink.head)
+        upgradeResponse.futureValue.utf8String should include("101 Switching Protocols")
         handlerThread.future.futureValue should include("handler-dispatcher")
       } finally binding.terminate(1.second).futureValue
     }
