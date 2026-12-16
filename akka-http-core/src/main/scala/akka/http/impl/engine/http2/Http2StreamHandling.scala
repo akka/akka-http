@@ -135,21 +135,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
 
   private def isHeadRequest(stream: Http2SubStream): Boolean =
-    !isServer && stream.initialHeaders.keyValuePairs.exists { case (":method", "HEAD") => true; case _ => false }
+    !isServer && Http2StreamHandling.hasHeadMethod(stream.initialHeaders.keyValuePairs)
 
   /**
    * The content-length that the received DATA has to add up to (RFC 9113 section 8.1.1), or -1 if it is not checked.
    * Not checked for responses that have no body, where content-length describes the body that would have been sent.
    */
-  private def declaredContentLength(headers: ParsedHeadersFrame, headResponse: Boolean): Long = {
-    val lengths = headers.keyValuePairs.collect { case ("content-length", value: String) => value }
-    def noBody = headResponse || headers.keyValuePairs.exists {
-      case (":status", status: String) => status.startsWith("1") || status == "204" || status == "304"
-      case _                           => false
-    }
-    if (lengths.size != 1 || (!isServer && noBody)) -1L
-    else lengths.head.toLongOption.filter(_ >= 0).getOrElse(-1L)
-  }
+  private def declaredContentLength(headers: ParsedHeadersFrame, headResponse: Boolean): Long =
+    Http2StreamHandling.declaredContentLength(headers.keyValuePairs, isServer, headResponse)
 
   private def contentLengthException(streamId: Int, message: String): Throwable =
     new Http2Compliance.Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, message) with NoStackTrace
@@ -1251,6 +1244,77 @@ private[http2] object Http2StreamHandling {
     streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _],
     val refusedRequests: Seq[(Int, Map[AttributeKey[_], _])] = Nil)
     extends PeerClosedStreamException(streamId, errorCode)
+
+  /** True if the pairs contain `:method` with the value `HEAD`. Does not allocate for Vector and List. */
+  def hasHeadMethod(pairs: Seq[(String, AnyRef)]): Boolean = {
+    val indexed = pairs.isInstanceOf[IndexedSeq[_]]
+    val n = if (indexed) pairs.length else 0
+    var i = 0
+    var rest = pairs
+    while (if (indexed) i < n else rest.nonEmpty) {
+      val pair = if (indexed) pairs(i) else rest.head
+      if (indexed) i += 1 else rest = rest.tail
+      if (pair._1 == ":method" && "HEAD" == pair._2) return true
+    }
+    false
+  }
+
+  /**
+   * The declared content-length: exactly one String content-length that is a non-negative Long, else -1.
+   * Not checked for client responses without a body.
+   */
+  def declaredContentLength(pairs: Seq[(String, AnyRef)], isServer: Boolean, headResponse: Boolean): Long = {
+    val indexed = pairs.isInstanceOf[IndexedSeq[_]]
+    val n = if (indexed) pairs.length else 0
+    var i = 0
+    var rest = pairs
+    var count = 0
+    var value: String = null
+    var noBody = headResponse
+    while (if (indexed) i < n else rest.nonEmpty) {
+      val pair = if (indexed) pairs(i) else rest.head
+      if (indexed) i += 1 else rest = rest.tail
+      val key = pair._1
+      pair._2 match {
+        case v: String =>
+          if (key.length == 14 && key == "content-length") {
+            count += 1
+            value = v
+          } else if (key.length == 7 && key == ":status" && isNoBodyStatus(v)) noBody = true
+        case _ =>
+      }
+    }
+    if (count != 1 || (!isServer && noBody)) -1L
+    else parseNonNegativeLong(value)
+  }
+
+  // 1xx, 204 and 304
+  private def isNoBodyStatus(status: String): Boolean = {
+    val len = status.length
+    len > 0 && {
+      val c0 = status.charAt(0)
+      c0 == '1' || (len == 3 && (c0 == '2' || c0 == '3') && status.charAt(1) == '0' && status.charAt(2) == '4')
+    }
+  }
+
+  // Plain ASCII digits that cannot overflow are parsed directly, everything else is left to toLongOption.
+  private def parseNonNegativeLong(s: String): Long = {
+    val len = s.length
+    var result = 0L
+    var i = 0
+    var plain = len > 0 && len <= 18
+    while (plain && i < len) {
+      val c = s.charAt(i)
+      if (c >= '0' && c <= '9') result = result * 10 + (c - '0')
+      else plain = false
+      i += 1
+    }
+    if (plain) result
+    else {
+      val parsed = s.toLongOption
+      if (parsed.isDefined && parsed.get >= 0) parsed.get else -1L
+    }
+  }
 
   /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */
   final class OutgoingFailedException(cause: Throwable)
