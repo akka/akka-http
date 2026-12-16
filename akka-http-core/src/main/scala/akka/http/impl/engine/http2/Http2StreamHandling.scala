@@ -238,7 +238,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
     if (buffer.isDiscarding) {
       if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
-    } else if (isServer && !buffer.isEndStreamReceived && !buffer.wasPulled) abandonRequest(buffer)
+    } else if (isServer && !buffer.isEndStreamReceived && !buffer.wasRead) abandonRequest(buffer)
     else HalfClosedLocal(buffer)
 
   // The response is done before the request was received and nothing started to read it: drop the buffered data,
@@ -462,7 +462,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength, initialStreamWindow)
       // fabricate a frame, its padding is the peer window use that was not credited yet, so that the buffer credits it
       if (initialData.nonEmpty || initialPadding > 0) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData, initialPadding))
-      dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
+      dispatchSubstream(headers, Right(Source.fromGraph(subSource.source).mapMaterializedValue { m => buffer.markMaterialized(); m }), correlationAttributes)
       nextStateStream(buffer)
     }
 
@@ -861,12 +861,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var outstandingStreamWindow: Int = initialStreamWindow // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
 
-    private var pulled = false
-    /** True once a consumer has requested data from the entity, the entity is being read then. */
-    def wasPulled: Boolean = pulled
+    // Set when user code materializes the entity source, which can run on any thread. The stage reads it when the
+    // response completes, which is after the route returned, so the write is visible by then.
+    @volatile private var materialized = false
+    def markMaterialized(): Unit = materialized = true
+    /** True once the entity source was materialized, the entity is being read then. */
+    def wasRead: Boolean = materialized
 
     def onPull(): Unit = {
-      pulled = true
       incomingStreamPulled(streamId)
     }
     override def onDownstreamFinish(cause: Throwable): Unit = {

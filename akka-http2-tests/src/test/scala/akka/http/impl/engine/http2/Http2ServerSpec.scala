@@ -714,6 +714,34 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           entityDataIn.expectComplete()
           network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
         }
+        "keep delivering the request entity to a consumer that materialized it before the response completed but did not pull yet" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          entityDataIn // materialize the request entity without demand
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.Accepted))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("def"))
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          entityDataIn.expectBytes(ByteString("abcdefghi"))
+          entityDataIn.expectComplete()
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+        }
+        "keep the request data of a materialized entity that never pulls and credit it when the response completes" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withRequestEntityChunkSize(10000))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("a"))
+          entityDataIn // materialize the request entity without demand
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.sendDATAInFrames(TheStreamId, 30000)
+
+          network.sendDATA(TheStreamId, endStream = true, ByteString("end"))
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+          // the entity was not abandoned, so a later read gets all data
+          entityDataIn.expectBytes(30004).length should ===(30004)
+          entityDataIn.expectComplete()
+        }
         "return credit for buffered request data and free the stream slot when the response completes while the entity is unread" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
             super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1))
