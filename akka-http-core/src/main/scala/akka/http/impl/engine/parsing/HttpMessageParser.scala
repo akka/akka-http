@@ -243,7 +243,9 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   protected final def parseChunk(input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long): StateResult =
     parseChunkSize(input, offset, isLastMessage, totalBytesRead, 0L, sizeStarted = false, sizeAfterWsp = false, sizeLineLength = 0)
 
-  // Progress of the current parseChunkSize call. Fields instead of local vars, so no reference cells are allocated per read.
+  // Progress of the current parseChunkSize call. Fields save three reference cells per call. They are safe because the
+  // next chunk, and the next message when input remains, are reached through a Trampoline, so no nested call runs
+  // between the writes and the read in the catch.
   private[this] var sizeCursor = 0
   private[this] var sizeValue = 0L
   private[this] var sizeWsp = false
