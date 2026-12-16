@@ -133,3 +133,32 @@ parts of an app. In this case, bad behaviour of blocking operations.
 
 There is good documentation available in Akka docs section,
 @extref[Blocking needs careful management](akka-docs:dispatchers.html#blocking-needs-careful-management).
+
+## Running the request handler on a separate dispatcher
+
+Instead of isolating individual blocking operations, the request handler (a function, a flow or a route)
+can be run on a dispatcher of its own, using the `akka.http.server.handler-dispatcher` setting or
+`ServerSettings.withHandlerDispatcher`. This keeps the work of the handler away from the dispatcher
+used for the connection handling. Binding fails if the dispatcher does not exist.
+
+For HTTP/1.1 this adds an asynchronous boundary between the connection handling and the handler, which costs
+a little for each request, unless the connection stream already runs on that dispatcher, for example because
+the server is bound with a materializer using it. The boundary sets the dispatcher and the input buffer of the handler.
+For HTTP/2 each request is submitted to the dispatcher as a task, instead of to `system.dispatcher`.
+
+Only the handler is moved: connection handling, streamed request or response entities and the flows of
+WebSocket or other upgrades still run on the dispatcher of the connection. The setting does not apply to
+`connectionSource` or `serverLayer`, where the application runs the handler itself.
+
+For a route, the handler dispatcher runs the route up to the first asynchronous step. Futures started in the route,
+for example with `onComplete` or `complete(Future)`, and the inner route of asynchronous directives, such as `onSuccess`
+or `entity(as[T])` on a streamed body, run on the execution context the route was converted with. To use the
+dispatcher there too, convert the route with it and bind the result:
+
+Scala
+:   @@snip [BlockingInHttpExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/BlockingInHttpExamplesSpec.scala) { #handler-dispatcher }
+
+Java
+:   @@snip [BlockingInHttpExamples.java](/docs/src/test/java/docs/http/javadsl/server/BlockingInHttpExamples.java) { #handler-dispatcher }
+
+Use `bind` with the function, not `bindFlow`, so that HTTP/2 is used on an HTTP/2 enabled server.

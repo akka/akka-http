@@ -57,7 +57,18 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
     interface: String, port: Int = DefaultPortForProtocol,
     connectionContext: ConnectionContext,
     settings:          ServerSettings    = ServerSettings(system),
-    log:               LoggingAdapter    = system.log)(implicit fm: Materializer): Future[ServerBinding] = {
+    log:               LoggingAdapter    = system.log)(implicit fm: Materializer): Future[ServerBinding] =
+    http.handlerDispatcherError(settings) match {
+      case Some(error) => Future.failed(error)
+      case None        => bindAndHandleAsyncValidated(handler, interface, port, connectionContext, settings, log)
+    }
+
+  private def bindAndHandleAsyncValidated(
+    handler:   HttpRequest => Future[HttpResponse],
+    interface: String, port: Int,
+    connectionContext: ConnectionContext,
+    settings:          ServerSettings,
+    log:               LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
 
     val httpPlusSwitching: HttpPlusSwitching =
       if (connectionContext.isSecure) httpsWithAlpn(connectionContext.asInstanceOf[HttpsConnectionContext])
@@ -70,11 +81,12 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
     val handlerWithErrorHandling = withErrorHandling(log, handler)
 
+    val http1Handler = Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handlerWithErrorHandling, settings, log))
     val http1: HttpImplementation =
-      Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handlerWithErrorHandling, settings, log))
+      http.handlerOnDispatcher(http1Handler, settings)
         .joinMat(GracefulTerminatorStage(system, settings) atop http.serverLayer(settings, log = log))(Keep.right)
     val http2: HttpImplementation =
-      Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handlerWithErrorHandling)(system.dispatcher)
+      Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handlerWithErrorHandling)(handlerExecutionContext(settings))
         .joinMat(Http2Blueprint.serverStackTls(settings, log, telemetry, Http().dateHeaderRendering))(Keep.right)
 
     val masterTerminator = new MasterServerTerminator(log)
@@ -115,6 +127,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         ))(fm.executionContext)
       }.to(Sink.ignore).run()
   }
+
+  private def handlerExecutionContext(settings: ServerSettings): ExecutionContext =
+    settings.handlerDispatcher.fold[ExecutionContext](system.dispatcher)(system.dispatchers.lookup)
 
   private def withErrorHandling(log: LoggingAdapter, handler: HttpRequest => Future[HttpResponse]): HttpRequest => Future[HttpResponse] = { request =>
     try {
@@ -167,7 +182,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
               Flow[HttpRequest]
                 .watchTermination()(Keep.right)
                 .prepend(injectedRequest)
-                .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handler)(system.dispatcher))
+                .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handler)(handlerExecutionContext(settings)))
                 // the settings from the header are injected into the blueprint as initial demuxer settings
                 .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry, Http().dateHeaderRendering))(Keep.left))
 

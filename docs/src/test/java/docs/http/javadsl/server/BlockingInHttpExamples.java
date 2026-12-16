@@ -6,11 +6,15 @@ package docs.http.javadsl.server;
 
 import akka.actor.ActorSystem;
 import akka.dispatch.MessageDispatcher;
+import akka.http.javadsl.Http;
 import akka.http.javadsl.model.HttpResponse;
 import akka.http.javadsl.server.Route;
+import akka.http.javadsl.settings.ServerSettings;
+import akka.stream.SystemMaterializer;
 import akka.http.javadsl.testkit.JUnitRouteTest;
 import org.junit.Test;
 
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 //#blocking-example-in-default-dispatcher
@@ -66,4 +70,14 @@ public class BlockingInHttpExamples extends JUnitRouteTest {
         //#blocking-example-in-dedicated-dispatcher
     }
 
+
+    void handlerDispatcher(Route route) {
+        final ActorSystem system = ActorSystem.create();
+        //#handler-dispatcher
+        final MessageDispatcher dispatcher = system.dispatchers().lookup("my-dispatcher");
+        Http.get(system).newServerAt("localhost", 8080)
+            .withSettings(ServerSettings.create(system).withHandlerDispatcher(Optional.of("my-dispatcher")))
+            .bind(route.handler(system, dispatcher, SystemMaterializer.get(system).materializer()));
+        //#handler-dispatcher
+    }
 }

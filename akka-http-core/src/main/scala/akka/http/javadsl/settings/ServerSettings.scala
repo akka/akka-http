@@ -55,6 +55,7 @@ import scala.jdk.OptionConverters._
   def getTerminationDeadlineExceededResponse: akka.http.javadsl.model.HttpResponse
   def getParsingErrorHandler: String
   def getStreamCancellationDelay: FiniteDuration
+  def getHandlerDispatcher: Optional[String]
   def http2Enabled: Boolean
 
   // ---
@@ -88,6 +89,7 @@ import scala.jdk.OptionConverters._
   def withParsingErrorHandler(newValue: String): ServerSettings = self.copy(parsingErrorHandler = parsingErrorHandler)
   def withStreamCancellationDelay(newValue: FiniteDuration): ServerSettings = self.copy(streamCancellationDelay = newValue)
   def withHttp2Enabled(enabled: Boolean): ServerSettings = self.copy(http2Enabled = enabled)
+  def withHandlerDispatcher(newValue: Optional[String]): ServerSettings = self.copy(handlerDispatcher = newValue.toScala.filter(_.nonEmpty))
 }
 
 object ServerSettings extends SettingsCompanion[ServerSettings] {

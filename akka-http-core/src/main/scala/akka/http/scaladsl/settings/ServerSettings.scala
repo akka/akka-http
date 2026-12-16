@@ -4,6 +4,7 @@
 
 package akka.http.scaladsl.settings
 
+import java.util.Optional
 import java.util.Random
 import java.util.function.Supplier
 
@@ -57,6 +58,7 @@ abstract class ServerSettings private[akka] () extends akka.http.javadsl.setting
   def parsingErrorHandler: String
   def streamCancellationDelay: FiniteDuration
   def http2Enabled: Boolean
+  def handlerDispatcher: Option[String]
 
   /* Java APIs */
 
@@ -86,6 +88,7 @@ abstract class ServerSettings private[akka] () extends akka.http.javadsl.setting
     this.terminationDeadlineExceededResponse
   override def getParsingErrorHandler: String = this.parsingErrorHandler
   override def getStreamCancellationDelay: FiniteDuration = this.streamCancellationDelay
+  override def getHandlerDispatcher: Optional[String] = this.handlerDispatcher.toJava
   // ---
 
   // override for more specific return type
@@ -112,6 +115,7 @@ abstract class ServerSettings private[akka] () extends akka.http.javadsl.setting
   override def withParsingErrorHandler(newValue: String): ServerSettings = self.copy(parsingErrorHandler = newValue)
   override def withStreamCancellationDelay(newValue: FiniteDuration): ServerSettings = self.copy(streamCancellationDelay = newValue)
   override def withHttp2Enabled(enabled: Boolean): ServerSettings = self.copy(http2Enabled = enabled)
+  override def withHandlerDispatcher(newValue: Optional[String]): ServerSettings = self.copy(handlerDispatcher = newValue.toScala.filter(_.nonEmpty))
 
   // overloads for Scala idiomatic use
   def withTimeouts(newValue: ServerSettings.Timeouts): ServerSettings = self.copy(timeouts = newValue)
@@ -126,6 +130,7 @@ abstract class ServerSettings private[akka] () extends akka.http.javadsl.setting
   def withWebsocketSettings(newValue: WebSocketSettings): ServerSettings = self.copy(websocketSettings = newValue)
   def withSocketOptions(newValue: immutable.Seq[SocketOption]): ServerSettings = self.copy(socketOptions = newValue)
   def withHttp2Settings(newValue: Http2ServerSettings): ServerSettings = copy(http2Settings = newValue)
+  def withHandlerDispatcher(newValue: Option[String]): ServerSettings = self.copy(handlerDispatcher = newValue.filter(_.nonEmpty))
 
   // Scala-only lenses
   def mapHttp2Settings(f: Http2ServerSettings => Http2ServerSettings): ServerSettings = withHttp2Settings(f(this.http2Settings))

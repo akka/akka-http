@@ -109,13 +109,37 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   private def delayCancellationStage(settings: ServerSettings): BidiFlow[SslTlsOutbound, SslTlsOutbound, SslTlsInbound, SslTlsInbound, NotUsed] =
     BidiFlow.fromFlows(Flow[SslTlsOutbound], StreamUtils.delayCancellation(settings.lingerTimeout))
 
+  /** The error to bind with if the configured handler dispatcher does not exist */
+  @InternalApi private[http] def handlerDispatcherError(settings: ServerSettings): Option[Throwable] =
+    settings.handlerDispatcher.flatMap { id =>
+      Try(system.dispatchers.lookup(id)).failed.toOption.map(cause =>
+        new IllegalArgumentException(s"Configured handler-dispatcher [$id] cannot be used: ${cause.getMessage}", cause))
+    }
+
+  /**
+   * Runs the handler on the configured handler dispatcher, with an async boundary unless the stream
+   * it is part of already runs on that dispatcher.
+   */
+  @InternalApi private[http] def handlerOnDispatcher(
+    handler:  Flow[HttpRequest, HttpResponse, Any],
+    settings: ServerSettings): Flow[HttpRequest, HttpResponse, Any] =
+    settings.handlerDispatcher match {
+      case None => handler
+      case Some(dispatcher) =>
+        Flow.fromMaterializer { (_, attributes) =>
+          if (attributes.get[ActorAttributes.Dispatcher].exists(_.dispatcher == dispatcher)) handler
+          else handler.async(dispatcher, 1)
+        }
+    }
+
   private def fuseServerFlow(
     baseFlow: ServerLayerBidiFlow,
-    handler:  Flow[HttpRequest, HttpResponse, Any]): ServerLayerFlow =
+    handler:  Flow[HttpRequest, HttpResponse, Any],
+    settings: ServerSettings): ServerLayerFlow =
     Flow.fromGraph(
       Flow[HttpRequest]
         .watchTermination()(Keep.right)
-        .via(handler)
+        .via(handlerOnDispatcher(handler, settings))
         .watchTermination() { (termWatchBefore, termWatchAfter) =>
           // flag termination when the user handler has gotten (or has emitted) termination
           // signals in both directions
@@ -222,13 +246,24 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     interface: String, port: Int = DefaultPortForProtocol,
     connectionContext: ConnectionContext = defaultServerHttpContext,
     settings:          ServerSettings    = ServerSettings(system),
-    log:               LoggingAdapter    = system.log)(implicit fm: Materializer = systemMaterializer): Future[ServerBinding] = {
+    log:               LoggingAdapter    = system.log)(implicit fm: Materializer = systemMaterializer): Future[ServerBinding] =
+    handlerDispatcherError(settings) match {
+      case Some(error) => Future.failed(error)
+      case None        => bindAndHandleValidated(handler, interface, port, connectionContext, settings, log)
+    }
+
+  private def bindAndHandleValidated(
+    handler:   Flow[HttpRequest, HttpResponse, Any],
+    interface: String, port: Int,
+    connectionContext: ConnectionContext,
+    settings:          ServerSettings,
+    log:               LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
     if (settings.http2Enabled)
       log.warning(s"Binding with a connection source not supported with HTTP/2. Falling back to HTTP/1.1 for port [$port].")
 
     val fullLayer: Flow[ByteString, ByteString, (Future[Done], ServerTerminator)] =
 
-      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log), handler)
+      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log), handler, settings)
 
     val masterTerminator = new MasterServerTerminator(log)
 
