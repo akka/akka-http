@@ -192,6 +192,9 @@ The limit of 100 applies only until the first SETTINGS frame and cannot be confi
 Further requests wait until a stream completes or the first SETTINGS frame arrives.
 
 If the first SETTINGS frame has `SETTINGS_MAX_CONCURRENT_STREAMS`, the value of the server replaces the limit, whether it is higher or lower than 100.
+The client may already have opened up to 100 streams before it processes that frame, and these streams stay open.
+A server limit below 100 can therefore see more concurrent streams than it announced, at first.
+The server then refuses the excess streams with `REFUSED_STREAM`, and the client handles that reset as described in the section about `RST_STREAM` before the response.
 If the frame does not have the setting, the server announced no limit, and the client opens as many streams as the caller offers requests.
 A later SETTINGS frame without the setting keeps the limit that is in place.
 A `SETTINGS_MAX_CONCURRENT_STREAMS` value of 2^31 or more, for example 2^32-1, also means no limit.
