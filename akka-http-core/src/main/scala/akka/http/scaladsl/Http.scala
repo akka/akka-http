@@ -121,7 +121,7 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     Flow.fromGraph(
       Flow[HttpRequest]
         .watchTermination()(Keep.right)
-        .via(settings.handlerDispatcher.fold(handler)(dispatcher => handler.async(dispatcher)))
+        .via(settings.handlerDispatcher.fold(handler)(dispatcher => handler.async(dispatcher, 1)))
         .watchTermination() { (termWatchBefore, termWatchAfter) =>
           // flag termination when the user handler has gotten (or has emitted) termination
           // signals in both directions
