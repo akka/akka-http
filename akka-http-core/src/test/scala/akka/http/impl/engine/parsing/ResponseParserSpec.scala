@@ -337,10 +337,11 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       val chunkSize = 65000
       val chunk = "%x\r\n".format(chunkSize) + "x".repeat(chunkSize) + "\r\n"
       val input = ByteString(rawStart + chunk.repeat(4) + "0\r\n\r\n")
-      // Separate arrays, so the parser sees a chunk of fragments as real reads produce.
+      // Separate arrays, so the parser sees a chain of fragments as real reads produce.
       val pieces = input.grouped(8).map(piece => ByteString.fromArray(piece.toArray)).toVector
       val (allocated, messageEnds) = feedAndMeasure(pieces)
       messageEnds shouldEqual 1
+      info(s"allocated $allocated bytes")
       // Copying the buffered chunk data on every piece would allocate more than a gigabyte.
       allocated should be < 64L * 1024 * 1024
     }
@@ -482,6 +483,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           val extension = "a".repeat(255)
           val input = ByteString(rawStart + "%x;%s\r\n".format(chunkSize, extension) + "x".repeat(chunkSize) + "\r\n0\r\n\r\n")
           val pieces = input.map(b => ByteString.fromArray(Array(b))).toVector
+          // The first run warms up the JVM and the stream machinery, so that only the second is measured.
+          feedAndMeasure(pieces)
           val (allocated, messageEnds) = feedAndMeasure(pieces)
           messageEnds shouldEqual 1
           info(s"allocated $allocated bytes")
@@ -694,7 +697,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
     }
 
     val rawStart = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-    // Re-parsing the size line and extension on every read adds about 9 MB, the current code allocates about 4 MB.
+    // Re-parsing the size line and extension on every read adds about 9 MB. A warm JVM allocates about 4 MB here, so the test measures a second run.
     val AllocationBound = 8L * 1024 * 1024
 
     def session(piece: String) = SessionBytes(TLSPlacebo.dummySession, ByteString(piece))

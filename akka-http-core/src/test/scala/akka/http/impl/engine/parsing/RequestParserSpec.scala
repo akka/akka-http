@@ -513,6 +513,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           val pieces = input.grouped(8).map(piece => ByteString.fromArray(piece.toArray)).toVector
           val (allocated, messageEnds) = feedAndMeasure(pieces)
           messageEnds shouldEqual 1
+          info(s"allocated $allocated bytes")
           // Copying the buffered chunk data on every piece would allocate more than a gigabyte.
           allocated should be < 64L * 1024 * 1024
         }
@@ -522,6 +523,8 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           val extension = "a".repeat(255)
           val input = ByteString(rawStart + "%x;%s\r\n".format(chunkSize, extension) + "x".repeat(chunkSize) + "\r\n0\r\n\r\n")
           val pieces = input.map(b => ByteString.fromArray(Array(b))).toVector
+          // The first run warms up the JVM and the stream machinery, so that only the second is measured.
+          feedAndMeasure(pieces)
           val (allocated, messageEnds) = feedAndMeasure(pieces)
           messageEnds shouldEqual 1
           info(s"allocated $allocated bytes")
@@ -1299,7 +1302,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       (after.map { case (id, bytes) => bytes - before.getOrElse(id, 0L) }.sum, messageEnds)
     }
 
-    // Re-parsing the size line and extension on every read adds about 9 MB, the current code allocates about 4 MB.
+    // Re-parsing the size line and extension on every read adds about 9 MB. A warm JVM allocates about 4 MB here, so the test measures a second run.
     val AllocationBound = 8L * 1024 * 1024
 
     def session(piece: String) = SessionBytes(TLSPlacebo.dummySession, ByteString(piece))
