@@ -5,13 +5,14 @@
 package akka.http.impl.engine.http2
 
 import akka.http.impl.util.AkkaSpecWithMaterializer
-import akka.http.scaladsl.Http
+import akka.http.scaladsl.{ Http, HttpConnectionContext }
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.settings.ServerSettings
 import akka.stream.OverflowStrategy
-import akka.stream.scaladsl.{ Keep, Sink, Source }
+import akka.stream.scaladsl.{ Keep, Sink, Source, Tcp }
+import akka.util.ByteString
 
-import scala.concurrent.Future
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 
 class Http2HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
@@ -51,6 +52,19 @@ class Http2HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     }
     "run the handler on that dispatcher for HTTP/1.1 requests" in {
       handlerThread(configured, http2 = false) should include("handler-dispatcher")
+    }
+    "run the handler on that dispatcher after an h2c upgrade" in {
+      val handlerThread = Promise[String]()
+      val binding = Http2().bindAndHandleAsync(
+        _ => { handlerThread.trySuccess(threadName); Future.successful(HttpResponse()) },
+        "127.0.0.1", port = 0, HttpConnectionContext(), configured).futureValue
+      try {
+        val upgradeRequest = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\n\r\n"
+        Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+          .runWith(Sink.ignore)
+        handlerThread.future.futureValue should include("handler-dispatcher")
+      } finally binding.terminate(1.second).futureValue
     }
     "run a route on that dispatcher" in {
       import akka.http.scaladsl.server.Directives._

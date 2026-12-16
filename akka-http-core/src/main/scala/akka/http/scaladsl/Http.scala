@@ -116,6 +116,22 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
         new IllegalArgumentException(s"Configured handler-dispatcher [$id] cannot be used: ${cause.getMessage}", cause))
     }
 
+  /**
+   * Runs the handler on the configured handler dispatcher, with an async boundary unless the stream
+   * it is part of already runs on that dispatcher.
+   */
+  @InternalApi private[http] def handlerOnDispatcher(
+    handler:  Flow[HttpRequest, HttpResponse, Any],
+    settings: ServerSettings): Flow[HttpRequest, HttpResponse, Any] =
+    settings.handlerDispatcher match {
+      case None => handler
+      case Some(dispatcher) =>
+        Flow.fromMaterializer { (_, attributes) =>
+          if (attributes.get[ActorAttributes.Dispatcher].exists(_.dispatcher == dispatcher)) handler
+          else handler.async(dispatcher, 1)
+        }
+    }
+
   private def fuseServerFlow(
     baseFlow: ServerLayerBidiFlow,
     handler:  Flow[HttpRequest, HttpResponse, Any],
@@ -123,7 +139,7 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     Flow.fromGraph(
       Flow[HttpRequest]
         .watchTermination()(Keep.right)
-        .via(settings.handlerDispatcher.fold(handler)(dispatcher => handler.async(dispatcher, 1)))
+        .via(handlerOnDispatcher(handler, settings))
         .watchTermination() { (termWatchBefore, termWatchAfter) =>
           // flag termination when the user handler has gotten (or has emitted) termination
           // signals in both directions

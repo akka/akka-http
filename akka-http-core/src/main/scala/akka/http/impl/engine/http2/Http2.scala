@@ -83,7 +83,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
     val http1Handler = Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handlerWithErrorHandling, settings, log))
     val http1: HttpImplementation =
-      settings.handlerDispatcher.fold(http1Handler)(http1Handler.async(_, 1))
+      http.handlerOnDispatcher(http1Handler, settings)
         .joinMat(GracefulTerminatorStage(system, settings) atop http.serverLayer(settings, log = log))(Keep.right)
     val http2: HttpImplementation =
       Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handlerWithErrorHandling)(handlerExecutionContext(settings))

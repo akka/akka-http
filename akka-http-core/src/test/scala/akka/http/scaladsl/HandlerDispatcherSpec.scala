@@ -7,7 +7,8 @@ package akka.http.scaladsl
 import akka.http.impl.util.AkkaSpecWithMaterializer
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.settings.ServerSettings
-import akka.stream.scaladsl.Flow
+import akka.stream.{ ActorAttributes, Attributes }
+import akka.stream.scaladsl.{ Flow, Sink, Source }
 
 import com.typesafe.config.ConfigFactory
 
@@ -32,6 +33,17 @@ class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     } finally binding.terminate(1.second).futureValue
   }
 
+  private def handlerIsolatedInOwnIsland(inheritedDispatcher: String): Boolean = {
+    val handler = Flow.fromMaterializer { (_, attributes) =>
+      Flow[HttpRequest].map(_ => HttpResponse(entity = attributes.attributeList.contains(Attributes.AsyncBoundary).toString))
+    }
+    val response = Source.single(HttpRequest())
+      .via(Http().handlerOnDispatcher(handler, ServerSettings(system).withHandlerDispatcher(Some("handler-dispatcher"))))
+      .addAttributes(ActorAttributes.dispatcher(inheritedDispatcher))
+      .runWith(Sink.head).futureValue
+    response.entity.toStrict(3.seconds).futureValue.data.utf8String.toBoolean
+  }
+
   private val configured = ServerSettings(system).withHandlerDispatcher(Some("handler-dispatcher"))
 
   "A server with a handler dispatcher" should {
@@ -43,6 +55,12 @@ class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     }
     "run a handler flow on that dispatcher" in {
       requestThreadName(configured)(_.bindFlow(Flow[HttpRequest].map(_ => HttpResponse(entity = threadName)))) should include("handler-dispatcher")
+    }
+    "not add an async boundary if the stream already runs on the dispatcher" in {
+      handlerIsolatedInOwnIsland(inheritedDispatcher = "handler-dispatcher") should ===(false)
+    }
+    "add an async boundary if the stream runs on another dispatcher" in {
+      handlerIsolatedInOwnIsland(inheritedDispatcher = "akka.actor.default-dispatcher") should ===(true)
     }
     "fail binding if the dispatcher does not exist" in {
       val bad = ServerSettings(system).withHandlerDispatcher(Some("no-such-dispatcher"))

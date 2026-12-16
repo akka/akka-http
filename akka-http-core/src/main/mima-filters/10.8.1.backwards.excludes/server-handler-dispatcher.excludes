@@ -1,7 +1,3 @@
 # new server setting handler-dispatcher
 ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.javadsl.settings.ServerSettings.getHandlerDispatcher")
-ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.javadsl.settings.ServerSettings.withHandlerDispatcher")
 ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.scaladsl.settings.ServerSettings.handlerDispatcher")
-ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.scaladsl.settings.ServerSettings.getHandlerDispatcher")
-ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.scaladsl.settings.ServerSettings.withHandlerDispatcher")
-ProblemFilters.exclude[Problem]("akka.http.impl.settings.ServerSettingsImpl*")
