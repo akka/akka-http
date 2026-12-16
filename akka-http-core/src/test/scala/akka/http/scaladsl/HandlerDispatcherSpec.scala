@@ -88,3 +88,27 @@ class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
     }
   }
 }
+
+class HandlerDispatcherMaterializerSpec extends AkkaSpecWithMaterializer("""
+    akka.stream.materializer.dispatcher = handler-dispatcher
+    handler-dispatcher {
+      type = Dispatcher
+      executor = "thread-pool-executor"
+      thread-pool-executor.fixed-pool-size = 2
+    }
+  """) {
+
+  "A server on a materializer that uses the handler dispatcher" should {
+    "not add an async boundary around the handler" in {
+      val settings = ServerSettings(system).withHandlerDispatcher(Some("handler-dispatcher"))
+      val handler = Flow.fromMaterializer { (_, attributes) =>
+        Flow[HttpRequest].map(_ => HttpResponse(entity = attributes.attributeList.contains(Attributes.AsyncBoundary).toString))
+      }
+      val binding = Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindFlow(handler).futureValue
+      try {
+        val response = Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")).futureValue
+        response.entity.toStrict(3.seconds).futureValue.data.utf8String should ===("false")
+      } finally binding.terminate(1.second).futureValue
+    }
+  }
+}

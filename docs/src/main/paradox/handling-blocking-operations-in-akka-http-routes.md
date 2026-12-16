@@ -143,7 +143,7 @@ used for the connection handling. Binding fails if the dispatcher does not exist
 
 For HTTP/1.1 this adds an asynchronous boundary between the connection handling and the handler, which costs
 a little for each request, unless the connection stream already runs on that dispatcher, for example because
-the server is bound with a materializer using it. The boundary replaces the dispatcher and input buffer attributes of a handler flow.
+the server is bound with a materializer using it. The boundary sets the dispatcher and the input buffer of the handler.
 For HTTP/2 each request is submitted to the dispatcher as a task, instead of to `system.dispatcher`.
 
 Only the handler is moved: connection handling, streamed request or response entities and the flows of
@@ -172,6 +172,3 @@ Java
     ```
 
 Use `bind` with the function, not `bindFlow`, so that HTTP/2 is used on an HTTP/2 enabled server.
-
-This does not make blocking calls safe on a dispatcher not meant for blocking, it only moves
-the handler. Blocking calls still need a dispatcher configured as described above.
