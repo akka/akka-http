@@ -15,7 +15,7 @@ import akka.http.scaladsl.unmarshalling.Unmarshal
 import akka.stream.scaladsl.Source
 import akka.util.ByteString
 import org.scalatest.concurrent.ScalaFutures
-import spray.json.{ JsArray, JsString, JsValue, JsonParser }
+import spray.json.{ JsArray, JsString, JsValue, JsonParser, JsonPrinter, PrettyPrinter }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import spray.json.RootJsonFormat
@@ -76,6 +76,17 @@ class SprayJsonSupportSpec extends AnyWordSpec with Matchers with ScalaFutures {
         case other                    => fail(s"Expected a strict TextMessage but got $other")
       }
     }
+    "honor the implicit JsonPrinter when Marshalling case class -> WebSocket Message" in {
+      implicit val printer: JsonPrinter = PrettyPrinter
+      val init = Example(TestString)
+
+      val message = Marshal(init).to[Message].futureValue
+
+      message match {
+        case TextMessage.Strict(text) => text should ===(PrettyPrinter(exampleFormat.write(init)))
+        case other                    => fail(s"Expected a strict TextMessage but got $other")
+      }
+    }
     "allow round trip via Marshal / Unmarshal case class <-> WebSocket Message" in {
       val init = Example(TestString)
 
@@ -110,6 +121,16 @@ class SprayJsonSupportSpec extends AnyWordSpec with Matchers with ScalaFutures {
       val result = sprayJsValueMessageUnmarshallerWithTimeout(100.millis).apply(message)
 
       result.failed.futureValue shouldBe a[java.util.concurrent.TimeoutException]
+    }
+    "fail Unmarshalling a strict WebSocket TextMessage with invalid JSON" in {
+      val message: Message = TextMessage.Strict("""{"username": """)
+
+      Unmarshal(message).to[Example].failed.futureValue shouldBe a[JsonParser.ParsingException]
+    }
+    "fail Unmarshalling a streamed WebSocket TextMessage with invalid JSON" in {
+      val message: Message = TextMessage(Source(List("""{"username": """, "nope}")))
+
+      Unmarshal(message).to[JsValue].failed.futureValue shouldBe a[JsonParser.ParsingException]
     }
     "fail Unmarshalling a WebSocket BinaryMessage" in {
       val message: Message = BinaryMessage(ByteString(s"""{"username": "$TestString"}"""))

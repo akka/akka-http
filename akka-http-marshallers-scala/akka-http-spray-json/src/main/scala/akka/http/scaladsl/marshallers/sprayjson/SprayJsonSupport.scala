@@ -86,8 +86,17 @@ trait SprayJsonSupport {
 
   /**
    * Maximum time to wait for a streamed WebSocket `TextMessage` to be fully received when unmarshalling it
-   * with the implicit message unmarshallers. Override to change the default of 5 seconds, or use
-   * `sprayJsonMessageUnmarshallerWithTimeout` / `sprayJsValueMessageUnmarshallerWithTimeout`.
+   * with the implicit message unmarshallers. Defaults to 5 seconds.
+   *
+   * To change it when importing the implicits, create your own support object and import from it instead of
+   * `SprayJsonSupport._`:
+   * {{{
+   * object MyJsonSupport extends SprayJsonSupport {
+   *   override protected def sprayJsonMessageStrictTimeout: FiniteDuration = 10.seconds
+   * }
+   * import MyJsonSupport._
+   * }}}
+   * Alternatively use `sprayJsonMessageUnmarshallerWithTimeout` / `sprayJsValueMessageUnmarshallerWithTimeout` explicitly.
    */
   protected def sprayJsonMessageStrictTimeout: FiniteDuration = 5.seconds
 

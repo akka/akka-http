@@ -117,6 +117,48 @@ Alternatively to marshal your types to pretty printed JSON, bring a `PrettyPrint
 
 To learn more about how spray-json works please refer to its [documentation][spray-json].
 
+## WebSocket messages
+
+`SprayJsonSupport` also provides a marshaller to a WebSocket `TextMessage` and an unmarshaller from a WebSocket
+`Message` for every type `T` that an implicit `spray.json.RootJsonWriter` and/or `spray.json.RootJsonReader` is available for,
+as well as for `JsValue` itself:
+
+```scala
+import akka.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._
+import akka.http.scaladsl.marshalling.Marshal
+import akka.http.scaladsl.model.ws.Message
+import akka.http.scaladsl.unmarshalling.Unmarshal
+
+val outgoing: Future[Message] = Marshal(myValue).to[Message]
+val incoming: Future[MyValue] = Unmarshal(message).to[MyValue]
+```
+
+Marshalling always produces a strict `TextMessage`, printed with the implicit `JsonPrinter` in scope (`CompactPrinter` by default,
+see @ref[Pretty printing](#pretty-printing)).
+
+When unmarshalling, both strict and streamed text messages are supported. Depending on message size, network chunking can turn any
+message into a streamed one when it arrives, so streamed messages are collected into a strict message first, which requires an implicit
+`Materializer` (an implicit `ActorSystem` is enough) and is bounded by a timeout of 5 seconds by default. To use a different timeout, either
+use `sprayJsonMessageUnmarshallerWithTimeout` / `sprayJsValueMessageUnmarshallerWithTimeout` explicitly:
+
+```scala
+val incoming: Future[MyValue] = sprayJsonMessageUnmarshallerWithTimeout[MyValue](10.seconds).apply(message)
+```
+
+or create your own support object overriding the default timeout, and import from that instead of `SprayJsonSupport._`:
+
+```scala
+object MyJsonSupport extends SprayJsonSupport {
+  override protected def sprayJsonMessageStrictTimeout: FiniteDuration = 10.seconds
+}
+import MyJsonSupport._
+```
+
+Invalid JSON fails the resulting future with a `spray.json.JsonParser.ParsingException`. A `BinaryMessage` is not unmarshalled, since
+JSON is expected to be sent as text; the binary data is drained and the future fails with an `IllegalArgumentException`.
+If you need to accept JSON in binary messages, collect the data yourself (e.g. with `BinaryMessage.toStrict`) and unmarshal the
+resulting `ByteString` with the `FromByteStringUnmarshaller` that `SprayJsonSupport` also provides.
+
 @@@
 
 [spray-json]: https://github.com/spray/spray-json
