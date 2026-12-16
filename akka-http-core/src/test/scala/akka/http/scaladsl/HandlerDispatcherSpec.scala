@@ -50,6 +50,10 @@ class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
       ex shouldBe an[IllegalArgumentException]
       ex.getMessage should include("no-such-dispatcher")
     }
+    "clear the dispatcher with None or an empty value" in {
+      configured.withHandlerDispatcher(None).handlerDispatcher should ===(None)
+      configured.withHandlerDispatcher(Some("")).handlerDispatcher should ===(None)
+    }
     "have no dispatcher by default" in {
       ServerSettings(system).handlerDispatcher should ===(None)
     }

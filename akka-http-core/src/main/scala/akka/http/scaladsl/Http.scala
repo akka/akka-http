@@ -109,8 +109,8 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   private def delayCancellationStage(settings: ServerSettings): BidiFlow[SslTlsOutbound, SslTlsOutbound, SslTlsInbound, SslTlsInbound, NotUsed] =
     BidiFlow.fromFlows(Flow[SslTlsOutbound], StreamUtils.delayCancellation(settings.lingerTimeout))
 
-  /** INTERNAL API: the error to bind with if the configured handler dispatcher does not exist */
-  private[http] def handlerDispatcherError(settings: ServerSettings): Option[Throwable] =
+  /** The error to bind with if the configured handler dispatcher does not exist */
+  @InternalApi private[http] def handlerDispatcherError(settings: ServerSettings): Option[Throwable] =
     settings.handlerDispatcher.filterNot(system.dispatchers.hasDispatcher).map(id =>
       new IllegalArgumentException(s"Configured handler-dispatcher [$id] does not exist"))
 

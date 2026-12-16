@@ -141,6 +141,9 @@ can be run on a dispatcher of its own, using the `akka.http.server.handler-dispa
 `ServerSettings.withHandlerDispatcher`. This keeps the work of the handler away from the dispatcher
 used for the connection handling. For HTTP/1.1 this adds an asynchronous boundary between the connection
 handling and the handler, which costs a little for each request. Binding fails if the dispatcher does not exist.
+Only the handler is moved: connection handling and streamed request or response entities still run on the
+dispatcher of the connection. The setting does not apply to `connectionSource` or `serverLayer`, where the
+application runs the handler itself.
 
 For a route, the handler dispatcher only runs the route itself. Futures started in the route, for example with
 `onComplete` or `complete(Future)`, run on the execution context the route was converted with. Use
