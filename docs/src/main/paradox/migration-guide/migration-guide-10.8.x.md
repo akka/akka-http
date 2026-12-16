@@ -67,6 +67,16 @@ exceeded.
   the response, discards the rest of the request data, and then resets the stream with `RST_STREAM` (`NO_ERROR`).
   Requests rejected with `400`, `414` or `431` whose body has not been fully received are reset with
   `RST_STREAM` (`NO_ERROR`) after the response in the same way.
+* When a route completes its response before the request entity was fully received and no code started to read the
+  entity, the server fails the entity, drops the request data that it still holds, and frees the stream. It does not
+  reset the stream. The client may keep sending the rest of the request, which the server discards. An entity counts
+  as read once a route ran its `dataBytes` stream, even if that stream did not request data yet. A route that
+  reads the entity keeps receiving the data, and the stream stays open until the entity ends or is cancelled.
+* The server remembers at most 1000 streams that wait for the end of their discarded request. Beyond that, it sends
+  `RST_STREAM` (`NO_ERROR`) for the oldest one, as RFC 9113 section 8.1 allows.
+* An unread entity is already failed when the response completes, so cancelling it afterwards causes no reset. An
+  entity that was fully received but is never read or discarded holds its stream slot and data, so routes should
+  consume or discard the request entity.
 
 ## HTTP/2 header validation
 

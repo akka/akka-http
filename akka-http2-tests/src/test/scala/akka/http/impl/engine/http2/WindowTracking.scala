@@ -69,6 +69,12 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
     expectNoBytes(100.millis)
   }
 
+  /** Sends a PING and collects the frames up to its ack, tracking WINDOW_UPDATEs. The ack itself is not included. */
+  def collectFramesUntilPingAck(): Vector[FrameEvent] = {
+    sendFrame(PingFrame(ack = false, ByteString(8, 7, 6, 5, 4, 3, 2, 1)))
+    collectFramesUntil(_.isInstanceOf[PingFrame]).init
+  }
+
   def sendWindowFullOfData(streamId: Int): Int = {
     val dataLength = remainingWindowForIncomingData(streamId)
     sendDATA(streamId, endStream = false, ByteString(Array.fill[Byte](dataLength)(23)))

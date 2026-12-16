@@ -191,6 +191,21 @@ class Http2ClientServerSpec extends AkkaSpecWithMaterializer(
       response.entity.dataBytes.runWith(Sink.ignore).failed.futureValue.getMessage should include("content-length")
     }
 
+    "deliver the request entity to a route that started reading it before it completed the response" in new TestSetup {
+      (1 to 10).foreach { i =>
+        val requestPub = sendClientRequestWithEntityStream(s"request-$i")
+        val serverRequest = expectServerRequest()
+        // the response completes right after the entity was materialized, before the first data arrives
+        val stored = serverRequest.request.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+        serverRequest.sendResponse(HttpResponse(StatusCodes.Accepted))
+        expectClientResponse().status shouldBe StatusCodes.Accepted
+
+        requestPub.sendNext(ByteString("abc"))
+        requestPub.sendNext(ByteString("def"))
+        requestPub.sendComplete()
+        stored.futureValue shouldBe ByteString("abcdef")
+      }
+    }
     "accept a response to a HEAD request that has a content-length" in new TestSetup {
       sendClientRequest(HttpRequest(HttpMethods.HEAD))
       expectServerRequest().sendResponse(HttpResponse(entity = "pong"))

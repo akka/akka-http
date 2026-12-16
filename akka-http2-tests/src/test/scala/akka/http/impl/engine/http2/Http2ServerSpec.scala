@@ -414,6 +414,45 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         protected def sendRequest(): Unit =
           network.sendRequestHEADERS(TheStreamId, request, endStream = false)
       }
+      abstract class ResponseBodySetup extends WaitingForRequestData {
+        // request data that is released while the response waits for window must credit the peer at once
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        // large frames are not supported by `expect`, so skip over HEADERS and WINDOW_UPDATE frames
+        def nextData(): (Boolean, Int) = {
+          var header = network.expectFrameHeader()
+          while (header.frameType != FrameType.DATA) {
+            assert(header.frameType == FrameType.HEADERS || header.frameType == FrameType.WINDOW_UPDATE, s"unexpected ${header.frameType}")
+            network.expectBytes(header.payloadLength)
+            header = network.expectFrameHeader()
+          }
+          (Flags.END_STREAM.isSet(header.flags), network.expectBytes(header.payloadLength).length)
+        }
+
+        // reads response DATA up to the stream window, then the sender has to wait for a WINDOW_UPDATE
+        def readResponseUpToStreamWindow(): Int = {
+          var received = 0
+          while (received < Http2Protocol.InitialWindowSize) received += nextData()._2
+          network.expectNoBytes(100.millis.dilated)
+          received
+        }
+
+        // reads the response up to the stream window, then grants more window so that the rest of the body is sent
+        def expectResponseBody(length: Int): Unit = {
+          var received = readResponseUpToStreamWindow()
+          network.sendWINDOW_UPDATE(TheStreamId, length)
+          network.sendWINDOW_UPDATE(0, length)
+          var last = false
+          while (!last) {
+            val (endStream, size) = nextData()
+            received += size
+            last = endStream
+          }
+          received should ===(length)
+          network.expectNoFramesExceptWindowUpdates()
+        }
+      }
       s"support stream for request entity data (min-collect-strict-entity-bytes = $minCollectStrictEntityBytes)" should {
         "send data frames to entity stream" inAssertAllStagesStopped new WaitingForRequestData {
           val data1 = ByteString("abcdef")
@@ -491,7 +530,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           frames should contain(DataFrame(TheStreamId, endStream = true, ByteString("too large")))
           frames.last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
         }
-        "reset the stream with NO_ERROR when the entity is cancelled after the response was sent" inAssertAllStagesStopped new WaitingForRequestData {
+        "reset the stream with NO_ERROR when an entity that is being read is cancelled after the response was sent" inAssertAllStagesStopped new WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))
           user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity("done")))
@@ -559,9 +598,18 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.remainingStreamWindowForIncomingData(TheStreamId) should ===(Http2Protocol.InitialWindowSize - 60000)
         }
         "ignore trailing HEADERS that arrive after RST_STREAM was sent" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))
+          // unread data whose credit shows that the cancel was processed before the response completes
+          network.sendDATAInFrames(TheStreamId, 40000)
           entityDataIn.cancel()
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+          }
           user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
           network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
 
@@ -575,7 +623,13 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectBytes(ByteString("abcdef"))
+          // unread data whose credit shows that the cancel was processed before the response completes
+          network.sendDATAInFrames(TheStreamId, 40000)
           entityDataIn.cancel()
+          eventually(Timeout(3.seconds.dilated)) {
+            network.pollForWindowUpdates(100.millis)
+            network.remainingWindowForIncomingDataOnConnection shouldEqual Http2Protocol.InitialWindowSize
+          }
           user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
           network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.NO_ERROR))
 
@@ -583,6 +637,418 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendDATAInFrames(TheStreamId, 50000)
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+        }
+        "not reset the stream when a strict response completes while the request entity is unread" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.statusOf(frames) should ===(Some("200"))
+          network.expectNoFramesExceptWindowUpdates()
+        }
+        "not reset the stream when a streamed response completes while the request entity is unread" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          val entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.single(ByteString("done")))
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = entity))
+
+          val frames = network.collectFramesUntil { case d: DataFrame => d.endStream; case _ => false }
+          frames.collect { case d: DataFrame => d.payload }.reduce(_ ++ _) should ===(ByteString("done"))
+          network.expectNoFramesExceptWindowUpdates()
+        }
+        "not reset the stream after a 500 response of the handler while the request entity is unread" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.InternalServerError))
+
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.statusOf(frames) should ===(Some("500"))
+          network.expectNoFramesExceptWindowUpdates()
+        }
+        "fail the request entity of a request that nothing read before the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          val received = user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          val entityProbe = ByteStringSinkProbe()
+          received.entity.dataBytes.runWith(entityProbe.sink)
+          entityProbe.request(1)
+          entityProbe.expectError() should ===(Http2StreamHandling.RequestEntityAbandonedException)
+          network.collectFramesUntilPingAck().filterNot(_.isInstanceOf[WindowUpdateFrame]) should ===(Vector.empty)
+        }
+        "keep delivering the request entity to a consumer that started reading before the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity("done")))
+          network.collectFramesUntil(_ == DataFrame(TheStreamId, endStream = true, ByteString("done")))
+
+          // data that arrives after the response completed, more than the credit threshold of the windows
+          network.sendDATAInFrames(TheStreamId, 40000)
+          entityDataIn.expectBytes(ByteString(new Array[Byte](40000)))
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          entityDataIn.expectBytes(ByteString("ghi"))
+          entityDataIn.expectComplete()
+
+          // the stream is not reset, its windows are credited and its slot is free again
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+          network.remainingStreamWindowForIncomingData(TheStreamId) should be > Http2Protocol.InitialWindowSize / 2
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+        }
+        "keep delivering the request entity to a consumer that started reading when it is in the buffer while the response completes" inAssertAllStagesStopped new ResponseBodySetup {
+          network.sendDATAInFrames(TheStreamId, 60000)
+          entityDataIn.expectBytes(ByteString(0, 0, 0)) // the read started, most of the data is still buffered
+          network.expectNoFramesExceptWindowUpdates()
+          val body = ByteString(new Array[Byte](70000))
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(body))))
+          expectResponseBody(body.length)
+
+          entityDataIn.expectBytes(ByteString(new Array[Byte](60000 - 3)))
+          network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
+          entityDataIn.expectComplete()
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+        }
+        "keep delivering the request entity to a consumer that materialized it before the response completed but did not pull yet" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          entityDataIn // materialize the request entity without demand
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.Accepted))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("def"))
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          entityDataIn.expectBytes(ByteString("abcdefghi"))
+          entityDataIn.expectComplete()
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+        }
+        "keep the request data of a materialized entity that never pulls and credit it when the response completes" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withRequestEntityChunkSize(10000))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("a"))
+          entityDataIn // materialize the request entity without demand
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.sendDATAInFrames(TheStreamId, 30000)
+
+          network.sendDATA(TheStreamId, endStream = true, ByteString("end"))
+          network.collectFramesUntilPingAck().collect { case r: RstStreamFrame => r } should ===(Vector.empty)
+          // the entity was not abandoned, so a later read gets all data
+          entityDataIn.expectBytes(30004).length should ===(30004)
+          entityDataIn.expectComplete()
+        }
+        "return credit for buffered request data and free the stream slot when the response completes while the entity is unread" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1))
+
+          (0 until 5).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATAInFrames(streamId, 60000)
+            user.expectRequest() // the entity is never read
+            user.emitResponse(streamId, HttpResponse(StatusCodes.OK))
+            network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+            network.pollForWindowUpdates(300.millis)
+            network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          }
+          network.expectNoFramesExceptWindowUpdates()
+        }
+        "credit the rest of the request that the peer sends after the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          // the peer keeps within the windows, so it can only finish when both are credited
+          var sent = 0
+          while (sent < 300000) {
+            val length = network.remainingWindowForIncomingData(TheStreamId) min Http2Protocol.InitialMaxFrameSize
+            if (length == 0) network.expectWindowUpdate()
+            else {
+              network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](length)))
+              sent += length
+            }
+          }
+          network.sendDATA(TheStreamId, endStream = true, ByteString.empty)
+          network.streamWindowUpdates should ===(Vector(32774, 49145, 32774, 49145, 32774, 49145))
+          network.expectNoFramesExceptWindowUpdates()
+          // the stream is finished, so more frames for it are errors again
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        }
+        "ignore trailers that the peer sends after the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          network.expectNoFramesExceptWindowUpdates()
+          // the connection keeps working
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+        }
+        "count DATA that arrives after trailers ended the discarded stream only toward the connection window" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          network.sendDATAInFrames(TheStreamId, 40000) // enough to cross the credit threshold of the stream window
+          val frames = network.collectFramesUntilPingAck()
+          frames.collect { case w: WindowUpdateFrame => w.streamId }.toSet should ===(Set(0))
+          frames.filterNot(_.isInstanceOf[WindowUpdateFrame]) should ===(Vector.empty)
+        }
+        "fail the connection when HEADERS without END_STREAM arrive after the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader("grpc-status", "0")))
+          network.collectFramesUntil(_.isInstanceOf[GoAwayFrame]).last should matchPattern { case GoAwayFrame(_, ErrorCode.PROTOCOL_ERROR, _) => }
+        }
+        "ignore WINDOW_UPDATE that arrives after the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendWINDOW_UPDATE(TheStreamId, 100)
+          network.collectFramesUntilPingAck().filterNot(_.isInstanceOf[WindowUpdateFrame]) should ===(Vector.empty)
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+        }
+        "credit the discarded stream window only when it fell below half" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          // the window of 65535 bytes has 65529 left, it stays above half for three frames
+          (1 to 3).foreach { _ =>
+            network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](10000)))
+            network.collectFramesUntilPingAck()
+            network.streamWindowUpdates should ===(Vector.empty)
+          }
+          // the fourth frame crosses the threshold, the credit restores the whole window
+          network.sendDATA(TheStreamId, endStream = false, ByteString(new Array[Byte](10000)))
+          network.collectFramesUntilPingAck()
+          network.streamWindowUpdates should ===(Vector(40006))
+          network.remainingStreamWindowForIncomingData(TheStreamId) should ===(Http2Protocol.InitialWindowSize)
+        }
+        "not drop a request entity that was fully received but is unread when the response completes" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          val received = user.expectRequest()
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          network.collectFramesUntilPingAck()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.collectFramesUntilPingAck().filterNot(_.isInstanceOf[WindowUpdateFrame]) should ===(Vector.empty)
+
+          val entityProbe = ByteStringSinkProbe()
+          received.entity.dataBytes.runWith(entityProbe.sink)
+          entityProbe.expectBytes(ByteString("abcdefghi"))
+          entityProbe.expectComplete()
+        }
+        "not reset the stream when the response completes after the entity was cancelled and the peer ended the request" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.cancel()
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          network.collectFramesUntilPingAck()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.collectFramesUntilPingAck().filterNot(_.isInstanceOf[WindowUpdateFrame]) should ===(Vector.empty)
+        }
+        "reset the stream when the peer exceeds the stream window after the response completed" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(600000).withIncomingStreamLevelBufferSize(10000))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          // the first frames fit, the last one exceeds the window of 65535 bytes by one byte
+          val chunk = ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize))
+          (1 to 4).foreach { _ =>
+            network.updateWindowForIncomingDataOnConnection(_ - chunk.length)
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, chunk))
+          }
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR))
+        }
+        "stop crediting a discarded stream when the peer resets it" inAssertAllStagesStopped new WaitingForRequestData {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          user.expectRequest()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+          network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+          network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+          network.sendDATAInFrames(TheStreamId, 40000) // data that was in flight, only counted toward the connection window
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+          network.streamWindowUpdates should be(empty)
+        }
+        "reset the oldest discarded stream when too many are waiting for the end of their request" inAssertAllStagesStopped new WaitingForRequestData {
+          // large stream ids are not supported by `expect`
+          def expectFrameType(frameType: FrameType): Http2FrameProbe.FrameHeader = {
+            var header = network.expectFrameHeader()
+            while (header.frameType != frameType) {
+              network.expectBytes(header.payloadLength)
+              header = network.expectFrameHeader()
+            }
+            header
+          }
+          (0 to 1000).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATA(streamId, endStream = false, ByteString("abcdef"))
+            user.expectRequest()
+            user.emitResponse(streamId, HttpResponse(StatusCodes.OK))
+            network.expectBytes(expectFrameType(FrameType.HEADERS).payloadLength)
+          }
+          val reset = expectFrameType(FrameType.RST_STREAM)
+          reset.streamId should ===(1)
+          network.expectBytes(reset.payloadLength) should ===(ByteString(0, 0, 0, 0))
+        }
+        "complete a response that is larger than the stream window when the request entity is unread" inAssertAllStagesStopped new ResponseBodySetup {
+          network.sendDATAInFrames(TheStreamId, 60000)
+          user.expectRequest()
+          network.expectNoFramesExceptWindowUpdates() // the request data was processed
+          val body = ByteString(new Array[Byte](70000)) // the part above the window fits into one frame
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(body))))
+          expectResponseBody(body.length)
+        }
+        "send the connection and stream credit for dropped request data in order, once, after the last frame of the response" inAssertAllStagesStopped new ResponseBodySetup {
+          network.sendDATAInFrames(TheStreamId, 60000)
+          user.expectRequest()
+          network.expectNoFramesExceptWindowUpdates() // the request data was processed
+          val body = ByteString(new Array[Byte](70000))
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(body))))
+          readResponseUpToStreamWindow()
+          network.sendWINDOW_UPDATE(TheStreamId, body.length)
+          network.sendWINDOW_UPDATE(0, body.length)
+
+          val data = network.expectFrameHeader()
+          data.frameType should ===(FrameType.DATA)
+          Flags.END_STREAM.isSet(data.flags) should ===(true)
+          network.expectBytes(data.payloadLength)
+          val credit = network.expectFrameHeader()
+          credit.frameType should ===(FrameType.WINDOW_UPDATE)
+          credit.streamId should ===(0)
+          network.expectBytes(credit.payloadLength) should ===(ByteString(0, 0, 0xEA.toByte, 0x60)) // 60000
+          val streamCredit = network.expectFrameHeader()
+          streamCredit.frameType should ===(FrameType.WINDOW_UPDATE)
+          streamCredit.streamId should ===(TheStreamId)
+          network.expectBytes(streamCredit.payloadLength) should ===(ByteString(0, 0, 0xEA.toByte, 0x60))
+          network.collectFramesUntilPingAck() should ===(Vector.empty)
+
+          // the next pull does not repeat the frames
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+          user.emitResponse(3, HttpResponse(StatusCodes.OK, entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("done")))))
+          val frames = network.collectFramesUntil { case d: DataFrame => d.endStream; case _ => false }
+          frames.collect { case f @ (_: WindowUpdateFrame | _: RstStreamFrame) => f } should ===(Vector.empty)
+          network.collectFramesUntilPingAck() should ===(Vector.empty)
+        }
+        "send the credits and the reset of the oldest discarded stream in order after the last frame of the response" inAssertAllStagesStopped new ResponseBodySetup {
+          // large stream ids are not supported by `expect`
+          def expectFrameType(frameType: FrameType): Http2FrameProbe.FrameHeader = {
+            var header = network.expectFrameHeader()
+            while (header.frameType != frameType) {
+              network.expectBytes(header.payloadLength)
+              header = network.expectFrameHeader()
+            }
+            header
+          }
+          (0 until 1000).foreach { i =>
+            val streamId = 1 + i * 2
+            if (i > 0) network.sendRequestHEADERS(streamId, request, endStream = false)
+            network.sendDATA(streamId, endStream = false, ByteString("abcdef"))
+            user.expectRequest()
+            user.emitResponse(streamId, HttpResponse(StatusCodes.OK))
+            network.expectBytes(expectFrameType(FrameType.HEADERS).payloadLength)
+          }
+
+          val lastStreamId = 2001
+          network.sendRequestHEADERS(lastStreamId, request, endStream = false)
+          network.sendDATAInFrames(lastStreamId, 40000)
+          user.expectRequest()
+          network.expectNoFramesExceptWindowUpdates() // the request data was processed
+          val body = ByteString(new Array[Byte](70000))
+          user.emitResponse(lastStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(body))))
+          readResponseUpToStreamWindow()
+          network.sendWINDOW_UPDATE(lastStreamId, body.length)
+          network.sendWINDOW_UPDATE(0, body.length)
+
+          val data = expectFrameType(FrameType.DATA)
+          Flags.END_STREAM.isSet(data.flags) should ===(true)
+          network.expectBytes(data.payloadLength)
+          val credit = network.expectFrameHeader()
+          credit.frameType should ===(FrameType.WINDOW_UPDATE)
+          credit.streamId should ===(0)
+          network.expectBytes(credit.payloadLength)
+          val streamCredit = network.expectFrameHeader()
+          streamCredit.frameType should ===(FrameType.WINDOW_UPDATE)
+          streamCredit.streamId should ===(lastStreamId)
+          network.expectBytes(streamCredit.payloadLength)
+          val reset = network.expectFrameHeader()
+          reset.frameType should ===(FrameType.RST_STREAM)
+          reset.streamId should ===(1)
+          network.expectBytes(reset.payloadLength) should ===(ByteString(0, 0, 0, 0))
+        }
+        "complete a strict response that is larger than the stream window when the request entity is unread" inAssertAllStagesStopped new ResponseBodySetup {
+          network.sendDATAInFrames(TheStreamId, 60000)
+          user.expectRequest()
+          network.expectNoFramesExceptWindowUpdates() // the request data was processed
+          val body = ByteString(new Array[Byte](70000)) // the part above the window fits into one frame
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK, entity = HttpEntity(body)))
+          expectResponseBody(body.length)
+        }
+        "not reset the stream and keep the request entity when the response completes after the request was fully received" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+          val received = user.expectRequest() // the entity is not materialized, so the data stays unread
+          network.expectNoFramesExceptWindowUpdates() // the request was processed
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.statusOf(frames) should ===(Some("200"))
+          network.collectFramesUntilPingAck() should ===(Vector.empty)
+          val entityProbe = ByteStringSinkProbe()
+          received.entity.dataBytes.runWith(entityProbe.sink)
+          entityProbe.expectBytes(ByteString("abcdef"))
+          entityProbe.expectComplete()
+        }
+        "not reset the stream when the response completes after the request entity was consumed" inAssertAllStagesStopped new WaitingForRequestData {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+          entityDataIn.expectBytes(ByteString("ghi"))
+          entityDataIn.expectComplete()
+          user.emitResponse(TheStreamId, HttpResponse(StatusCodes.OK))
+
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          network.statusOf(frames) should ===(Some("200"))
+          network.collectFramesUntilPingAck() should ===(Vector.empty)
         }
         "return credit for buffered request data when the peer resets the stream" inAssertAllStagesStopped new WaitingForRequestData {
           override def settings: ServerSettings =
@@ -2664,6 +3130,8 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         network.expect[HeadersFrame]().streamId shouldBe (3)
         network.expect[HeadersFrame]().streamId shouldBe (5)
         network.expect[HeadersFrame]().streamId shouldBe (7)
+        // the request bodies are still open, the server completes the streams without resetting them
+        network.expectNoBytes(100.millis.dilated)
       }
 
       "received SETTINGS_HEADER_TABLE_SIZE" in new TestSetup with RequestResponseProbes {
