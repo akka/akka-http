@@ -526,6 +526,24 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
             }
         }
 
+        "not hand the large chunk read in many pieces to the parsing of a pipelined response" in new Test {
+          val chunkData = "x".repeat(16 * 1024)
+          val nextResponse = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+          class RecordingParser extends HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log)) {
+            var fragments = Vector.empty[Int]
+            override protected def parseMessage(input: ByteString, offset: Int) = {
+              fragments :+= input.asByteBuffers.size
+              super.parseMessage(input, offset)
+            }
+          }
+          val parser = new RecordingParser
+          val result = parseDirectly(parser, rawStart +: ("4000\r\n" + chunkData).map(_.toString) :+ ("\r\n" + "1\r\nx\r\n".repeat(100) + "0\r\n\r\n" + nextResponse))
+          result.count(_.isInstanceOf[ResponseStart]) shouldEqual 2
+          // The input handed to the next response (the second parseMessage call) must not keep a fragment per byte of the large chunk.
+          parser.fragments.size should be >= 2
+          parser.fragments(1) should be < 10
+        }
+
         "not parse a long chunk extension again for every read of the chunk data" in new Test {
           val chunkSize = 16 * 1024
           val extension = "a".repeat(255)
