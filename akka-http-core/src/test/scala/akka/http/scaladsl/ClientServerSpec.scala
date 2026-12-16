@@ -484,7 +484,7 @@ abstract class ClientServerSpecBase(http2: Boolean) extends AkkaSpecWithMaterial
       }(materializer2)
     }
 
-    "close the connection and not serve a pipelined request after a bad chunk" in {
+    def assertBadChunkClosesConnection(chunkBody: String): Unit = {
       val served = new java.util.concurrent.ConcurrentLinkedQueue[String]
       val handler: HttpRequest => Future[HttpResponse] = { req =>
         req.entity.toStrict(1.second.dilated).map { _ =>
@@ -496,7 +496,7 @@ abstract class ClientServerSpecBase(http2: Boolean) extends AkkaSpecWithMaterial
       val socket = new Socket("127.0.0.1", binding.localAddress.getPort)
       try {
         socket.setSoTimeout(5000)
-        val badChunk = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n"
+        val badChunk = "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunkBody
         val pipelined = "GET /second HTTP/1.1\r\nHost: x\r\n\r\n"
         socket.getOutputStream.write((badChunk + pipelined).getBytes("UTF8"))
         socket.getOutputStream.flush()
@@ -508,6 +508,14 @@ abstract class ClientServerSpecBase(http2: Boolean) extends AkkaSpecWithMaterial
         socket.close()
         Await.result(binding.unbind(), 3.seconds.dilated)
       }
+    }
+
+    "close the connection and not serve a pipelined request after a bad chunk" in {
+      assertBadChunkClosesConnection("5\nhello\r\n0\r\n\r\n")
+    }
+
+    "close the connection and not serve a pipelined request after a bare LF following chunk data" in {
+      assertBadChunkClosesConnection("5\r\nhello\n0\r\n\r\n")
     }
 
     "properly complete a simple request/response cycle" in Utils.assertAllStagesStopped {

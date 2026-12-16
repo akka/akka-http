@@ -13,6 +13,8 @@ import akka.util.ByteString
 import akka.actor.ActorSystem
 import akka.stream.scaladsl._
 import akka.stream.TLSProtocol._
+import akka.stream.testkit.{ TestPublisher, TestSubscriber }
+import akka.stream.testkit.scaladsl.{ TestSink, TestSource }
 import org.scalatest.matchers.{ MatchResult, Matcher }
 import org.scalatest.BeforeAndAfterAll
 import akka.http.scaladsl.settings.{ ParserSettings, WebSocketSettings }
@@ -365,6 +367,170 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       drip("a very long URI", "GET /" + "a".repeat(12000) + " HTTP/1.1\r\nHost: x\r\n\r\n", _.withMaxUriLength(16384))
       drip("a chunk trailer of more than 64 KiB", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + (0 until 100).map(i => s"X-Pad-$i: " + "a".repeat(1000) + "\r\n").mkString + "\r\n", _.withMaxHeaderValueLength(8192).withMaxHeaderCount(128))
       drip("a chunk extension", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0;" + "a".repeat(200) + "\r\n\r\n", identity)
+    }
+
+    // identical bytes in both newline modes, so register once
+    if (mode == "CRLF") {
+      "frame a chunked request body" - {
+        val hello = EntityChunk(Chunk(ByteString("hello")))
+        val lastChunk = EntityChunk(LastChunk)
+
+        Seq(
+          ("in one piece", Seq("5\r\nhello\r\n"), Chunk(ByteString("hello"))),
+          ("with the data split", Seq("5\r\nhel", "lo\r\n"), Chunk(ByteString("hello"))),
+          ("with the CRLF split after the data", Seq("5\r\nhello", "\r\n"), Chunk(ByteString("hello"))),
+          ("with the CRLF split between CR and LF", Seq("5\r\nhello\r", "\n"), Chunk(ByteString("hello"))),
+          ("with an extension and the data split", Seq("5;a=b\r\nhel", "lo\r\n"), Chunk(ByteString("hello"), "a=b"))).foreach {
+            case (name, pieces, chunk) =>
+              s"emit a chunk when its data and CRLF have arrived $name" in new Test {
+                val (pub, sub) = stepwise()
+                pub.sendNext(session(rawStart))
+                sub.expectNext() shouldBe a[RequestStart]
+                pieces.init.foreach { piece =>
+                  pub.sendNext(session(piece))
+                  sub.expectNoMessage(50.millis)
+                }
+                pub.sendNext(session(pieces.last))
+                sub.expectNext(EntityChunk(chunk))
+                sub.cancel()
+              }
+          }
+
+        {
+          val input = "5;some=stuff;bla\r\nhello\r\n3;x=y\r\nabc\r\n0;nice=true\r\nFoo: pip\r\n\r\n"
+          val expected = Seq(
+            EntityChunk(Chunk(ByteString("hello"), "some=stuff;bla")),
+            EntityChunk(Chunk(ByteString("abc"), "x=y")),
+            EntityChunk(LastChunk("nice=true", List(RawHeader("Foo", "pip")))),
+            MessageEnd)
+          "keep the extensions of data chunks and of the last chunk" in new Test {
+            entityOutputs(Seq(rawStart + input)) shouldEqual expected
+          }
+          "keep the extensions of data chunks and of the last chunk when the data is split" in new Test {
+            entityOutputs(Seq(rawStart + "5;some=stuff;bla\r\nhel", "lo\r\n3;x=y\r\nabc\r\n0;nice=true\r\nFoo: pip\r\n\r\n")) shouldEqual expected
+          }
+          "keep the extensions of data chunks and of the last chunk byte by byte" in new Test {
+            entityOutputs(rawStart +: input.map(_.toString)) shouldEqual expected
+          }
+          "keep the extension of a last chunk without trailer" in new Test {
+            entityOutputs(Seq(rawStart + "0;nice=true\r\n\r\n")) shouldEqual Seq(EntityChunk(LastChunk("nice=true", Nil)), MessageEnd)
+          }
+        }
+
+        "reject a CR after the chunk data that is not followed by LF" - {
+          val error = EntityStreamError(ErrorInfo("Illegal chunk termination"))
+          "in one piece" in new Test {
+            entityOutputs(Seq(rawStart + "5\r\nhello\rX0\r\n\r\n")) shouldEqual Seq(error)
+          }
+          "byte by byte" in new Test {
+            entityOutputs(rawStart +: "5\r\nhello\rX0\r\n\r\n".map(_.toString)) shouldEqual Seq(error)
+          }
+        }
+
+        "accept a CR and LF after the chunk data that are delivered separately" in new Test {
+          entityOutputs(Seq(rawStart + "5\r\nhello\r", "\n0\r\n\r\n")) shouldEqual Seq(hello, lastChunk, MessageEnd)
+        }
+
+        "fail early on an illegal chunk termination" - {
+          Seq(
+            "a garbage byte right after the data" -> (("5\r\nhelloX", "Illegal chunk termination")),
+            "a garbage byte after a CR" -> (("5\r\nhello\rX", "Illegal chunk termination")),
+            "a bare LF" -> (("5\r\nhello\n", "Illegal chunk termination: bare LF after chunk data, CRLF required"))).foreach {
+              case (name, (input, error)) =>
+                s"with $name" in new Test {
+                  val (pub, sub) = stepwise()
+                  pub.sendNext(session(rawStart))
+                  sub.expectNext() shouldBe a[RequestStart]
+                  pub.sendNext(session(input))
+                  sub.expectNext(EntityStreamError(ErrorInfo(error)))
+                  sub.expectComplete()
+                }
+            }
+        }
+
+        "not parse anything after a bare LF following the chunk data" - {
+          val input = "5\r\nhello\n0\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\n\r\n"
+          val error = EntityStreamError(ErrorInfo("Illegal chunk termination: bare LF after chunk data, CRLF required"))
+          "in one piece" in new Test {
+            val result = outputs(Seq(rawStart + input))
+            result.count(_.isInstanceOf[RequestStart]) shouldEqual 1
+            result.drop(1) shouldEqual Seq(error)
+          }
+          "byte by byte" in new Test {
+            val result = outputs(rawStart +: input.map(_.toString))
+            result.count(_.isInstanceOf[RequestStart]) shouldEqual 1
+            result.drop(1) shouldEqual Seq(error)
+          }
+        }
+
+        "stop after the last chunked request of a connection" - {
+          val head = "POST /first HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+          val pipelined = "GET /second HTTP/1.1\r\nHost: a\r\n\r\n"
+          Seq(
+            "in one piece" -> Seq(head + "5\r\nhello\r\n0\r\n\r\n" + pipelined),
+            "with the data split" -> Seq(head + "5\r\nhel", "lo\r\n0\r\n\r\n" + pipelined),
+            "with the data in several reads" -> Seq(head + "5\r\nhel", "lo\r\n", "0\r\n\r\n" + pipelined)).foreach {
+              case (name, pieces) =>
+                s"and not parse the bytes after it $name" in new Test {
+                  val result = outputs(pieces)
+                  result.count(_.isInstanceOf[RequestStart]) shouldEqual 1
+                  result.drop(1) shouldEqual Seq(hello, lastChunk, MessageEnd)
+                }
+            }
+          "and parse a pipelined request without Connection: close" in new Test {
+            val result = outputs(Seq(head.replace("Connection: close\r\n", "") + "5\r\nhello\r\n0\r\n\r\n" + pipelined))
+            result.count(_.isInstanceOf[RequestStart]) shouldEqual 2
+          }
+        }
+
+        "enforce max-chunk-size exactly" - {
+          trait SmallChunkTest extends Test {
+            override protected def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(10)
+          }
+          val data = "0123456789"
+          val error = EntityStreamError(ErrorInfo("HTTP chunk size exceeds the configured limit of 10 bytes"))
+          "accepts a chunk of max-chunk-size" in new SmallChunkTest {
+            entityOutputs(Seq(rawStart + s"a\r\n$data\r\n0\r\n\r\n")) shouldEqual
+              Seq(EntityChunk(Chunk(ByteString(data))), EntityChunk(LastChunk), MessageEnd)
+          }
+          "accepts a chunk of max-chunk-size byte by byte" in new SmallChunkTest {
+            entityOutputs(rawStart +: s"a\r\n$data\r\n0\r\n\r\n".map(_.toString)) shouldEqual
+              Seq(EntityChunk(Chunk(ByteString(data))), EntityChunk(LastChunk), MessageEnd)
+          }
+          "rejects a chunk of max-chunk-size + 1" in new SmallChunkTest {
+            entityOutputs(Seq(rawStart + s"b\r\n${data}a\r\n0\r\n\r\n")) shouldEqual Seq(error)
+          }
+          "rejects a chunk of max-chunk-size + 1 byte by byte" in new SmallChunkTest {
+            entityOutputs(rawStart +: s"b\r\n${data}a\r\n0\r\n\r\n".map(_.toString)) shouldEqual Seq(error)
+          }
+        }
+
+        "not copy chunk data for every piece of a chunked body" in new Test {
+          val chunkSize = 65000
+          val chunk = "%x\r\n".format(chunkSize) + "x".repeat(chunkSize) + "\r\n"
+          val input = ByteString(rawStart + chunk.repeat(4) + "0\r\n\r\n")
+          // Separate arrays, so the parser sees a chain of fragments as real reads produce.
+          val pieces = input.grouped(8).map(piece => ByteString.fromArray(piece.toArray)).toVector
+          val (allocated, messageEnds) = feedAndMeasure(pieces)
+          messageEnds shouldEqual 1
+          info(s"allocated $allocated bytes")
+          // Copying the buffered chunk data on every piece would allocate more than a gigabyte.
+          allocated should be < 64L * 1024 * 1024
+        }
+
+        "not parse a long chunk extension again for every read of the chunk data" in new Test {
+          val chunkSize = 16 * 1024
+          val extension = "a".repeat(255)
+          val input = ByteString(rawStart + "%x;%s\r\n".format(chunkSize, extension) + "x".repeat(chunkSize) + "\r\n0\r\n\r\n")
+          val pieces = input.map(b => ByteString.fromArray(Array(b))).toVector
+          // The first run warms up the JVM and the stream machinery, so that only the second is measured.
+          feedAndMeasure(pieces)
+          val (allocated, messageEnds) = feedAndMeasure(pieces)
+          messageEnds shouldEqual 1
+          info(s"allocated $allocated bytes")
+          allocated should be < AllocationBound
+        }
+      }
     }
 
     "properly parse a chunked transfer encoding request" in new Test {
@@ -1114,6 +1280,49 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           outcome.isSuccess && outcome.get == Seq(Right(ByteString("hello"))),
           s"expected a single request with body hello but got $outcome", "got expected request")
       }
+
+    // The stream runs on the dispatcher threads of this system, so their allocation counters are summed.
+    def feedAndMeasure(pieces: Seq[ByteString]): (Long, Int) = {
+      val threads: com.sun.management.ThreadMXBean = java.lang.management.ManagementFactory.getThreadMXBean match {
+        case t: com.sun.management.ThreadMXBean if t.isThreadAllocatedMemorySupported =>
+          t.setThreadAllocatedMemoryEnabled(true)
+          t
+        case _ => cancel("thread allocation counters are not supported on this JVM")
+      }
+      def allocatedByDispatchers(): Map[Long, Long] = {
+        val ids = threads.getAllThreadIds
+        ids.zip(threads.getThreadAllocatedBytes(ids)).zip(threads.getThreadInfo(ids)).collect {
+          case ((id, bytes), info) if info != null && info.getThreadName.startsWith(system.name) => id -> bytes
+        }.toMap
+      }
+      val before = allocatedByDispatchers()
+      val messageEnds = Source(pieces.toList).map(piece => SessionBytes(TLSPlacebo.dummySession, piece)).via(newParser)
+        .runWith(Sink.fold(0)((count, output) => if (output == MessageEnd) count + 1 else count)).awaitResult(30.seconds.dilated)
+      val after = allocatedByDispatchers()
+      (after.map { case (id, bytes) => bytes - before.getOrElse(id, 0L) }.sum, messageEnds)
+    }
+
+    // Re-parsing the size line and extension on every read adds about 9 MB. A warm JVM allocates about 4 MB here, so the test measures a second run.
+    val AllocationBound = 8L * 1024 * 1024
+
+    def session(piece: String) = SessionBytes(TLSPlacebo.dummySession, ByteString(piece))
+
+    def outputs(pieces: Seq[String]): Seq[RequestOutput] =
+      Source(pieces.toList).map(session).via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+
+    // The outputs after the request start of the single request in the input.
+    def entityOutputs(pieces: Seq[String]): Seq[RequestOutput] = {
+      val result = outputs(pieces)
+      result.head shouldBe a[RequestStart]
+      result.tail
+    }
+
+    // Parser outputs can be read after each piece, without ending the input.
+    def stepwise(): (TestPublisher.Probe[SessionBytes], TestSubscriber.Probe[RequestOutput]) = {
+      val (pub, sub) = TestSource[SessionBytes]().via(newParser).toMat(TestSink[RequestOutput]())(Keep.both).run()
+      sub.request(100)
+      (pub, sub)
+    }
 
     def parseToError(status: StatusCode, info: ErrorInfo): Matcher[String] =
       generalMultiParseTo(Left(MessageStartError(status, info))).compose(_ :: Nil)
