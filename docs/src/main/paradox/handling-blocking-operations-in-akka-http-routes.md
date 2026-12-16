@@ -145,8 +145,6 @@ For HTTP/1.1 this adds an asynchronous boundary between the connection handling 
 a little for each request, unless the connection stream already runs on that dispatcher, for example because
 the server is bound with a materializer using it. The boundary replaces the dispatcher and input buffer attributes of a handler flow.
 For HTTP/2 each request is submitted to the dispatcher as a task, instead of to `system.dispatcher`.
-Whether tasks are batched with other tasks depends on the dispatcher. A handler that waits for results scheduled
-on the same dispatcher needs one that does not batch, for example a dispatcher based on virtual threads.
 
 Only the handler is moved: connection handling, streamed request or response entities and the flows of
 WebSocket or other upgrades still run on the dispatcher of the connection. The setting does not apply to
