@@ -1,0 +1,59 @@
+/*
+ * Copyright (C) 2025 Lightbend Inc. <https://akka.io>
+ */
+
+package akka.http.scaladsl
+
+import akka.http.impl.util.AkkaSpecWithMaterializer
+import akka.http.scaladsl.model._
+import akka.http.scaladsl.settings.ServerSettings
+import akka.stream.scaladsl.Flow
+
+import com.typesafe.config.ConfigFactory
+
+import scala.concurrent.Future
+import scala.concurrent.duration._
+
+class HandlerDispatcherSpec extends AkkaSpecWithMaterializer("""
+    handler-dispatcher {
+      type = Dispatcher
+      executor = "thread-pool-executor"
+      thread-pool-executor.fixed-pool-size = 2
+    }
+  """) {
+
+  private def threadName = Thread.currentThread.getName
+
+  private def requestThreadName(settings: ServerSettings)(bind: ServerBuilder => Future[Http.ServerBinding]): String = {
+    val binding = bind(Http().newServerAt("127.0.0.1", 0).withSettings(settings)).futureValue
+    try {
+      val response = Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")).futureValue
+      response.entity.toStrict(3.seconds).futureValue.data.utf8String
+    } finally binding.terminate(1.second).futureValue
+  }
+
+  private val configured = ServerSettings(system).withHandlerDispatcher(Some("handler-dispatcher"))
+
+  "A server with a handler dispatcher" should {
+    "run an async handler on that dispatcher" in {
+      requestThreadName(configured)(_.bind(_ => Future.successful(HttpResponse(entity = threadName)))) should include("handler-dispatcher")
+    }
+    "run a sync handler on that dispatcher" in {
+      requestThreadName(configured)(_.bindSync(_ => HttpResponse(entity = threadName))) should include("handler-dispatcher")
+    }
+    "run a handler flow on that dispatcher" in {
+      requestThreadName(configured)(_.bindFlow(Flow[HttpRequest].map(_ => HttpResponse(entity = threadName)))) should include("handler-dispatcher")
+    }
+    "pick up the dispatcher from config" in {
+      val settings = ServerSettings(ConfigFactory.parseString("akka.http.server.handler-dispatcher = handler-dispatcher")
+        .withFallback(system.settings.config))
+      settings.handlerDispatcher should ===(Some("handler-dispatcher"))
+    }
+  }
+
+  "A server without a handler dispatcher" should {
+    "not run the handler on the handler dispatcher" in {
+      requestThreadName(ServerSettings(system))(_.bind(_ => Future.successful(HttpResponse(entity = threadName)))) should not include "handler-dispatcher"
+    }
+  }
+}

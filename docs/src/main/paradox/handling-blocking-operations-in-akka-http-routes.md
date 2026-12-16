@@ -133,3 +133,13 @@ parts of an app. In this case, bad behaviour of blocking operations.
 
 There is good documentation available in Akka docs section,
 @extref[Blocking needs careful management](akka-docs:dispatchers.html#blocking-needs-careful-management).
+
+## Running the request handler on a separate dispatcher
+
+Instead of isolating individual blocking operations, the whole request handler, including a route,
+can be run on a dispatcher of its own, using the `akka.http.server.handler-dispatcher` setting or
+`ServerSettings.withHandlerDispatcher`. This keeps the work of the handler away from the dispatcher
+used for the connection handling.
+
+This does not make blocking calls safe on a dispatcher not meant for blocking, it only moves
+the handler. Blocking calls still need a dispatcher configured as described above.

@@ -111,11 +111,12 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
 
   private def fuseServerFlow(
     baseFlow: ServerLayerBidiFlow,
-    handler:  Flow[HttpRequest, HttpResponse, Any]): ServerLayerFlow =
+    handler:  Flow[HttpRequest, HttpResponse, Any],
+    settings: ServerSettings): ServerLayerFlow =
     Flow.fromGraph(
       Flow[HttpRequest]
         .watchTermination()(Keep.right)
-        .via(handler)
+        .via(settings.handlerDispatcher.fold(handler)(dispatcher => handler.async(dispatcher)))
         .watchTermination() { (termWatchBefore, termWatchAfter) =>
           // flag termination when the user handler has gotten (or has emitted) termination
           // signals in both directions
@@ -228,7 +229,7 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
 
     val fullLayer: Flow[ByteString, ByteString, (Future[Done], ServerTerminator)] =
 
-      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log), handler)
+      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log), handler, settings)
 
     val masterTerminator = new MasterServerTerminator(log)
 
