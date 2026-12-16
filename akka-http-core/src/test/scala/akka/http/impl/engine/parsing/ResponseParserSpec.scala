@@ -540,6 +540,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           val result = parseDirectly(parser, rawStart +: ("4000\r\n" + chunkData).map(_.toString) :+ ("\r\n" + "1\r\nx\r\n".repeat(100) + "0\r\n\r\n" + nextResponse))
           result.count(_.isInstanceOf[ResponseStart]) shouldEqual 2
           // The input handed to the next response (the second parseMessage call) must not keep a fragment per byte of the large chunk.
+          // The input that the small chunks and the last chunk are parsed from is not observable here,
+          // because no other hook exists without a production change.
           parser.fragments.size should be >= 2
           parser.fragments(1) should be < 10
         }
