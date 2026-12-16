@@ -518,6 +518,55 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           allocated should be < 64L * 1024 * 1024
         }
 
+        "parse the input that follows a chunk that was read in many pieces like input read at once" - {
+          val plainStart = "PATCH /data HTTP/1.1\r\nTransfer-Encoding: chunked\r\nHost: ping\r\n\r\n"
+          val chunkData = "0123456789abcdef".repeat(1024)
+          // Chunks of varying size and content, so a wrong offset after the large chunk changes the output.
+          val smallChunks = (0 until 150).map { i =>
+            val length = i % 7 + 1
+            length.toHexString + "\r\n" + (i until i + length).map(n => ('a' + n % 26).toChar).mkString + "\r\n"
+          }.mkString
+          val nextRequest = "POST /next HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+          val closeStart = plainStart.replace("Host: ping", "Host: ping\r\nConnection: close")
+
+          def comparable(output: RequestOutput): Any = output match {
+            case RequestStart(method, uri, protocol, _, headers, _, expect100Continue, closeRequested) =>
+              (method, uri, protocol, headers, expect100Continue, closeRequested)
+            case other => other
+          }
+
+          // (name, start of the request, reads after the data of the large chunk, expected number of MessageEnds)
+          Seq(
+            ("many small chunks and the last chunk in one read", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n"), 1),
+            ("many small chunks and the last chunk with an extension and trailers", plainStart, Seq("\r\n" + smallChunks + "0;e=1\r\nFoo: bar\r\nBaz: 1\r\n\r\n"), 1),
+            ("many small chunks in several reads", plainStart, Seq("\r\n" + smallChunks.take(100), smallChunks.drop(100) + "0\r\n\r\n"), 1),
+            ("the large chunk ending exactly at the end of a read", plainStart, Seq("\r\n", smallChunks + "0\r\n\r\n"), 1),
+            ("the large chunk ending exactly at the end of a read followed by the last chunk", plainStart, Seq("\r\n", "0\r\n\r\n"), 1),
+            ("the terminator CR and LF in separate reads", plainStart, Seq("\r", "\n" + smallChunks + "0\r\n\r\n"), 1),
+            ("the terminator CR and LF in separate reads followed by the last chunk", plainStart, Seq("\r", "\n", "0\r\n\r\n"), 1),
+            ("a pipelined request after the last chunk", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n" + nextRequest), 2),
+            ("a pipelined request after trailers", plainStart, Seq("\r\n" + smallChunks + "0\r\nFoo: bar\r\n\r\n" + nextRequest), 2),
+            ("a pipelined request in a read after the last chunk", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n", nextRequest), 2),
+            ("a pipelined request after the terminator in a read of its own", plainStart, Seq("\r\n", "0\r\n\r\n" + nextRequest), 2),
+            ("bytes after the last chunk of a request with Connection: close", closeStart, Seq("\r\n" + smallChunks + "0\r\n\r\n" + nextRequest), 1),
+            ("bytes after trailers of a request with Connection: close", closeStart, Seq("\r\n" + smallChunks + "0\r\nFoo: bar\r\n\r\n" + nextRequest), 1),
+            ("an illegal terminator after small chunks", plainStart, Seq("\r\n" + smallChunks + "1\r\nxy\r\n0\r\n\r\n"), 0),
+            ("an illegal chunk size after small chunks", plainStart, Seq("\r\n" + smallChunks + "g\r\n0\r\n\r\n"), 0),
+            ("input that ends inside a small chunk", plainStart, Seq("\r\n" + smallChunks + "3\r\nab"), 0)).foreach {
+              case (name, start, rest, messageEnds) =>
+                s"with $name" in new Test {
+                  val chunkInput = "4000\r\n" + chunkData
+                  val whole = outputs(Seq(start + chunkInput + rest.mkString))
+                  val pieces = outputs(start +: chunkInput.map(_.toString) ++: rest)
+                  whole.count(_ == MessageEnd) shouldEqual messageEnds
+                  whole.collect { case EntityChunk(Chunk(data, _)) => data.length }.head shouldEqual chunkData.length
+                  // the small chunks must be parsed even where the input ends with an error
+                  if (rest.mkString.contains(smallChunks)) whole.count(_.isInstanceOf[EntityChunk]) should be > 150
+                  pieces.map(comparable) shouldEqual whole.map(comparable)
+                }
+            }
+        }
+
         "not parse a long chunk extension again for every read of the chunk data" in new Test {
           val chunkSize = 16 * 1024
           val extension = "a".repeat(255)

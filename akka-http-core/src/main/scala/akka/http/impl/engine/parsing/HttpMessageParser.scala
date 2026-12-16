@@ -325,7 +325,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       continueUncompacted(input, cursor)(parseChunkData(_, isLastMessage, totalBytesRead, chunkSize, extension, _))
     def result(terminatorLen: Int) = {
       emit(EntityChunk(HttpEntity.Chunk(input.slice(cursor, chunkBodyEnd).compact, extension)))
-      Trampoline(_ => parseChunk(input, chunkBodyEnd + terminatorLen, isLastMessage, totalBytesRead + chunkSize))
+      // The input holds one fragment per read, so the consumed prefix is dropped to keep later byte access cheap.
+      Trampoline(_ => parseChunk(input.drop(chunkBodyEnd + terminatorLen), 0, isLastMessage, totalBytesRead + chunkSize))
     }
     if (input.length <= chunkBodyEnd) awaitMore()
     else byteChar(input, chunkBodyEnd) match {

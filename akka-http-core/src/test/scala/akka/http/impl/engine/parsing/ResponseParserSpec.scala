@@ -478,6 +478,74 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
         }
 
+        "parse the input that follows a chunk that was read in many pieces like input read at once" should {
+          val plainStart = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+          val chunkData = "0123456789abcdef".repeat(1024)
+          // Chunks of varying size and content, so a wrong offset after the large chunk changes the output.
+          val smallChunks = (0 until 150).map { i =>
+            val length = i % 7 + 1
+            length.toHexString + "\r\n" + (i until i + length).map(n => ('a' + n % 26).toChar).mkString + "\r\n"
+          }.mkString
+          val nextResponse = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+          val closeStart = plainStart.replace("Transfer-Encoding", "Connection: close\r\nTransfer-Encoding")
+
+          def comparable(output: ResponseOutput): Any = output match {
+            case ResponseStart(status, protocol, _, headers, _, closeRequested) => (status, protocol, headers, closeRequested)
+            case other => other
+          }
+
+          // (name, start of the response, reads after the data of the large chunk, expected number of MessageEnds)
+          Seq(
+            ("many small chunks and the last chunk in one read", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n"), 1),
+            ("many small chunks and the last chunk with an extension and trailers", plainStart, Seq("\r\n" + smallChunks + "0;e=1\r\nFoo: bar\r\nBaz: 1\r\n\r\n"), 1),
+            ("many small chunks in several reads", plainStart, Seq("\r\n" + smallChunks.take(100), smallChunks.drop(100) + "0\r\n\r\n"), 1),
+            ("the large chunk ending exactly at the end of a read", plainStart, Seq("\r\n", smallChunks + "0\r\n\r\n"), 1),
+            ("the large chunk ending exactly at the end of a read followed by the last chunk", plainStart, Seq("\r\n", "0\r\n\r\n"), 1),
+            ("the terminator CR and LF in separate reads", plainStart, Seq("\r", "\n" + smallChunks + "0\r\n\r\n"), 1),
+            ("the terminator CR and LF in separate reads followed by the last chunk", plainStart, Seq("\r", "\n", "0\r\n\r\n"), 1),
+            ("a pipelined response after the last chunk", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n" + nextResponse), 2),
+            ("a pipelined response after trailers", plainStart, Seq("\r\n" + smallChunks + "0\r\nFoo: bar\r\n\r\n" + nextResponse), 2),
+            ("a pipelined response in a read after the last chunk", plainStart, Seq("\r\n" + smallChunks + "0\r\n\r\n", nextResponse), 2),
+            ("a pipelined response after the terminator in a read of its own", plainStart, Seq("\r\n", "0\r\n\r\n" + nextResponse), 2),
+            ("bytes after the last chunk of a response with Connection: close", closeStart, Seq("\r\n" + smallChunks + "0\r\n\r\n" + nextResponse), 1),
+            ("bytes after trailers of a response with Connection: close", closeStart, Seq("\r\n" + smallChunks + "0\r\nFoo: bar\r\n\r\n" + nextResponse), 1),
+            ("an illegal terminator after small chunks", plainStart, Seq("\r\n" + smallChunks + "1\r\nxy\r\n0\r\n\r\n"), 0),
+            ("an illegal chunk size after small chunks", plainStart, Seq("\r\n" + smallChunks + "g\r\n0\r\n\r\n"), 0),
+            ("input that ends inside a small chunk", plainStart, Seq("\r\n" + smallChunks + "3\r\nab"), 0)).foreach {
+              case (name, start, rest, messageEnds) =>
+                s"with $name" in new Test {
+                  val chunkInput = "4000\r\n" + chunkData
+                  val whole = parseDirectly(new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log)), Seq(start + chunkInput + rest.mkString))
+                  val pieces = parseDirectly(new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log)), start +: chunkInput.map(_.toString) ++: rest)
+                  whole.count(_ == MessageEnd) shouldEqual messageEnds
+                  whole.collect { case EntityChunk(Chunk(data, _)) => data.length }.head shouldEqual chunkData.length
+                  // the small chunks must be parsed even where the input ends with an error
+                  if (rest.mkString.contains(smallChunks)) whole.count(_.isInstanceOf[EntityChunk]) should be > 150
+                  pieces.map(comparable) shouldEqual whole.map(comparable)
+                }
+            }
+        }
+
+        "not hand the large chunk read in many pieces to the parsing of a pipelined response" in new Test {
+          val chunkData = "x".repeat(16 * 1024)
+          val nextResponse = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+          class RecordingParser extends HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log)) {
+            var fragments = Vector.empty[Int]
+            override protected def parseMessage(input: ByteString, offset: Int) = {
+              fragments :+= input.asByteBuffers.size
+              super.parseMessage(input, offset)
+            }
+          }
+          val parser = new RecordingParser
+          val result = parseDirectly(parser, rawStart +: ("4000\r\n" + chunkData).map(_.toString) :+ ("\r\n" + "1\r\nx\r\n".repeat(100) + "0\r\n\r\n" + nextResponse))
+          result.count(_.isInstanceOf[ResponseStart]) shouldEqual 2
+          // The input handed to the next response (the second parseMessage call) must not keep a fragment per byte of the large chunk.
+          // The input that the small chunks and the last chunk are parsed from is not observable here,
+          // because no other hook exists without a production change.
+          parser.fragments.size should be >= 2
+          parser.fragments(1) should be < 10
+        }
+
         "not parse a long chunk extension again for every read of the chunk data" in new Test {
           val chunkSize = 16 * 1024
           val extension = "a".repeat(255)
@@ -717,6 +785,32 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
       val (pub, sub) = TestSource[SessionBytes]().via(newParserStage()).toMat(TestSink[ResponseOutput]())(Keep.both).run()
       sub.request(100)
       (pub, sub)
+    }
+
+    // Feeds the pieces straight to the parser, which gets a method for each response it is asked about.
+    def parseDirectly(parser: HttpResponseParser, pieces: Seq[String]): Seq[ResponseOutput] = {
+      parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+      val outputs = Vector.newBuilder[ResponseOutput]
+      var finished = false
+      def drain(first: ResponseOutput): Unit = {
+        var output = first
+        var drained = 0
+        while (output != NeedMoreData && output != StreamEnd) {
+          drained += 1
+          if (drained > 10000) fail("the parser did not ask for more data")
+          if (output == NeedNextRequestMethod) {
+            parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+            output = parser.parseBytes(ByteString.empty)
+          } else {
+            outputs += output
+            output = parser.onPull()
+          }
+        }
+        if (output == StreamEnd) finished = true
+      }
+      pieces.foreach(piece => if (!finished) drain(parser.parseBytes(ByteString(piece))))
+      if (!finished && !parser.onUpstreamFinish()) drain(parser.onPull())
+      outputs.result()
     }
 
     // Feeds the pieces straight to a parser. Returns the bytes this thread allocated and the number of MessageEnds.
