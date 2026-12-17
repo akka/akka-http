@@ -21,15 +21,18 @@ import scala.concurrent.duration._
 class Http2MaxContentLengthSpec extends AkkaSpecWithMaterializer("""
     akka.http.server.enable-http2 = on
     akka.http.server.parsing.max-content-length = 10
+    akka.http.parsing.max-to-strict-bytes = 50
   """) {
 
   val route: Route = post {
     entity(as[String]) { body => complete(s"got ${body.length}") }
   }
 
-  def withServer[T](limitUndeclared: Boolean)(body: Http.ServerBinding => T): T = {
+  def withServer[T](limitUndeclared: Boolean, maxContentLength: Long = 10)(body: Http.ServerBinding => T): T = {
+    val settings = ServerSettings(system)
+      .mapHttp2Settings(_.withLimitUndeclaredLengthEntities(limitUndeclared))
     val binding = Http().newServerAt("127.0.0.1", 0)
-      .withSettings(ServerSettings(system).mapHttp2Settings(_.withLimitUndeclaredLengthEntities(limitUndeclared)))
+      .withSettings(settings.withParserSettings(settings.parserSettings.withMaxContentLength(maxContentLength)))
       .bind(route).futureValue
     try body(binding)
     finally binding.terminate(1.second).futureValue
@@ -44,7 +47,7 @@ class Http2MaxContentLengthSpec extends AkkaSpecWithMaterializer("""
     try {
       queue.offer(HttpRequest(HttpMethods.POST, "/", entity = entity))
       val result = response.futureValue
-      result.withEntity(result.entity.toStrict(patience.timeout).futureValue)
+      result.withEntity(result.entity.toStrict(patience.timeout, Long.MaxValue).futureValue)
     } finally queue.complete()
   }
 
@@ -69,7 +72,19 @@ class Http2MaxContentLengthSpec extends AkkaSpecWithMaterializer("""
     }
     "not limit an entity without declared content-length by default" in {
       withServer(limitUndeclared = false) { binding =>
-        sendPost(binding, undeclared(100)).status should ===(StatusCodes.OK)
+        sendPost(binding, undeclared(40)).status should ===(StatusCodes.OK)
+      }
+    }
+    "respond with 413 when collecting an entity without declared content-length over max-to-strict-bytes" in {
+      withServer(limitUndeclared = false) { binding =>
+        sendPost(binding, undeclared(100)).status should ===(StatusCodes.ContentTooLarge)
+      }
+    }
+    "not limit an entity without declared content-length when max-content-length is infinite" in {
+      withServer(limitUndeclared = true, maxContentLength = Long.MaxValue) { binding =>
+        val response = sendPost(binding, undeclared(100))
+        response.status should ===(StatusCodes.OK)
+        response.entity should ===(HttpEntity("got 100"))
       }
     }
     "respond with 413 for an oversized entity without declared content-length if enabled" in {

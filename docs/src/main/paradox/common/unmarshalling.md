@@ -59,6 +59,26 @@ Specifically these are:
 Additional unmarshallers are available in separate modules for specific content types, such as
 @ref[JSON](json-support.md)@scala[ and @ref[XML](xml-support.md)].
 
+### Entity size limit
+
+The predefined unmarshallers from an entity collect the whole entity into memory. If the entity has a size limit of its
+own, that limit applies. Entities read from the network carry the `max-content-length` limit, and routes can change it
+with the @ref[withSizeLimit](../routing-dsl/directives/misc-directives/withSizeLimit.md) and
+@ref[withoutSizeLimit](../routing-dsl/directives/misc-directives/withoutSizeLimit.md) directives.
+If the entity has no size limit, such as an HTTP/2 request without a `content-length` header, the unmarshallers apply
+`akka.http.parsing.max-to-strict-bytes` (default `8m`) as a default limit. An entity that is larger than the limit
+fails the unmarshalling with an `EntityStreamSizeException`, which routes answer with `413 Content Too Large`.
+
+To collect a different amount for a single route, use an unmarshaller that takes the limit explicitly,
+@scala[such as `Unmarshaller.limitedStringUnmarshaller(maxBytes)`]@java[such as `Unmarshaller.entityToString(maxBytes)`].
+The explicit limit replaces the default, and a size limit of the entity still applies as well.
+@scala[The Scala API has `limitedByteStringUnmarshaller`, `limitedByteArrayUnmarshaller`, `limitedCharArrayUnmarshaller`,
+`limitedStringUnmarshaller` and `limitedUrlEncodedFormDataUnmarshaller` on the `Unmarshaller` companion object.
+To use one in a route, define it as a local implicit, for example
+`implicit val um: FromEntityUnmarshaller[String] = Unmarshaller.limitedStringUnmarshaller(20 * 1024 * 1024)`,
+before `entity(as[String])`.]@java[The Java API has `entityToByteString`, `entityToByteArray`, `entityToCharArray`,
+`entityToString` and `entityToWwwUrlEncodedFormData` with a `maxBytes` parameter.]
+
 @@@ div { .group-scala }
 
 ## Implicit Resolution

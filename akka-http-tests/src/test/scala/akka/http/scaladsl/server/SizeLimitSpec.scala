@@ -36,6 +36,8 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
   val maxContentLength = 800
   // Protect network more than memory:
   val decodeMaxSize = 1600
+  // the default limit of the collecting unmarshallers, between max-content-length and decode-max-size
+  val maxToStrictBytes = 1200
 
   val testConf: Config = ConfigFactory.parseString(s"""
     akka.loggers = ["akka.testkit.TestEventListener"]
@@ -43,6 +45,7 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
     akka.stdout-loglevel = ERROR
     akka.http.server.parsing.max-content-length = $maxContentLength
     akka.http.routing.decode-max-size = $decodeMaxSize
+    akka.http.parsing.max-to-strict-bytes = $maxToStrictBytes
     """)
   implicit val system: ActorSystem = ActorSystem(getClass.getSimpleName, testConf)
   import system.dispatcher
@@ -69,6 +72,36 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
 
     "not accept entities bigger than configured with akka.http.parsing.max-content-length" in {
       Http().singleRequest(Post(s"http:/${binding.localAddress}/noDirective", entityOfSize(maxContentLength + 1)))
+        .futureValue.status shouldEqual StatusCodes.ContentTooLarge
+    }
+
+    "not accept chunked entities bigger than max-content-length, even below max-to-strict-bytes" in {
+      Http().singleRequest(Post(s"http:/${binding.localAddress}/noDirective", chunkedEntityOfSize(maxContentLength + 100)))
+        .futureValue.status shouldEqual StatusCodes.ContentTooLarge
+    }
+  }
+
+  "the withSizeLimit directive" should {
+    val route = path("withSizeLimit") {
+      post {
+        withSizeLimit(maxToStrictBytes * 2) {
+          entity(as[String]) { e =>
+            complete(HttpEntity(ContentTypes.`text/html(UTF-8)`, s"Got request with entity of ${e.length} characters"))
+          }
+        }
+      }
+    }
+
+    val binding = Http().newServerAt("localhost", port = 0).bind(route).futureValue
+
+    "accept chunked entities bigger than max-content-length and max-to-strict-bytes" in {
+      val response = Http().singleRequest(Post(s"http:/${binding.localAddress}/withSizeLimit", chunkedEntityOfSize(maxToStrictBytes + 100))).futureValue
+      response.status shouldEqual StatusCodes.OK
+      response.entity.dataBytes.runReduce(_ ++ _).futureValue.utf8String shouldEqual (s"Got request with entity of ${maxToStrictBytes + 100} characters")
+    }
+
+    "not accept chunked entities bigger than its limit" in {
+      Http().singleRequest(Post(s"http:/${binding.localAddress}/withSizeLimit", chunkedEntityOfSize(maxToStrictBytes * 2 + 1)))
         .futureValue.status shouldEqual StatusCodes.ContentTooLarge
     }
   }
