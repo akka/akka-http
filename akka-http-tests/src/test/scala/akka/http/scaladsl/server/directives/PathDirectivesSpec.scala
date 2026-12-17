@@ -444,7 +444,7 @@ class PathDirectivesSpec extends RoutingSpec with Inside {
 
     "match many separators without overflowing the stack" in {
       val route = rawPathPrefix(Slash.repeat(min = 0, max = Int.MaxValue) ~ "x") { completeOk }
-      Get("/" + ("/" * n) + "x") ~> route ~> check { status shouldEqual StatusCodes.OK }
+      Get("/" + "/".repeat(n) + "x") ~> route ~> check { status shouldEqual StatusCodes.OK }
     }
   }
 
