@@ -108,10 +108,49 @@ private[http2] object HttpMessageRendering {
     lowercaseName == "connection" || lowercaseName == "transfer-encoding" || RequestParsing.isLegacyConnectionField(lowercaseName) ||
       (lowercaseName == "te" && value.trim.compareToIgnoreCase("trailers") != 0)
 
-  /** Lowercases the names and drops the fields that `isDroppedFromTrailer` rejects. */
+  /**
+   * RFC 9113 §8.2.1: a rendered field name must be a non-empty lowercase token.
+   * Pseudo-header names (starting with ':') are reserved and must not come from an application header.
+   */
+  private[http2] def isValidRenderedFieldName(name: String): Boolean = {
+    // ':' is not a token char, so this also rejects pseudo-header names
+    val len = name.length
+    var i = 0
+    while (i < len) {
+      val c = name.charAt(i)
+      if (c >= 128 || !lowercaseTokenChars(c)) return false
+      i += 1
+    }
+    len > 0
+  }
+
+  private val lowercaseTokenChars: Array[Boolean] = {
+    val chars = new Array[Boolean](128)
+    ("abcdefghijklmnopqrstuvwxyz0123456789" + "!#$%&'*+-.^_`|~").foreach(c => chars(c) = true)
+    chars
+  }
+
+  /** RFC 9113 §8.2.1: field values must not contain NUL, CR or LF. */
+  private[http2] def isValidRenderedFieldValue(value: String): Boolean = {
+    val len = value.length
+    var i = 0
+    while (i < len) {
+      val c = value.charAt(i)
+      if (c == '\r' || c == '\n' || c == '\u0000') return false
+      i += 1
+    }
+    true
+  }
+
+  /** Fields the HTTP/2 engine renders itself or that HTTP/2 forbids; an application must not set them as a plain header. */
+  private[http2] def isEngineManagedField(lowercaseName: String, value: String): Boolean =
+    lowercaseName == "content-length" || lowercaseName == "content-type" || isDroppedFromTrailer(lowercaseName, value)
+
+  /** Lowercases the names and drops the fields HTTP/2 does not allow in trailers or that fail field validation. */
   def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
-    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filterNot {
-      case (name, value) => isDroppedFromTrailer(name, value)
+    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filter {
+      case (name, value) =>
+        isValidRenderedFieldName(name) && isValidRenderedFieldValue(value) && !isEngineManagedField(name, value)
     }.toVector
 
   def renderHeaders(
@@ -145,7 +184,20 @@ private[http2] object HttpMessageRendering {
 
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
-    def addHeader(h: HttpHeader): Unit = headerPairs += h.lowercaseName -> h.value
+    def addHeader(h: HttpHeader): Unit = {
+      val name = h.lowercaseName
+      if (!HttpMessageRendering.isValidRenderedFieldName(name))
+        suppressionWarning(h, "it is not a valid HTTP/2 field name")
+      else {
+        val value = h.value
+        if (!HttpMessageRendering.isValidRenderedFieldValue(value))
+          suppressionWarning(h, "its value contains an illegal character (CR, LF or NUL)")
+        else if (HttpMessageRendering.isEngineManagedField(name, value))
+          suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly")
+        else
+          headerPairs += name -> value
+      }
+    }
 
     while (it.hasNext) {
       import akka.http.scaladsl.model.headers._
