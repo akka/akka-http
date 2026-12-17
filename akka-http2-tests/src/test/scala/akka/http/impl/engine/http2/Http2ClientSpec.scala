@@ -333,6 +333,25 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         goAwayFrame.debug.utf8String should ===("Got unexpected mid-stream HEADERS frame")
       }
 
+      "GOAWAY with PROTOCOL_ERROR when the server sends HEADERS on an odd stream the client never opened" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(streamId = 1, endStream = true)
+
+        // the client opens every stream itself, so stream 1001 is idle; a response on it is a protocol error
+        network.sendHEADERS(1001, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "x-unsolicited" -> "yes")))
+
+        network.expect[GoAwayFrame]().errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+
+      "GOAWAY with PROTOCOL_ERROR when the server sends HEADERS on an even (server-initiated) stream" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(streamId = 1, endStream = true)
+
+        network.sendHEADERS(2, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "x-unsolicited" -> "even")))
+
+        network.expect[GoAwayFrame]().errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import akka.http.scaladsl.model.headers.CacheDirectives._
         import headers.`Cache-Control`

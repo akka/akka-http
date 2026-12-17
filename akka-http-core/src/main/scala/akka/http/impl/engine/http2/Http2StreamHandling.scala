@@ -520,7 +520,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   case object Idle extends StreamState {
     def handle(event: StreamFrameEvent): StreamState =
-      if (event.isInstanceOf[ParsedHeadersFrame] && activeStreamCount() > settings.maxConcurrentStreams) {
+      if (!isServer && event.isInstanceOf[ParsedHeadersFrame])
+        // The client opens every stream itself, so a server HEADERS on an idle stream is a protocol error
+        // (RFC 9113 section 5.1.1). Fail the connection, like other unexpected frames on an idle stream, so the
+        // persistent client reconnects cleanly instead of dispatching a response that has no request to correlate with.
+        receivedUnexpectedFrame(event)
+      else if (event.isInstanceOf[ParsedHeadersFrame] && activeStreamCount() > settings.maxConcurrentStreams) {
         // When trying to open a new Stream, if that op would exceed the maxConcurrentStreams, then refuse the op
         debug("Peer trying to open stream that would exceed `maxConcurrentStreams`, refusing stream")
         sendReset(event.streamId, ErrorCode.REFUSED_STREAM)
