@@ -115,7 +115,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(stream: Http2SubStream): Unit = {
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
-    if (streamFor(stream.streamId) != Closed) {
+    val state = streamFor(stream.streamId)
+    if (state eq ResetWaitingForOutgoingStream) {
+      // the route answered a stream that was reset, so nothing is sent and the slot is free now
+      discardOutgoing(stream)
+      updateState(stream.streamId, _ => Closed, "handleOutgoingCreated")
+    } else if (state != Closed) {
       multiplexer.pushControlFrame(stream.initialHeaders)
 
       if (stream.initialHeaders.endStream) {
@@ -388,6 +393,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * HalfClosedLocal                          | server | client <- HalfClosedLocal, all HEADERS sent, sent our endStream = true, receiving DATA from peer
    *   * HalfClosedRemoteWaitingForOutgoingStream | server          <- HalfClosedRemote, waiting for our HEADERS from user
    *   * HalfClosedRemoteSendingData              | server | client <- HalfClosedRemote, sent our HEADERS, now sending out DATA
+   *   * ResetWaitingForOutgoingStream            | server          <- stream was reset, the route has not answered the request yet
    *   * Closed                                   | server | client <- Closed, final state, not tracked explicitly
    *
    * Server states:
@@ -395,6 +401,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Idle -> HalfClosedRemoteWaitingForOutgoingStream: on receiving HEADERS with endStream = true
    *   * OpenReceivingDataFirst -> HalfClosedRemoteWaitingForOutgoingStream: after receiving endStream
    *   * OpenReceivingDataFirst -> Open: after user provided response before request was fully streamed in
+   *   * OpenReceivingDataFirst -> ResetWaitingForOutgoingStream: after the peer exceeded the stream window, RST_STREAM was sent
+   *   * ResetWaitingForOutgoingStream -> Closed: the user provided the response, which is dropped
    *   * HalfClosedRemoteWaitingForOutgoingStream -> HalfClosedRemoteSendingData: we sent response HEADERS with endStream = false
    *   * HalfClosedRemoteWaitingForOutgoingStream -> Closed: we sent response HEADERS with endStream = true
    *   * HalfClosedRemoteSendingData -> Closed: we sent DATA with endStream = true
@@ -489,8 +497,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val buffer = new IncomingStreamBuffer(streamId, subSource, declaredLength, initialStreamWindow)
       // fabricate a frame, its padding is the peer window use that was not credited yet, so that the buffer credits it
       if (initialData.nonEmpty || initialPadding > 0) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData, initialPadding))
-      dispatchSubstream(headers, Right(Source.fromGraph(subSource.source).mapMaterializedValue { m => buffer.markMaterialized(); m }), correlationAttributes)
-      nextStateStream(buffer)
+      if (buffer.flowControlViolated) Closed // the stream was reset, so the route never sees the request
+      else {
+        dispatchSubstream(headers, Right(Source.fromGraph(subSource.source).mapMaterializedValue { m => buffer.markMaterialized(); m }), correlationAttributes)
+        nextStateStream(buffer)
+      }
     }
 
     /** A client stream that the server resets before any response headers: the connection stream fails with the error code */
@@ -563,6 +574,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
+      // (collected data plus uncredited padding stays below the stream window, so no flow-control violation can happen here)
       collectingNeeded -= stillNeeded(collectedData.length)
       dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, uncreditedPadding)
         .handle(parsedHeadersFrame)
@@ -594,6 +606,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean): StreamState = halfClosedLocal(buffer)
     override def handleOutgoingEnded(): StreamState = Closed
+
+    // the route still holds the request, so the stream keeps its slot until the route answers
+    override protected def afterFlowControlViolated: StreamState = ResetWaitingForOutgoingStream
 
     override def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
@@ -721,6 +736,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     protected def cancelOutgoing(): Unit = ()
 
+    protected def afterFlowControlViolated: StreamState = Closed
+
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = buffer.onRstStreamFrame(rstStreamFrame)
 
     override def incomingStreamPulled(): StreamState = {
@@ -750,7 +767,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def incrementWindow(delta: Int): StreamState
 
     def afterBufferEvent: StreamState =
-      if (buffer.contentLengthMismatch) {
+      if (buffer.flowControlViolated) {
+        cancelOutgoing()
+        afterFlowControlViolated
+      } else if (buffer.contentLengthMismatch) {
         cancelOutgoing()
         resetMalformed(buffer.streamId)
       } else if (buffer.isDone) afterEndStreamReceived
@@ -845,6 +865,34 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override def handleOutgoingEnded(): StreamState = Closed
   }
+
+  /**
+   * The stream was reset because the peer exceeded its window, but the route has not answered the request yet.
+   * The stream counts as active until the response arrives, which is dropped. Frames of the peer are ignored.
+   */
+  case object ResetWaitingForOutgoingStream extends StreamState {
+    // No pull, cancel or outgoing end/failure can reach this state: the entity was already failed and no OutStream exists.
+    def handle(event: StreamFrameEvent): StreamState = {
+      event match {
+        case d: DataFrame => creditIgnoredData(d)
+        case _            => // all other frames are ignored, like the WINDOW_UPDATE, RST_STREAM and trailers of a reset stream
+      }
+      this
+    }
+  }
+
+  // Flow-controlled frames received after sending RST_STREAM are counted toward the connection window, see
+  // RFC 9113 section 5.1 (closed state)
+  private def creditIgnoredData(d: DataFrame): Unit = {
+    outstandingConnectionLevelWindow -= d.sizeInWindow
+    if (outstandingConnectionLevelWindow < 0)
+      pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
+    else {
+      creditConnectionWindow()
+      creditDiscardedStream(d)
+    }
+  }
+
   case object Closed extends StreamState {
     override def handleOutgoingEnded(): StreamState = this
     override def handleOutgoingFailed(cause: Throwable): StreamState = this
@@ -857,15 +905,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         discardedStreams.remove(r.streamId)
         this
       case d: DataFrame =>
-        // Flow-controlled frames received after sending RST_STREAM are counted toward the connection window, see
-        // https://httpwg.org/specs/rfc7540.html#StreamStates
-        outstandingConnectionLevelWindow -= d.sizeInWindow
-        if (outstandingConnectionLevelWindow < 0)
-          pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
-        else {
-          creditConnectionWindow()
-          creditDiscardedStream(d)
-        }
+        creditIgnoredData(d)
         this
       // trailers that the peer sends for a stream that was closed locally
       case h: ParsedHeadersFrame if discardedStreams.contains(h.streamId) =>
@@ -881,6 +921,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var buffer: ByteString = ByteString.empty
     private var receivedLength: Long = 0
     private var _contentLengthMismatch = false
+    private var _flowControlViolated = false
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var trailerFailure: Throwable = null
     private var wasClosed: Boolean = false
@@ -942,6 +983,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     /** The window that the peer has left for DATA on this stream */
     def remainingStreamWindow: Int = outstandingStreamWindow
 
+    /** True after DATA exceeded the stream window, the stream has been reset then. */
+    def flowControlViolated: Boolean = _flowControlViolated
+
     /** True after DATA did not add up to the declared content-length, the entity stream has been failed then. */
     def contentLengthMismatch: Boolean = _contentLengthMismatch
 
@@ -955,11 +999,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         outstandingStreamWindow -= data.sizeInWindow
         if (outstandingStreamWindow < 0) {
           totalBufferedData -= data.payload.length // not buffered
-          shutdown()
+          fail(Http2StreamHandling.FlowControlViolatedException)
+          trailingHeaders = None
+          _flowControlViolated = true
           sendReset(streamId, ErrorCode.FLOW_CONTROL_ERROR)
           // also close response delivery if that has already started
           multiplexer.closeStream(streamId)
-          if (discarding) wasClosed = true
         } else if (declaredLength >= 0 && exceedsOrMissesDeclaredLength(data)) {
           totalBufferedData -= buffer.length + data.payload.length // the frame was already counted
           buffer = ByteString.empty
@@ -1241,6 +1286,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 }
 private[http2] object Http2StreamHandling {
   val RequestEntityAbandonedException = new IllegalStateException("The HTTP/2 response was completed before the request entity was fully received") with NoStackTrace
+  val FlowControlViolatedException = new IllegalStateException("The HTTP/2 stream was reset because the peer exceeded the stream-level flow-control window") with NoStackTrace
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
 
   /**

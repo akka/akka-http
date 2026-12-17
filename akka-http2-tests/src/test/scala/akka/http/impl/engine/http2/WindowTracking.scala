@@ -57,15 +57,8 @@ trait WindowTracking extends Http2FrameProbeDelegator with Http2FrameSending {
 
   /** The peer may still credit windows, but must send nothing else; the PING ack marks the end. */
   def expectNoFramesExceptWindowUpdates(): Unit = {
-    val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
-    sendFrame(PingFrame(ack = false, pingData))
-    var header = expectFrameHeader()
-    while (header.frameType == FrameType.WINDOW_UPDATE) {
-      expectBytes(header.payloadLength)
-      header = expectFrameHeader()
-    }
-    assert(header.frameType == FrameType.PING, s"expected PING but got ${header.frameType}")
-    assert(expectBytes(header.payloadLength) == pingData)
+    val frames = collectFramesUntilPingAck()
+    assert(frames.forall(_.isInstanceOf[WindowUpdateFrame]), s"expected only WINDOW_UPDATE frames but got $frames")
     expectNoBytes(100.millis)
   }
 
