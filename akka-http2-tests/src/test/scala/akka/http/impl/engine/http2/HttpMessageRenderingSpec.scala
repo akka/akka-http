@@ -27,6 +27,11 @@ class MyCustomHeader(val value: String, val renderInResponses: Boolean) extends 
   override def renderInRequests(): Boolean = false
 }
 
+class NamedCustomHeader(override val name: String, val value: String) extends CustomHeader {
+  override def renderInRequests(): Boolean = true
+  override def renderInResponses(): Boolean = true
+}
+
 class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
 
   "The request/response common header logic" should {
@@ -139,6 +144,59 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       renderClientHeaders(shouldNotBeRendered, builder)
       val value1 = builder.result()
       value1.exists(_._1 == "date") shouldBe false
+    }
+
+    "drop a response header whose value contains CR, LF or NUL" in {
+      Seq("v\r\nset-cookie: admin=1", "v\nset-cookie: admin=1", "v\rx", "v\u0000w").foreach { value =>
+        val builder = new VectorBuilder[(String, String)]
+        renderServerHeaders(Seq(RawHeader("x-a", value)), builder)
+        builder.result().exists(_._1 == "x-a") shouldBe false
+      }
+    }
+
+    "drop a request header whose value contains CR, LF or NUL" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(RawHeader("x-a", "v\r\nx-injected: 1")), builder)
+      builder.result().exists(_._1 == "x-a") shouldBe false
+    }
+
+    "drop a header with an illegal field name" in {
+      val builder = new VectorBuilder[(String, String)]
+      val illegalNames = Seq(
+        RawHeader("x-a\r\nset-cookie", "admin=1"),
+        RawHeader("x a", "v"),
+        RawHeader("x-a: b", "v")
+      )
+      renderServerHeaders(illegalNames, builder)
+      builder.result().exists(_._1 != "date") shouldBe false
+    }
+
+    "drop an application-supplied pseudo-header" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader(":status", "404"), RawHeader(":path", "/x")), builder)
+      val out = builder.result()
+      out.exists(_._1 == ":status") shouldBe false
+      out.exists(_._1 == ":path") shouldBe false
+    }
+
+    "drop a custom header that collides with an engine-managed field" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(
+        Seq(new NamedCustomHeader("content-length", "123"), new NamedCustomHeader("content-type", "text/plain")), builder)
+      val out = builder.result()
+      out.exists(_._1 == "content-length") shouldBe false
+      out.exists(_._1 == "content-type") shouldBe false
+    }
+
+    "drop injected and reserved fields from trailers" in {
+      val rendered = HttpMessageRendering.trailerPairs(Seq(
+        "x-ok" -> "fine",
+        "x-a" -> "v\r\nset-cookie: admin=1",
+        ":status" -> "500",
+        "content-length" -> "5",
+        "x bad" -> "v"
+      ))
+      rendered.map(_._1) should contain only "x-ok"
     }
 
   }
