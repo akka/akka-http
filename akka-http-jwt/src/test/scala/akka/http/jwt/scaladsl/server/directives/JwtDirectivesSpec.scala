@@ -141,6 +141,35 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       }
     }
 
+    def nested(n: Int): JsValue = if (n == 0) JsNumber(1) else JsObject("x" -> nested(n - 1))
+
+    "reject a token whose claim is nested beyond the limit, before the claim is parsed or printed" in {
+      // A validly signed token: without the nesting guard it would be parsed, printed and accepted.
+      // 200 levels is far beyond any real claim, yet within the spray-json parser's own limit, so
+      // the guard is what rejects it.
+      val claims = basicClaims + ("data" -> nested(200))
+      Get() ~> addHeader(jwtHeader(claims)) ~> route() ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "not crash on an unsigned token with an extremely deeply nested claim" in {
+      def b64(s: String) = Base64.getUrlEncoder.withoutPadding.encodeToString(s.getBytes("UTF-8"))
+      val depth = 5000
+      val deepClaim = ("{\"x\":" * depth) + "1" + ("}" * depth)
+      val token = b64("""{"alg":"none"}""") + "." + b64(deepClaim) + "."
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "accept a valid token with a moderately nested claim" in {
+      val claims = basicClaims + ("data" -> nested(10))
+      Get() ~> addHeader(jwtHeader(claims)) ~> route() ~> check {
+        handled shouldBe true
+      }
+    }
+
     "reject the request if the bearer token is expired even when dev mod is on" in {
 
       val devModeSettings = "akka.http.jwt.dev = on"
