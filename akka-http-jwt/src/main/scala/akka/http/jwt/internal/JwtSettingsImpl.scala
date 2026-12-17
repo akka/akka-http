@@ -221,9 +221,9 @@ private[jwt] object JwtSupport {
 
   case class JwtSymmetricAlgorithmSecret(algorithm: algorithms.JwtHmacAlgorithm, key: SecretKey)
     extends JwtAlgorithmSecret {
-    override def canValidateAlgorithm(alg: JwtAlgorithm): Boolean = alg.isInstanceOf[algorithms.JwtHmacAlgorithm]
+    override def canValidateAlgorithm(alg: JwtAlgorithm): Boolean = alg == algorithm
     override def canValidate: Boolean = true
-    override def validate(token: String): Try[JsObject] = JwtSprayJson.decodeJson(token, key)
+    override def validate(token: String): Try[JsObject] = JwtSprayJson.decodeJson(token, key, Seq(algorithm))
     override def algorithmName: String = algorithm.name
   }
 

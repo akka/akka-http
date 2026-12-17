@@ -141,6 +141,38 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       }
     }
 
+    "reject the request if the bearer token is signed with a different HMAC algorithm than the secret configured" in {
+      // the secret is configured for HS256, the token is signed with HS512 using the same secret bytes
+      val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS512")), JsObject(basicClaims), secret)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "accept the request when the bearer token is signed with the configured HMAC algorithm" in {
+      val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS256")), JsObject(basicClaims), secret)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
+        responseAs[String] shouldBe """{"iat":1516239022,"name":"John Doe","sub":"1234567890"}"""
+      }
+    }
+
+    "reject a token signed with a different HMAC algorithm when a single secret is configured" in {
+      // With a single configured secret the algorithm check during secret selection is skipped,
+      // so the per-secret validation itself must reject a token signed with another HMAC algorithm.
+      val singleSecret =
+        s"""{
+             key-id: only-key
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           }"""
+      val config = ConfigFactory.parseString(configTemplate(singleSecret)).withFallback(ConfigFactory.load())
+      val route = jwt(settings = JwtSettings.apply(config)) { _ => complete("ok") }
+      val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS512")), JsObject(basicClaims), secret)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
     "reject the request if the bearer token is expired even when dev mod is on" in {
 
       val devModeSettings = "akka.http.jwt.dev = on"
