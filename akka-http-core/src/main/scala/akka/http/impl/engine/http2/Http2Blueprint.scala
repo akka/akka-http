@@ -61,7 +61,10 @@ private[http2] case class Http2SubStream(
     def contentType: ContentType = contentTypeOption.getOrElse(ContentTypes.`application/octet-stream`)
 
     def limited(entity: RequestEntity): RequestEntity =
-      if ((contentLength < 0 && !limitUndeclaredLength) || maxContentLength == Long.MaxValue) entity
+      if (maxContentLength == Long.MaxValue) {
+        // mark the configured unlimited length, so collecting unmarshallers don't apply their default limit
+        if (entity.isStrict) entity else entity.withoutSizeLimit
+      } else if (contentLength < 0 && !limitUndeclaredLength) entity
       else entity.withSizeLimit(maxContentLength)
 
     limited(data match {

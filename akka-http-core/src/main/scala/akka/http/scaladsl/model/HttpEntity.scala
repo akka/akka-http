@@ -731,6 +731,42 @@ object HttpEntity {
 
   /**
    * INTERNAL API
+   *
+   * The data bytes of the entity, limited to `defaultMaxBytes` only when the entity carries no size limit of
+   * its own. A limit set with `withSizeLimit` or `withoutSizeLimit` (by the server, a directive or user code)
+   * is kept unchanged. Exceeding the default fails the stream with an [[EntityStreamSizeException]].
+   */
+  @InternalApi
+  private[http] def dataBytesWithDefaultSizeLimit(entity: HttpEntity, defaultMaxBytes: Long): Source[ByteString, Any] = {
+    def hasSizeLimit(source: Source[_, _]): Boolean = source.getAttributes.get[SizeLimit].isDefined
+    val entityHasSizeLimit = entity match {
+      case e: HttpEntity.Default            => hasSizeLimit(e.data)
+      case e: HttpEntity.Chunked            => hasSizeLimit(e.chunks)
+      case e: HttpEntity.WithoutKnownLength => hasSizeLimit(e.data)
+      case _                                => false
+    }
+    if (entity.isStrict || entityHasSizeLimit) entity.dataBytes
+    else dataBytesWithSizeLimit(entity, defaultMaxBytes)
+  }
+
+  /**
+   * INTERNAL API
+   *
+   * The data bytes of the entity, limited to `maxBytes` in addition to any size limit of the entity itself.
+   * Exceeding it fails the stream with an [[EntityStreamSizeException]].
+   */
+  @InternalApi
+  private[http] def dataBytesWithSizeLimit(entity: HttpEntity, maxBytes: Long): Source[ByteString, Any] =
+    if (maxBytes == Long.MaxValue) entity.dataBytes
+    else {
+      // the attribute is set on this stage only, so it cannot override a limit within the entity's own stream
+      val limit = Flow.fromGraph(new Limitable[ByteString](_.size))
+        .withAttributes(Attributes(SizeLimit(maxBytes, entity.contentLengthOption)))
+      entity.dataBytes.via(limit)
+    }
+
+  /**
+   * INTERNAL API
    */
   @InternalApi
   private[http] def captureTermination[T <: HttpEntity](entity: T): (T, Future[Unit]) =

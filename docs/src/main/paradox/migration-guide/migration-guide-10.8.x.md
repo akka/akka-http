@@ -78,6 +78,25 @@ exceeded.
   entity that was fully received but is never read or discarded holds its stream slot and data, so routes should
   consume or discard the request entity.
 
+## Default size limit when unmarshalling an entity
+
+Since Akka HTTP 10.8.1, the predefined unmarshallers that collect an entity into memory, such as `entity(as[String])`
+or `Unmarshal(entity).to[ByteString]`, apply `akka.http.parsing.max-to-strict-bytes` (default `8m`) to an entity that has
+no size limit of its own. Unmarshalling a larger entity fails with an `EntityStreamSizeException`, and routes answer
+with `413 Content Too Large`. The unmarshallers from the JSON and XML support modules build on them and get the same
+limit.
+
+* Entities read from the network with a limit set by `max-content-length`, and entities with a limit set by
+  `withSizeLimit` or `withoutSizeLimit`, keep their limit. The default does not change it.
+* The default applies to HTTP/2 entities without a declared `content-length`, when
+  `limit-undeclared-length-entities` is `off`, and to entities created in code without a limit.
+  When `max-content-length` is `infinite`, HTTP/2 entities are not limited, as with HTTP/1.
+* It also applies when an entity was transformed after it got its limit, for example with `transformDataBytes`, or
+  when a client decodes a compressed response with a `Coder`, since the transformed entity has no limit of its own.
+* To accept larger entities, apply `withSizeLimit` or `withoutSizeLimit` to the entity, use an unmarshaller with an
+  explicit limit, such as `Unmarshaller.limitedStringUnmarshaller(maxBytes)` (Java: `Unmarshaller.entityToString(maxBytes)`),
+  or increase `akka.http.parsing.max-to-strict-bytes`.
+
 ## HTTP/2 header validation
 
 Akka HTTP 10.8.1 checks header fields in HTTP/2 more strictly, as described in RFC 9113 sections 8.2 and 8.3.
