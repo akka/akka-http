@@ -118,7 +118,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     val state = streamFor(stream.streamId)
     if (state eq ResetWaitingForOutgoingStream) {
       // the route answered a stream that was reset, so nothing is sent and the slot is free now
-      stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+      discardOutgoing(stream)
       updateState(stream.streamId, _ => Closed, "handleOutgoingCreated")
     } else if (state != Closed) {
       multiplexer.pushControlFrame(stream.initialHeaders)
@@ -393,7 +393,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * HalfClosedLocal                          | server | client <- HalfClosedLocal, all HEADERS sent, sent our endStream = true, receiving DATA from peer
    *   * HalfClosedRemoteWaitingForOutgoingStream | server          <- HalfClosedRemote, waiting for our HEADERS from user
    *   * HalfClosedRemoteSendingData              | server | client <- HalfClosedRemote, sent our HEADERS, now sending out DATA
-   *   * ResetWaitingForOutgoingStream            | server          <- we reset the stream, the route has not answered the request yet
+   *   * ResetWaitingForOutgoingStream            | server          <- stream was reset, the route has not answered the request yet
    *   * Closed                                   | server | client <- Closed, final state, not tracked explicitly
    *
    * Server states:
@@ -401,7 +401,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Idle -> HalfClosedRemoteWaitingForOutgoingStream: on receiving HEADERS with endStream = true
    *   * OpenReceivingDataFirst -> HalfClosedRemoteWaitingForOutgoingStream: after receiving endStream
    *   * OpenReceivingDataFirst -> Open: after user provided response before request was fully streamed in
-   *   * OpenReceivingDataFirst -> ResetWaitingForOutgoingStream: after the peer exceeded the stream window, we sent RST_STREAM
+   *   * OpenReceivingDataFirst -> ResetWaitingForOutgoingStream: after the peer exceeded the stream window, RST_STREAM was sent
    *   * ResetWaitingForOutgoingStream -> Closed: the user provided the response, which is dropped
    *   * HalfClosedRemoteWaitingForOutgoingStream -> HalfClosedRemoteSendingData: we sent response HEADERS with endStream = false
    *   * HalfClosedRemoteWaitingForOutgoingStream -> Closed: we sent response HEADERS with endStream = true
@@ -867,7 +867,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * We reset the stream because the peer exceeded its window, but the route has not answered the request yet.
+   * The stream was reset because the peer exceeded its window, but the route has not answered the request yet.
    * The stream counts as active until the response arrives, which is dropped. Frames of the peer are ignored.
    */
   case object ResetWaitingForOutgoingStream extends StreamState {
