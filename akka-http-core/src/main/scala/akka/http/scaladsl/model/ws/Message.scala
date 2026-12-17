@@ -6,9 +6,10 @@ package akka.http.scaladsl.model.ws
 
 import java.util.concurrent.CompletionStage
 
-import akka.stream.{ Materializer, javadsl }
+import akka.stream.{ Materializer, StreamLimitReachedException, javadsl }
 import akka.stream.scaladsl.Source
 import akka.util.{ ByteString, ByteStringBuilder }
+import akka.http.impl.settings.ParserSettingsImpl
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
@@ -33,12 +34,27 @@ sealed trait TextMessage extends akka.http.javadsl.model.ws.TextMessage with Mes
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout.
+   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout,
+   * or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than the
+   * configured `akka.http.parsing.max-to-strict-bytes` (in characters). Set that setting to `infinite`
+   * to collect without a limit, or use the overload that takes an explicit `maxBytes`.
    */
   def toStrict(timeout: FiniteDuration)(implicit fm: Materializer): Future[TextMessage.Strict] =
+    toStrict(timeout, ParserSettingsImpl(fm.system).maxToStrictBytes)
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The Future is failed with a TimeoutException if the stream isn't completed after the given timeout,
+   * or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than `maxBytes`
+   * characters.
+   */
+  def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[TextMessage.Strict] =
     this match {
-      case TextMessage.Strict(text) => Future.successful(TextMessage.Strict(text))
+      case TextMessage.Strict(text) =>
+        if (text.length.toLong > maxBytes) Future.failed(new StreamLimitReachedException(maxBytes))
+        else Future.successful(TextMessage.Strict(text))
       case TextMessage.Streamed(textStream) => textStream
+        .limitWeighted(maxBytes)(_.length.toLong)
         .completionTimeout(timeout)
         .runFold(new StringBuilder())((b, s) => b.append(s))
         .map(b => b.toString)(fm.executionContext)
@@ -91,12 +107,26 @@ sealed trait BinaryMessage extends akka.http.javadsl.model.ws.BinaryMessage with
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout.
+   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout,
+   * or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than the
+   * configured `akka.http.parsing.max-to-strict-bytes`. Set that setting to `infinite` to collect
+   * without a limit, or use the overload that takes an explicit `maxBytes`.
    */
   def toStrict(timeout: FiniteDuration)(implicit fm: Materializer): Future[BinaryMessage.Strict] =
+    toStrict(timeout, ParserSettingsImpl(fm.system).maxToStrictBytes)
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The Future is failed with a TimeoutException if the stream isn't completed after the given timeout,
+   * or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than `maxBytes`.
+   */
+  def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[BinaryMessage.Strict] =
     this match {
-      case BinaryMessage.Strict(binary) => Future.successful(BinaryMessage.Strict(binary))
+      case BinaryMessage.Strict(binary) =>
+        if (binary.length.toLong > maxBytes) Future.failed(new StreamLimitReachedException(maxBytes))
+        else Future.successful(BinaryMessage.Strict(binary))
       case BinaryMessage.Streamed(binaryStream) => binaryStream
+        .limitWeighted(maxBytes)(_.length.toLong)
         .completionTimeout(timeout)
         .runFold(new ByteStringBuilder())((b, e) => b.append(e))
         .map(b => b.result())(fm.executionContext)
