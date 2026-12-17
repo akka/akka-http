@@ -31,6 +31,7 @@ abstract class ParserSettings private[akka] () extends akka.http.javadsl.setting
   def maxHeaderNameLength: Int
   def maxHeaderValueLength: Int
   def maxHeaderCount: Int
+  def maxFormFieldCount: Int
   def maxContentLength: Long
   def maxToStrictBytes: Long
   def maxChunkExtLength: Int
@@ -58,6 +59,7 @@ abstract class ParserSettings private[akka] () extends akka.http.javadsl.setting
   override def getMaxChunkExtLength = this.maxChunkExtLength
   override def getUriParsingMode: akka.http.javadsl.model.Uri.ParsingMode = this.uriParsingMode
   override def getMaxHeaderCount = this.maxHeaderCount
+  override def getMaxFormFieldCount = this.maxFormFieldCount
   override def getMaxContentLength = this.maxContentLength
   override def getMaxToStrictBytes = this.maxToStrictBytes
   override def getMaxHeaderValueLength = this.maxHeaderValueLength
@@ -103,6 +105,7 @@ abstract class ParserSettings private[akka] () extends akka.http.javadsl.setting
   override def withMaxHeaderNameLength(newValue: Int): ParserSettings = self.copy(maxHeaderNameLength = newValue)
   override def withMaxHeaderValueLength(newValue: Int): ParserSettings = self.copy(maxHeaderValueLength = newValue)
   override def withMaxHeaderCount(newValue: Int): ParserSettings = self.copy(maxHeaderCount = newValue)
+  override def withMaxFormFieldCount(newValue: Int): ParserSettings = self.copy(maxFormFieldCount = newValue)
   override def withMaxContentLength(newValue: Long): ParserSettings = self.copy(maxContentLengthSetting = Some(newValue))
   def withMaxContentLength(newValue: Option[Long]): ParserSettings = self.copy(maxContentLengthSetting = newValue)
   override def withMaxToStrictBytes(newValue: Long): ParserSettings = self.copy(maxToStrictBytes = newValue)

@@ -331,4 +331,23 @@ class FormFieldDirectivesSpec extends RoutingSpec {
       BenchUtils.nanoRace(colliding(), regular()) should be < 3.0 // speed must be in same order of magnitude
     }
   }
+
+  "The form field count limit" should {
+    "reject a www-urlencoded form with more fields than the configured maximum" in {
+      // default akka.http.parsing.max-form-field-count is 10000
+      val tooManyFields = (1 to 10001).map(_ => "a").mkString("&")
+      Post("/", HttpEntity(`application/x-www-form-urlencoded`, tooManyFields)) ~> {
+        formFieldMap { _ => completeOk }
+      } ~> check {
+        rejection shouldBe a[MalformedRequestContentRejection]
+      }
+    }
+    "accept a www-urlencoded form within the configured maximum" in {
+      Post("/", FormData("age" -> "42", "numberA" -> "3", "numberB" -> "5")) ~> {
+        formFieldMap { _ => completeOk }
+      } ~> check {
+        status shouldEqual StatusCodes.OK
+      }
+    }
+  }
 }

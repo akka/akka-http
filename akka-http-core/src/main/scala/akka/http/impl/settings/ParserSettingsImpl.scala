@@ -23,6 +23,7 @@ private[akka] final case class ParserSettingsImpl(
   maxHeaderNameLength:                        Int,
   maxHeaderValueLength:                       Int,
   maxHeaderCount:                             Int,
+  maxFormFieldCount:                          Int,
   maxContentLengthSetting:                    Option[Long],
   maxToStrictBytes:                           Long,
   maxChunkExtLength:                          Int,
@@ -51,6 +52,7 @@ private[akka] final case class ParserSettingsImpl(
   require(maxHeaderNameLength > 0, "max-header-name-length must be > 0")
   require(maxHeaderValueLength > 0, "max-header-value-length must be > 0")
   require(maxHeaderCount > 0, "max-header-count must be > 0")
+  require(maxFormFieldCount > 0, "max-form-field-count must be > 0")
   require(maxContentLengthSetting.forall(_ >= 0), "if set max-content-length must be >= 0")
   require(maxChunkExtLength > 0, "max-chunk-ext-length must be > 0")
   require(maxChunkSize > 0, "max-chunk-size must be > 0")
@@ -90,6 +92,7 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("akk
       c.getIntBytes("max-header-name-length"),
       c.getIntBytes("max-header-value-length"),
       c.getIntBytes("max-header-count"),
+      c.getInt("max-form-field-count"),
       c.ifDefined("max-content-length", _.getPossiblyInfiniteBytes(_)),
       c.getPossiblyInfiniteBytes("max-to-strict-bytes"),
       c.getIntBytes("max-chunk-ext-length"),
