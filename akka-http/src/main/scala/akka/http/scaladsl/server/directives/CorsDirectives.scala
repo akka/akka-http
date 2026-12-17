@@ -89,8 +89,9 @@ trait CorsDirectives {
             reject(rejections: _*)
           }
 
-        case (_, OptionVal.Some(origins), OptionVal.None) =>
-          // actual CORS request
+        case (_, OptionVal.Some(origins), OptionVal.None) if origins.lengthCompare(1) <= 0 =>
+          // actual CORS request; a conforming request carries a single origin (or `null`),
+          // so a request with several origins is not treated as a valid CORS request
           validateOrigins(origins) match {
             case OptionVal.Some(rejection) =>
               reject(rejection)
