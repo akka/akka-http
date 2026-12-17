@@ -432,6 +432,22 @@ class PathDirectivesSpec extends RoutingSpec with Inside {
     }
   }
 
+  "PathMatcher.repeat with a large number of repetitions" should {
+    // A number of repetitions far beyond any reasonable JVM stack depth.
+    val n = 100000
+
+    "match many segments without overflowing the stack" in {
+      val route = path(Segments(min = 0, max = Int.MaxValue)) { segments => complete(segments.size.toString) }
+      val uri = "/" + Seq.fill(n)("a").mkString("/")
+      Get(uri) ~> route ~> check { responseAs[String] shouldEqual n.toString }
+    }
+
+    "match many separators without overflowing the stack" in {
+      val route = rawPathPrefix(Slash.repeat(min = 0, max = Int.MaxValue) ~ "x") { completeOk }
+      Get("/" + "/".repeat(n) + "x") ~> route ~> check { status shouldEqual StatusCodes.OK }
+    }
+  }
+
   implicit class WithIn(str: String) {
     def inThe(f: String => Unit) = convertToWordSpecStringWrapper(str) in f(str)
     def inThe(body: => Unit) = convertToWordSpecStringWrapper(str) in body
