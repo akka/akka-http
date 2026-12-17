@@ -72,6 +72,15 @@ abstract class TextMessage extends Message {
   def asScala: sm.ws.TextMessage
   def toStrict(timeoutMillis: Long, materializer: Materializer): CompletionStage[sm.ws.TextMessage.Strict]
   //#message-model
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The CompletionStage is failed with a TimeoutException if the stream isn't completed after the given
+   * timeout, or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than
+   * `maxBytes` characters.
+   */
+  def toStrict(timeoutMillis: Long, maxBytes: Long, materializer: Materializer): CompletionStage[sm.ws.TextMessage.Strict] =
+    asScala.toStrict(timeoutMillis.millis, maxBytes)(materializer).asJava
 }
 //#message-model
 
@@ -134,6 +143,15 @@ abstract class BinaryMessage extends Message {
   def asBinaryMessage: BinaryMessage = this
   def asScala: sm.ws.BinaryMessage
   def toStrict(timeoutMillis: Long, materializer: Materializer): CompletionStage[sm.ws.BinaryMessage.Strict]
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The CompletionStage is failed with a TimeoutException if the stream isn't completed after the given
+   * timeout, or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than
+   * `maxBytes`.
+   */
+  def toStrict(timeoutMillis: Long, maxBytes: Long, materializer: Materializer): CompletionStage[sm.ws.BinaryMessage.Strict] =
+    asScala.toStrict(timeoutMillis.millis, maxBytes)(materializer).asJava
 }
 
 object BinaryMessage {

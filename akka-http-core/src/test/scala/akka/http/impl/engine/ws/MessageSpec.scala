@@ -8,6 +8,9 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 import akka.NotUsed
+import akka.actor.ActorSystem
+import akka.stream.Materializer
+import com.typesafe.config.ConfigFactory
 
 import scala.concurrent.duration._
 import scala.util.Random
@@ -21,6 +24,7 @@ import akka.http.impl.util.{ AkkaSpecWithMaterializer, LogByteStringTools }
 import akka.http.scaladsl.settings.WebSocketSettings
 import akka.testkit._
 import akka.stream.OverflowStrategy
+import akka.stream.StreamLimitReachedException
 import org.scalatest.concurrent.Eventually
 
 import scala.concurrent.Await
@@ -1042,6 +1046,57 @@ class MessageSpec extends AkkaSpecWithMaterializer(
             .toStrict(1.second).failed, 5.second
         )
         failure shouldBe a[TimeoutException]
+      }
+      "fail to convert streamed text to strict text when it exceeds the maximum size" in {
+        val failure = Await.result(
+          TextMessage
+            .Streamed(Source(pre :: msg :: post :: Nil))
+            .toStrict(1.second, maxBytes = 4).failed, 1.second
+        )
+        failure shouldBe a[StreamLimitReachedException]
+      }
+      "convert streamed text to strict text when within the maximum size" in {
+        Await.result(
+          TextMessage
+            .Streamed(Source(pre :: msg :: post :: Nil))
+            .toStrict(1.second, maxBytes = 1000), 1.second
+        ) should be(TextMessage.Strict(pre + msg + post))
+      }
+      "fail to convert streamed binary to strict binary when it exceeds the maximum size" in {
+        val failure = Await.result(
+          BinaryMessage
+            .Streamed(Source(ByteString(pre.getBytes("UTF-8")) :: ByteString(msg.getBytes("UTF-8")) :: ByteString(post.getBytes("UTF-8")) :: Nil))
+            .toStrict(1.second, maxBytes = 4).failed, 1.second
+        )
+        failure shouldBe a[StreamLimitReachedException]
+      }
+      "convert streamed binary to strict binary when within the maximum size" in {
+        Await.result(
+          BinaryMessage
+            .Streamed(Source.single(ByteString(msg.getBytes("UTF-8"))))
+            .toStrict(1.second, maxBytes = 1000), 1.second
+        ) should be(BinaryMessage.Strict(ByteString(msg.getBytes("UTF-8"))))
+      }
+      "fail to convert an oversized strict binary to strict binary" in {
+        val failure = Await.result(
+          BinaryMessage.Strict(ByteString(msg.getBytes("UTF-8")))
+            .toStrict(1.second, maxBytes = 1).failed, 1.second
+        )
+        failure shouldBe a[StreamLimitReachedException]
+      }
+      "use akka.http.parsing.max-to-strict-bytes as the default limit for toStrict without an explicit maxBytes" in {
+        val smallSystem = ActorSystem(
+          "MessageSpecSmallStrict",
+          ConfigFactory.parseString("akka.http.parsing.max-to-strict-bytes = 4")
+            .withFallback(system.settings.config))
+        try {
+          val mat: Materializer = Materializer(smallSystem)
+          val failure = Await.result(
+            TextMessage.Streamed(Source(pre :: msg :: post :: Nil)).toStrict(1.second)(mat).failed, 1.second)
+          failure shouldBe a[StreamLimitReachedException]
+          Await.result(
+            TextMessage.Streamed(Source.single("ab")).toStrict(1.second)(mat), 1.second) should be(TextMessage.Strict("ab"))
+        } finally Await.result(smallSystem.terminate(), 5.seconds)
       }
     }
     "support per-message-compression extension" in pending
