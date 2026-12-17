@@ -91,27 +91,34 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
       require(min >= 0, "`min` must be >= 0")
       require(max >= min, "`max` must be >= `min`")
 
-      def apply(path: Path) = matchNext(path, 0)
-
-      def matchNext(path: Path, alreadyFound: Int): Matching[lift.Out] = {
-        def done = if (alreadyFound >= min) Matched(path, lift()) else Unmatched
-
-        def matchSeparatorIfNeeded(path: Path): Matching[Unit] =
-          if (alreadyFound == 0) Matched(path, ()) else separator(path)
-
-        def matchElement(start: Path): Matching[lift.Out] =
-          self(start)
-            .andThen { (remaining, extractions) =>
-              matchNext(remaining, alreadyFound + 1)
-                .map(result => lift(extractions, result))
-            }
-            .orElse(done)
-
-        if (alreadyFound < max)
-          matchSeparatorIfNeeded(path)
-            .andThen { (remaining, _) => matchElement(remaining) }
-            .orElse(done)
-        else done
+      def apply(path: Path): Matching[lift.Out] = {
+        // Match greedily with a loop instead of recursing once per repetition, so a large number
+        // of repetitions cannot overflow the stack. The separator before an element is only
+        // consumed when the element after it also matches, which keeps the backtracking semantics.
+        // Extractions are collected in reverse order (prepend is O(1)); the foldLeft below then
+        // rebuilds the lifted result in original order in O(n).
+        var reverseExtractions: List[L] = Nil
+        var pos = path
+        var count = 0
+        var continue = true
+        while (continue && count < max) {
+          val afterSeparator: Matching[Unit] =
+            if (count == 0) Matched(pos, ()) else separator(pos)
+          afterSeparator match {
+            case Matched(start, _) =>
+              self(start) match {
+                case Matched(remaining, extraction) =>
+                  reverseExtractions ::= extraction
+                  pos = remaining
+                  count += 1
+                case Unmatched => continue = false
+              }
+            case Unmatched => continue = false
+          }
+        }
+        if (count >= min)
+          Matched(pos, reverseExtractions.foldLeft(lift())((acc, extraction) => lift(extraction, acc)))
+        else Unmatched
       }
     }
 }
