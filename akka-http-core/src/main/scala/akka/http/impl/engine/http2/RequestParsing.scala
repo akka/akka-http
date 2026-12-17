@@ -114,10 +114,18 @@ private[http2] object RequestParsing {
 
         val (path, rawQueryString) = pathAndRawQuery
         val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
-        val uri = Uri(scheme, authorityOrDefault, path, rawQueryString)
         val attributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
 
-        new HttpRequest(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        // An invalid :scheme/:path/:authority only makes the Uri or HttpRequest construction fail here. Turn it into a
+        // per-stream BadRequest (RFC 9113 section 8.1.1) instead of letting it fail the whole connection.
+        try {
+          val uri = Uri(scheme, authorityOrDefault, path, rawQueryString)
+          new HttpRequest(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        } catch {
+          case e: ExceptionWithErrorInfo => parseError(s"Malformed request URI: ${e.info.summary}", ":path")
+          case e: IllegalArgumentException =>
+            parseError(s"Malformed request: ${if (e.getMessage != null) e.getMessage else e.toString}", ":path")
+        }
       }
 
       @tailrec

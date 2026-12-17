@@ -145,6 +145,29 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
       }
+      "respond with 400 to a request whose pseudo-headers form an invalid URI and keep the connection usable" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val valid = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        // the :scheme value is only validated when the Uri is assembled, so an illegal scheme fails
+        // the request construction rather than header parsing; it must stay a per-stream 400, not a GOAWAY
+        val malformed = Seq(
+          Seq(":method" -> "GET", ":scheme" -> "ht tp", ":authority" -> "example.com", ":path" -> "/"),
+          Seq(":method" -> "GET", ":scheme" -> "ht\ttp", ":authority" -> "example.com", ":path" -> "/")
+        )
+        user.requestIn.request(1)
+        malformed.zipWithIndex.foreach {
+          case (headerPairs, idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendHEADERS(badStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = false).head should ===(":status" -> "400")
+            network.expectDATAFrame(badStream)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(valid))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
         import headers.`Cache-Control`
@@ -3190,6 +3213,23 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         error should ===(ErrorCode.FRAME_SIZE_ERROR)
       }
 
+      "reject SETTINGS_MAX_FRAME_SIZE below the allowed minimum with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MinFrameSize - 1)
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "reject SETTINGS_MAX_FRAME_SIZE above the allowed maximum with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MaxFrameSize + 1)
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "reject SETTINGS_MAX_FRAME_SIZE of 0xFFFFFFFF with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        // 0xFFFFFFFF is -1 as a signed Int; it must not reach the send path
+        network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, -1)
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "reject SETTINGS_ENABLE_PUSH with a value other than 0 or 1 with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendSETTING(SettingIdentifier.SETTINGS_ENABLE_PUSH, 2)
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+      }
       "received SETTINGS_MAX_FRAME_SIZE should cause outgoing DATA to be chunked up into at-most-that-size parts " inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         val maxSize = Math.pow(2, 15).toInt // 32768, valid value (between 2^14 and 2^24 - 1)
         network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, maxSize)
