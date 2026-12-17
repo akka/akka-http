@@ -250,12 +250,19 @@ private[http2] object PersistentConnection {
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = {
             val response = responseIn.grab()
-            val tag = response.attribute(associationTagKey).get
-            require(ongoingRequests.contains(tag))
-            ongoingRequests -= tag
-            if (requestTimeout > Duration.Zero) cancelTimer(RequestTimedOut(tag))
-            push(responseOut, response.removeAttribute(associationTagKey))
-            if (recycling && ongoingRequests.isEmpty) recycleNow()
+            response.attribute(associationTagKey) match {
+              case Some(tag) if ongoingRequests.contains(tag) =>
+                ongoingRequests -= tag
+                if (requestTimeout > Duration.Zero) cancelTimer(RequestTimedOut(tag))
+                push(responseOut, response.removeAttribute(associationTagKey))
+                if (recycling && ongoingRequests.isEmpty) recycleNow()
+              case _ =>
+                // A response that cannot be correlated to a pending request must not crash the connection.
+                // The underlying HTTP/2 connection already rejects a server HEADERS on a stream the client did
+                // not open; drop anything that still slips through here and keep the connection flowing.
+                log.debug("Dropping HTTP/2 response that cannot be correlated to a pending request")
+                responseIn.pull()
+            }
           }
 
           override def onUpstreamFinish(): Unit = {
