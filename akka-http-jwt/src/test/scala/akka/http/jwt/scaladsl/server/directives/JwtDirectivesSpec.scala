@@ -156,7 +156,7 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
     "not crash on an unsigned token with an extremely deeply nested claim" in {
       def b64(s: String) = Base64.getUrlEncoder.withoutPadding.encodeToString(s.getBytes("UTF-8"))
       val depth = 5000
-      val deepClaim = ("{\"x\":" * depth) + "1" + ("}" * depth)
+      val deepClaim = "{\"x\":".repeat(depth) + "1" + "}".repeat(depth)
       val token = b64("""{"alg":"none"}""") + "." + b64(deepClaim) + "."
       Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
         rejection shouldEqual credentialsRejected
