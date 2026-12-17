@@ -137,7 +137,13 @@ private[http] final class BodyPartParser(
           eolConfiguration = eolConfiguration.defineOnce(input)
           rec(0)
         } catch {
-          case NotEnoughDataException => continue(input, 0)((newInput, _) => parsePreamble(newInput))
+          case NotEnoughDataException =>
+            // The discarded preamble is dropped, keeping only the tail that could still begin a boundary.
+            // This bounds the retained buffer and the per-read scan, so the search stays linear in the input.
+            val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
+            val dropEnd = input.length - keep
+            if (dropEnd > 0) continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
+            else continue(input, 0)((newInput, _) => parsePreamble(newInput))
         }
 
       @tailrec def parseHeaderLines(input: ByteString, lineStart: Int, headers: ListBuffer[HttpHeader] = ListBuffer[HttpHeader](),
