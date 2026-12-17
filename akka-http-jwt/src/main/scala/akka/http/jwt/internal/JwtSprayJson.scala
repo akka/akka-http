@@ -37,7 +37,10 @@ import java.time.Clock
  */
 @InternalApi
 private[jwt] trait JwtSprayJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C] {
-  protected def parse(value: String): JsObject = value.parseJson.asJsObject
+  protected def parse(value: String): JsObject = {
+    JwtSprayJson.requireNestingWithinLimit(value)
+    value.parseJson.asJsObject
+  }
 
   protected def stringify(value: JsObject): String = value.compactPrint
 
@@ -55,6 +58,46 @@ private[jwt] trait JwtSprayJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C
 @InternalApi
 private[jwt] object JwtSprayJson extends JwtSprayJson(Clock.systemUTC) {
   def apply(clock: Clock): JwtSprayJson = new JwtSprayJson(clock)
+
+  /**
+   * Maximum nesting depth accepted in a token's JSON. JWT headers and claims are shallow in
+   * practice, while the spray-json parser and printer recurse per level. A deeply nested payload
+   * would otherwise exhaust the stack while the JSON is parsed or printed, before the signature
+   * is even checked.
+   */
+  private val MaxJsonNesting = 64
+
+  private final class JsonNestingTooDeepException
+    extends RuntimeException(s"JWT JSON nesting exceeds the maximum of $MaxJsonNesting")
+
+  /**
+   * Reject JSON nested deeper than [[MaxJsonNesting]] without recursing, so the recursive
+   * spray-json parse and print that follow stay well within the stack. Braces and brackets inside
+   * string literals are ignored.
+   */
+  def requireNestingWithinLimit(json: String): Unit = {
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var i = 0
+    val len = json.length
+    while (i < len) {
+      val c = json.charAt(i)
+      if (inString) {
+        if (escaped) escaped = false
+        else if (c == '\\') escaped = true
+        else if (c == '"') inString = false
+      } else c match {
+        case '"' => inString = true
+        case '{' | '[' =>
+          depth += 1
+          if (depth > MaxJsonNesting) throw new JsonNestingTooDeepException
+        case '}' | ']' => depth -= 1
+        case _         =>
+      }
+      i += 1
+    }
+  }
 }
 
 /** INTERNAL API */
