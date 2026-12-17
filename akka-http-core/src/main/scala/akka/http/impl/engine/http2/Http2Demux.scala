@@ -614,7 +614,19 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               settingsAppliedOk = false
             }
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, value) =>
-            multiplexer.updateMaxFrameSize(value)
+            // RFC 9113 section 6.5.2: the value is unsigned and must be in 2^14..2^24-1.
+            if (value >= Http2Protocol.MinFrameSize && value <= Http2Protocol.MaxFrameSize) {
+              multiplexer.updateMaxFrameSize(value)
+            } else {
+              pushGOAWAY(ErrorCode.PROTOCOL_ERROR, s"Invalid value for SETTINGS_MAX_FRAME_SIZE: $value")
+              settingsAppliedOk = false
+            }
+          case Setting(Http2Protocol.SettingIdentifier.SETTINGS_ENABLE_PUSH, value) =>
+            // RFC 9113 section 6.5.2: SETTINGS_ENABLE_PUSH must be 0 or 1.
+            if (value != 0 && value != 1) {
+              pushGOAWAY(ErrorCode.PROTOCOL_ERROR, s"Invalid value for SETTINGS_ENABLE_PUSH: $value")
+              settingsAppliedOk = false
+            }
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
             // values from 2^31 to 2^32-1 are negative as Int and mean practically unlimited
             setMaxConcurrentStreams(if (value < 0) Int.MaxValue else value)
