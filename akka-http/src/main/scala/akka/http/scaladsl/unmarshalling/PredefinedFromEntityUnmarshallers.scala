@@ -7,6 +7,7 @@ package akka.http.scaladsl.unmarshalling
 import akka.util.ByteString
 import akka.http.scaladsl.util.FastFuture
 import akka.http.scaladsl.model._
+import akka.http.impl.settings.ParserSettingsImpl
 
 trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
 
@@ -39,13 +40,21 @@ trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
   implicit def defaultUrlEncodedFormDataUnmarshaller: FromEntityUnmarshaller[FormData] =
     urlEncodedFormDataUnmarshaller(MediaTypes.`application/x-www-form-urlencoded`)
   def urlEncodedFormDataUnmarshaller(ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
-    stringUnmarshaller.forContentTypes(ranges: _*).mapWithInput { (entity, string) =>
-      if (entity.isKnownEmpty) FormData.Empty
-      else {
-        try FormData(Uri.Query(string, Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset))
-        catch {
-          case IllegalUriException(info) =>
-            throw new IllegalArgumentException(info.formatPretty.replace("Query,", "form content,"))
+    Unmarshaller.withMaterializer { implicit ec => implicit mat => (entity: HttpEntity) =>
+      val maxFormFieldCount = ParserSettingsImpl(mat.system).maxFormFieldCount
+      stringUnmarshaller.forContentTypes(ranges: _*).apply(entity).map { string =>
+        if (entity.isKnownEmpty) FormData.Empty
+        else {
+          // Reject before building the query so a pathological field count cannot be buffered.
+          val fieldCount = string.count(_ == '&') + 1
+          if (fieldCount > maxFormFieldCount)
+            throw new IllegalArgumentException(
+              s"form content contains more than the configured limit of $maxFormFieldCount form fields")
+          try FormData(Uri.Query(string, Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset))
+          catch {
+            case IllegalUriException(info) =>
+              throw new IllegalArgumentException(info.formatPretty.replace("Query,", "form content,"))
+          }
         }
       }
     }
