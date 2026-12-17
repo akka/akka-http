@@ -668,7 +668,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (next eq Closed) outStream.cancelStream() // only a content-length mismatch closes here
         next
       case w: WindowUpdateFrame =>
-        handleWindowUpdate(w)
+        val next = handleWindowUpdate(w)
+        // overflow before the response: fail like a server RST_STREAM before the response
+        if (next eq Closed) resetBeforeResponse(RstStreamFrame(w.streamId, ErrorCode.FLOW_CONTROL_ERROR), correlationAttributes)
+        next
       case r: RstStreamFrame =>
         outStream.cancelStream()
         resetBeforeResponse(r, correlationAttributes)
@@ -795,7 +798,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def cancelOutgoing(): Unit = outStream.cancelStream()
     override def incrementWindow(delta: Int): StreamState =
       if (outStream.increaseWindow(delta)) this
-      else {
+      else if (!isServer && buffer.isEndStreamReceived) {
+        // the complete response stays readable, only the upload is stopped
+        outStream.cancelStream()
+        sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        IncomingCompleteAfterReset(buffer)
+      } else {
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         creditConnectionWindow()
