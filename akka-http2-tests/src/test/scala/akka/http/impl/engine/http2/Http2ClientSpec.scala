@@ -1245,6 +1245,180 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       }
     }
 
+    "free the stream slot when the client resets a stream while the user still holds the request or the response" should {
+      // The server allows one stream, so a pending request is only sent once the reset stream is gone.
+      abstract class SingleSlotUpload extends TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.responseIn.request(10)
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+
+        def sendResponseHeaders(endStream: Boolean, extra: RawHeader*): Unit =
+          network.sendHEADERS(streamId, endStream = endStream, Seq(RawHeader(":status", "200")) ++ extra)
+
+        def sendWindowOverflow(): Unit = network.sendFrame(WindowUpdateFrame(streamId, Int.MaxValue))
+
+        def expectSlotFree(): Unit = {
+          user.emitRequest(Get("/"))
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+          frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
+        }
+      }
+      abstract class SingleSlotGet extends TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+        user.responseIn.request(10)
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+
+        def expectSlotFree(): Unit = {
+          user.emitRequest(Get("/"))
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+          frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
+        }
+      }
+
+      "RESET WINDOW_UPDATE overflow before the response headers: fail the request and the connection, cancel the upload" inAssertAllStagesStopped new SingleSlotUpload {
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(streamId, endStream = false, ByteString("abc"))
+
+        sendWindowOverflow()
+        val frames = network.collectFramesUntilRstStream()
+        frames.exists(_.isInstanceOf[GoAwayFrame]) shouldBe false // no GOAWAY before the RST_STREAM
+        frames.last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        user.responseIn.expectError() match {
+          case e: Http2StreamHandling.RequestStreamResetException =>
+            e.numericErrorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR.id
+          case other => fail(s"unexpected $other")
+        }
+        val goAway = network.expect[GoAwayFrame]()
+        goAway.lastStreamId shouldBe 0
+        goAway.errorCode should ===(ErrorCode.NO_ERROR)
+      }
+      "RESET WINDOW_UPDATE overflow while the response entity is read and the upload runs: fail the entity, cancel the upload, free the slot" inAssertAllStagesStopped new SingleSlotUpload {
+        sendResponseHeaders(endStream = false)
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = false, ByteString("abc"))
+        entityDataIn.expectBytes(ByteString("abc"))
+
+        sendWindowOverflow()
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        entityDataIn.expectError()
+        network.sendDATA(streamId, endStream = false, ByteString("late")) // sent before the server saw the RST_STREAM
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "DESIRED WINDOW_UPDATE overflow after the complete response and while the upload runs: cancel the upload, keep the buffered entity readable" inAssertAllStagesStopped new SingleSlotUpload {
+        sendResponseHeaders(endStream = false)
+        val response = user.expectResponse()
+        network.sendDATA(streamId, endStream = true, ByteString("abc"))
+
+        sendWindowOverflow()
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+        entityDataIn.expectBytes(ByteString("abc"))
+        entityDataIn.expectComplete()
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "NO RESET WINDOW_UPDATE overflow after the request was sent completely is ignored (characterization)" inAssertAllStagesStopped new SingleSlotGet {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendFrame(WindowUpdateFrame(streamId, Int.MaxValue))
+        network.sendDATA(streamId, endStream = false, ByteString("abc"))
+        entityDataIn.expectBytes(ByteString("abc"))
+        network.expectNoFramesExceptWindowUpdates()
+        network.sendDATA(streamId, endStream = true, ByteString.empty)
+        entityDataIn.expectComplete()
+      }
+      "RESET response DATA over the stream window with an unread entity and a running upload: free the slot and ignore late DATA" inAssertAllStagesStopped new SingleSlotUpload {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        sendResponseHeaders(endStream = false)
+        val response = user.expectResponse()
+        ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        ByteStringSinkProbe(response.entity.dataBytes).expectError() should be theSameInstanceAs Http2StreamHandling.FlowControlViolatedException
+
+        network.sendFrame(DataFrame(streamId, endStream = false, ByteString(new Array[Byte](1000)))) // in flight before the RST_STREAM arrived
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "RESET response DATA over the stream window after the request was sent completely: free the slot" inAssertAllStagesStopped new SingleSlotGet {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 4).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(chunk => network.sendFrame(DataFrame(streamId, endStream = false, chunk)))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataIn.expectError() should be theSameInstanceAs Http2StreamHandling.FlowControlViolatedException
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "RESET response DATA over the content-length while the entity is read and the upload runs: fail the entity, cancel the upload, free the slot" inAssertAllStagesStopped new SingleSlotUpload {
+        sendResponseHeaders(endStream = false, RawHeader("content-length", "3"))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = false, ByteString("ab"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        network.sendDATA(streamId, endStream = false, ByteString("cd"))
+
+        entityDataIn.expectError().getMessage should include("content-length")
+        entityDataOut.expectCancellation()
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+        network.sendDATA(streamId, endStream = false, ByteString("late"))
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "RESET response DATA short of the content-length while the upload runs: fail the entity, cancel the upload, free the slot" inAssertAllStagesStopped new SingleSlotUpload {
+        sendResponseHeaders(endStream = false, RawHeader("content-length", "5"))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("ab"))
+
+        entityDataIn.expectError().getMessage should include("content-length")
+        entityDataOut.expectCancellation()
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "RESET response DATA over the content-length after the request was sent completely: free the slot" inAssertAllStagesStopped new SingleSlotGet {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "3")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("abcde"))
+        entityDataIn.expectError().getMessage should include("content-length")
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "RESET response with a content-length and no body while the upload runs: the response is delivered with a failing entity" inAssertAllStagesStopped new SingleSlotUpload {
+        sendResponseHeaders(endStream = true, RawHeader("content-length", "5"))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+        entityDataOut.expectCancellation()
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.expectError().getMessage should include("content-length")
+        expectSlotFree()
+      }
+      "server that keeps violating the content-length never gets a second stream before the RST_STREAM of the first" inAssertAllStagesStopped new SingleSlotGet {
+        // each round: the client sends HEADERS only after it sent RST_STREAM for the previous stream
+        (0 until 5).foldLeft(streamId) { (id, _) =>
+          network.sendHEADERS(id, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "1")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          user.emitRequest(Get("/"))
+          network.expectNoBytes(50.millis.dilated) // the slot is in use
+          network.sendDATA(id, endStream = false, ByteString("ab"))
+          val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+          frames.collect { case r: RstStreamFrame => r } should ===(Seq(RstStreamFrame(id, ErrorCode.PROTOCOL_ERROR)))
+          frames.indexWhere(_.isInstanceOf[RstStreamFrame]) should be < frames.indexWhere(_.isInstanceOf[HeadersFrame])
+          entityDataIn.expectError()
+          frames.last.asInstanceOf[HeadersFrame].streamId
+        }
+      }
+    }
+
     "respect flow-control" should {
       "accept window updates when done sending the request" inAssertAllStagesStopped new TestSetup {
         user.emitRequest(Get("/"))
