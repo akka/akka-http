@@ -173,6 +173,51 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       }
     }
 
+    "select by algorithm and enforce the key id when secrets use different HMAC algorithms" when {
+      val otherSecret = "another secret"
+      val mixed = configTemplate(s"""{
+             key-id: key-256
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           },
+           {
+             key-id: key-512
+             algorithm: HS512
+             secret: "${Base64.getEncoder.encodeToString(otherSecret.getBytes)}"
+           }""")
+      val mixedSettings = JwtSettings.apply(ConfigFactory.parseString(mixed).withFallback(ConfigFactory.load()))
+      val mixedRoute = jwt(settings = mixedSettings) { _ => complete("ok") }
+
+      def tokenWith(alg: String, kid: Option[String], key: String) = {
+        val header = JsObject(Map("alg" -> JsString(alg)) ++ kid.map(k => "kid" -> JsString(k)))
+        Authorization(OAuth2BearerToken(JwtSprayJson.encode(header, JsObject(basicClaims), key)))
+      }
+
+      "the token has no key id" in {
+        Get() ~> addHeader(tokenWith("HS256", None, secret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+        Get() ~> addHeader(tokenWith("HS512", None, otherSecret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+      }
+      "the key id names the secret for the algorithm" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("key-256"), secret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+      }
+      "the key id is unknown" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("nope"), secret)) ~> mixedRoute ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+      "the key id names a secret for another algorithm" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("key-512"), secret)) ~> mixedRoute ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+    }
+
     "reject the request if the bearer token is expired even when dev mod is on" in {
 
       val devModeSettings = "akka.http.jwt.dev = on"
