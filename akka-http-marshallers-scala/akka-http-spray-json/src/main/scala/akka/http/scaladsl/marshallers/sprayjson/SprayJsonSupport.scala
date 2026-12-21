@@ -91,6 +91,8 @@ trait SprayJsonSupport {
    * To change it when importing the implicits, create your own support object and import from it instead of
    * `SprayJsonSupport._`:
    * {{{
+   * import scala.concurrent.duration._
+   *
    * object MyJsonSupport extends SprayJsonSupport {
    *   override protected def sprayJsonMessageStrictTimeout: FiniteDuration = 10.seconds
    * }

@@ -123,15 +123,7 @@ To learn more about how spray-json works please refer to its [documentation][spr
 `Message` for every type `T` that an implicit `spray.json.RootJsonWriter` and/or `spray.json.RootJsonReader` is available for,
 as well as for `JsValue` itself:
 
-```scala
-import akka.http.scaladsl.marshallers.sprayjson.SprayJsonSupport._
-import akka.http.scaladsl.marshalling.Marshal
-import akka.http.scaladsl.model.ws.Message
-import akka.http.scaladsl.unmarshalling.Unmarshal
-
-val outgoing: Future[Message] = Marshal(myValue).to[Message]
-val incoming: Future[MyValue] = Unmarshal(message).to[MyValue]
-```
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message }
 
 Marshalling always produces a strict `TextMessage`, printed with the implicit `JsonPrinter` in scope (`CompactPrinter` by default,
 see @ref[Pretty printing](#pretty-printing)).
@@ -141,18 +133,11 @@ message into a streamed one when it arrives, so streamed messages are collected 
 `Materializer` (an implicit `ActorSystem` is enough) and is bounded by a timeout of 5 seconds by default. To use a different timeout, either
 use `sprayJsonMessageUnmarshallerWithTimeout` / `sprayJsValueMessageUnmarshallerWithTimeout` explicitly:
 
-```scala
-val incoming: Future[MyValue] = sprayJsonMessageUnmarshallerWithTimeout[MyValue](10.seconds).apply(message)
-```
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message-explicit-timeout }
 
 or create your own support object overriding the default timeout, and import from that instead of `SprayJsonSupport._`:
 
-```scala
-object MyJsonSupport extends SprayJsonSupport {
-  override protected def sprayJsonMessageStrictTimeout: FiniteDuration = 10.seconds
-}
-import MyJsonSupport._
-```
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message-custom-timeout }
 
 Invalid JSON fails the resulting future with a `spray.json.JsonParser.ParsingException`. A `BinaryMessage` is not unmarshalled, since
 JSON is expected to be sent as text; the binary data is drained and the future fails with an `IllegalArgumentException`.
