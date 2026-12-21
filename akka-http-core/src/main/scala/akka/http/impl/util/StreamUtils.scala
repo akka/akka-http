@@ -313,22 +313,28 @@ private[http] object StreamUtils {
     def apply[T, Mat](source: Source[T, Mat]): (Source[T, Mat], M)
   }
 
-  def transformEntityStream[T <: HttpEntity, M](entity: T, streamOp: EntityStreamOp[M]): (T, M) =
+  def transformEntityStream[T <: HttpEntity, M](entity: T, streamOp: EntityStreamOp[M]): (T, M) = {
+    // the transformed stream keeps the size limit attribute of the original one
+    def transformed[E, Mat](source: Source[E, Mat]): (Source[E, Mat], M) = {
+      val (newSource, whenCompleted) = streamOp(source)
+      (HttpEntity.keepSizeLimit(source, newSource), whenCompleted)
+    }
     entity match {
       case x: HttpEntity.Strict => x.asInstanceOf[T] -> streamOp.strictM
       case x: HttpEntity.Default =>
-        val (newData, whenCompleted) = streamOp(x.data)
+        val (newData, whenCompleted) = transformed(x.data)
         x.copy(data = newData).asInstanceOf[T] -> whenCompleted
       case x: HttpEntity.Chunked =>
-        val (newChunks, whenCompleted) = streamOp(x.chunks)
+        val (newChunks, whenCompleted) = transformed(x.chunks)
         x.copy(chunks = newChunks).asInstanceOf[T] -> whenCompleted
       case x: HttpEntity.CloseDelimited =>
-        val (newData, whenCompleted) = streamOp(x.data)
+        val (newData, whenCompleted) = transformed(x.data)
         x.copy(data = newData).asInstanceOf[T] -> whenCompleted
       case x: HttpEntity.IndefiniteLength =>
-        val (newData, whenCompleted) = streamOp(x.data)
+        val (newData, whenCompleted) = transformed(x.data)
         x.copy(data = newData).asInstanceOf[T] -> whenCompleted
     }
+  }
 
   def encodeErrorAndComplete[T](f: Throwable => T): Flow[T, T, NotUsed] =
     Flow[T].recoverWithRetries(1, {

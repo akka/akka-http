@@ -84,7 +84,7 @@ Since Akka HTTP 10.8.1, the predefined unmarshallers that collect an entity into
 or `Unmarshal(entity).to[ByteString]`, apply `akka.http.parsing.max-to-strict-bytes` (default `8m`) to an entity that has
 no size limit of its own. Unmarshalling a larger entity fails with an `EntityStreamSizeException`, and routes answer
 with `413 Content Too Large`. The unmarshallers from the JSON and XML support modules build on them and get the same
-limit.
+limit. The default is read from `akka.http.parsing` only.
 
 * Entities read from the network with a limit set by `max-content-length`, and entities with a limit set by
   `withSizeLimit` or `withoutSizeLimit`, keep their limit. The default does not change it.

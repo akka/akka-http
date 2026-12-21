@@ -69,6 +69,18 @@ If the entity has no size limit, such as an HTTP/2 request without a `content-le
 `akka.http.parsing.max-to-strict-bytes` (default `8m`) as a default limit. An entity that is larger than the limit
 fails the unmarshalling with an `EntityStreamSizeException`, which routes answer with `413 Content Too Large`.
 
+The default is read from the shared `akka.http.parsing` section only. The unmarshallers also run on the client, so
+`akka.http.server.parsing.max-to-strict-bytes` and the parser settings of a single server binding do not change it.
+They do change `toStrictEntity`, `extractStrictEntity` and the form field directives, which collect through
+`toStrictEntity`.
+
+Transforming the data bytes of an entity, for example with `transformDataBytes`, removes its limit, so the default
+applies to the result. Use `withSizeLimit` or `withoutSizeLimit` on the transformed entity to set one.
+
+The unmarshallers in the JSON and XML support modules use the default as well, but they refer to
+`Unmarshaller.byteStringUnmarshaller` or `byteArrayUnmarshaller` directly. A local implicit unmarshaller
+does not change them. Use `withSizeLimit`, or change the setting, for these.
+
 To collect a different amount for a single route, use an unmarshaller that takes the limit explicitly,
 @scala[such as `Unmarshaller.limitedStringUnmarshaller(maxBytes)`]@java[such as `Unmarshaller.entityToString(maxBytes)`].
 The explicit limit replaces the default, and a size limit of the entity still applies as well.

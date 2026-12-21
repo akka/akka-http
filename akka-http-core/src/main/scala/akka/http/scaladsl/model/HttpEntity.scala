@@ -752,6 +752,19 @@ object HttpEntity {
   /**
    * INTERNAL API
    *
+   * Marks `wrapped`, a stream built on `original`, with the size limit of `original`, so that an internal
+   * wrapper of the stream keeps the entity's limit visible to [[dataBytesWithDefaultSizeLimit]].
+   */
+  @InternalApi
+  private[http] def keepSizeLimit[T, Mat](original: Source[_, _], wrapped: Source[T, Mat]): Source[T, Mat] =
+    original.getAttributes.get[SizeLimit] match {
+      case Some(limit) => wrapped.addAttributes(Attributes(limit))
+      case None        => wrapped
+    }
+
+  /**
+   * INTERNAL API
+   *
    * The data bytes of the entity, limited to `maxBytes` in addition to any size limit of the entity itself.
    * Exceeding it fails the stream with an [[EntityStreamSizeException]].
    */

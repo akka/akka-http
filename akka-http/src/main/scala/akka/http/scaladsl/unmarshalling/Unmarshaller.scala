@@ -121,9 +121,14 @@ object Unmarshaller
    * See [[limitedByteStringUnmarshaller]].
    */
   def limitedUrlEncodedFormDataUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[FormData] =
-    PredefinedFromEntityUnmarshallers.formDataFrom(
-      limitedStringUnmarshaller(maxBytes),
-      List(MediaTypes.`application/x-www-form-urlencoded`))
+    limitedUrlEncodedFormDataUnmarshaller(maxBytes, MediaTypes.`application/x-www-form-urlencoded`)
+
+  /**
+   * Like [[limitedUrlEncodedFormDataUnmarshaller(maxBytes:Long)*]], for the given content type ranges, as with
+   * [[PredefinedFromEntityUnmarshallers.urlEncodedFormDataUnmarshaller]].
+   */
+  def limitedUrlEncodedFormDataUnmarshaller(maxBytes: Long, ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
+    PredefinedFromEntityUnmarshallers.formDataFrom(limitedStringUnmarshaller(maxBytes), ranges)
 
   implicit def identityUnmarshaller[T]: Unmarshaller[T, T] = Unmarshaller(_ => FastFuture.successful)
 

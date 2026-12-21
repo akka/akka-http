@@ -118,6 +118,26 @@ class UnmarshallingSizeLimitSpec extends AnyFreeSpec with Matchers with BeforeAn
         Await.result(Unmarshaller.limitedUrlEncodedFormDataUnmarshaller(99)(entity).failed, 3.seconds.dilated) shouldBe a[EntityStreamSizeException]
       }
     }
+    "keep the size limit of an entity after the engine wraps its stream" in {
+      import akka.http.impl.util.StreamUtils
+      collect(HttpEntity.captureTermination(chunked.withSizeLimit(1000))._1).size shouldEqual 100
+      collect(HttpEntity.captureTermination(default.withSizeLimit(1000))._1).size shouldEqual 100
+      collect(HttpEntity.captureTermination(closeDelimited.withoutSizeLimit)._1).size shouldEqual 100
+      collect(StreamUtils.transformEntityStream(chunked.withSizeLimit(1000), StreamUtils.CaptureMaterializationAndTerminationOp)._1).size shouldEqual 100
+      collectFailure(HttpEntity.captureTermination(chunked.withSizeLimit(8))._1) shouldEqual EntityStreamSizeException(8)
+      collect(HttpEntity.captureTermination(chunked.withSizeLimit(1000))._1.withSizeLimit(1000)).size shouldEqual 100
+      collectFailure(HttpEntity.captureTermination(chunked.withSizeLimit(1000))._1.withSizeLimit(50)) shouldEqual EntityStreamSizeException(50)
+    }
+    "apply max-to-strict-bytes to a wrapped entity without a size limit" in {
+      collectFailure(HttpEntity.captureTermination(chunked)._1) shouldBe a[EntityStreamSizeException]
+    }
+    "with an explicit limit and content type ranges" in {
+      def form = HttpEntity.Chunked.fromData(ContentTypes.`application/x-www-form-urlencoded`, Source(List.fill(10)(ByteString("a=1234567&"))))
+      val um = Unmarshaller.limitedUrlEncodedFormDataUnmarshaller(100, MediaTypes.`application/x-www-form-urlencoded`, MediaTypes.`text/plain`)
+      Await.result(um(form), 3.seconds.dilated).fields.size shouldEqual 11
+      Await.result(um(chunked), 3.seconds.dilated).fields.size shouldEqual 1
+      Await.result(Unmarshaller.limitedUrlEncodedFormDataUnmarshaller(100, MediaTypes.`text/csv`)(form).failed, 3.seconds.dilated) shouldBe a[Unmarshaller.UnsupportedContentTypeException]
+    }
     "return a strict entity directly, it is already in memory" in {
       val strict = HttpEntity(ByteString("0123456789abcdefghij")) // 20 bytes, over the limit
       Await.result(Unmarshal(strict).to[ByteString], 3.seconds.dilated).size shouldEqual 20
