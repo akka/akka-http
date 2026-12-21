@@ -6,12 +6,11 @@ package akka.http.scaladsl.model.ws
 
 import java.util.concurrent.CompletionStage
 
-import akka.stream.{ Materializer, StreamLimitReachedException, javadsl }
+import akka.stream.{ Materializer, javadsl }
 import akka.stream.scaladsl.Source
 import akka.util.{ ByteString, ByteStringBuilder }
 import akka.http.impl.settings.ParserSettingsImpl
-import akka.http.impl.util.Utf8Length
-import akka.http.scaladsl.model.{ EntityStreamException, ErrorInfo }
+import akka.http.impl.engine.ws.ToStrictLimit
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
@@ -22,14 +21,6 @@ import scala.jdk.FutureConverters._
  * The ADT for WebSocket messages. A message can either be a binary or a text message.
  */
 sealed trait Message extends akka.http.javadsl.model.ws.Message
-
-object Message {
-  private[ws] def tooLarge(maxBytes: Long): EntityStreamException =
-    new EntityStreamException(new ErrorInfo(
-      "WebSocket message too large",
-      s"The WebSocket message was longer than the maximum of $maxBytes bytes for toStrict. " +
-        "The default maximum is the setting `akka.http.parsing.max-to-strict-bytes`."))
-}
 
 /**
  * Represents a WebSocket text message. A text message can either be a [[TextMessage.Strict]] in which case
@@ -67,11 +58,11 @@ sealed trait TextMessage extends akka.http.javadsl.model.ws.TextMessage with Mes
   def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[TextMessage.Strict] =
     this match {
       case TextMessage.Strict(text) =>
-        if (Utf8Length.of(text) > maxBytes) Future.failed(Message.tooLarge(maxBytes))
+        if (ToStrictLimit.exceeds(text, maxBytes)) Future.failed(ToStrictLimit.tooLarge(maxBytes))
         else Future.successful(TextMessage.Strict(text))
       case TextMessage.Streamed(textStream) => textStream
-        .limitWeighted(maxBytes)(Utf8Length.of)
-        .mapError { case _: StreamLimitReachedException => Message.tooLarge(maxBytes) }
+        .limitWeighted(maxBytes)(ToStrictLimit.textWeight(maxBytes))
+        .mapError(ToStrictLimit.mapLimitFailure(maxBytes))
         .completionTimeout(timeout)
         .runFold(new StringBuilder())((b, s) => b.append(s))
         .map(b => b.toString)(fm.executionContext)
@@ -147,11 +138,11 @@ sealed trait BinaryMessage extends akka.http.javadsl.model.ws.BinaryMessage with
   def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[BinaryMessage.Strict] =
     this match {
       case BinaryMessage.Strict(binary) =>
-        if (binary.length.toLong > maxBytes) Future.failed(Message.tooLarge(maxBytes))
+        if (binary.length.toLong > maxBytes) Future.failed(ToStrictLimit.tooLarge(maxBytes))
         else Future.successful(BinaryMessage.Strict(binary))
       case BinaryMessage.Streamed(binaryStream) => binaryStream
         .limitWeighted(maxBytes)(_.length.toLong)
-        .mapError { case _: StreamLimitReachedException => Message.tooLarge(maxBytes) }
+        .mapError(ToStrictLimit.mapLimitFailure(maxBytes))
         .completionTimeout(timeout)
         .runFold(new ByteStringBuilder())((b, e) => b.append(e))
         .map(b => b.result())(fm.executionContext)
