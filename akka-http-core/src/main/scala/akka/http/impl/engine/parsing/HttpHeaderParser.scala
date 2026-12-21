@@ -629,12 +629,12 @@ private[http] object HttpHeaderParser {
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Error =>
                   fail(s"Illegal character '${escape(c)}' in header value")
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Warn =>
-                  // ignore the illegal character and log a warning message
+                  // drop the illegal character and log a warning message
                   log.warning(s"Illegal character '${escape(c)}' in header value")
-                  sb
+                  if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Ignore =>
-                  // just ignore the illegal character
-                  sb
+                  // just drop the illegal character
+                  if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))
               }
 
             }
