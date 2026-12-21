@@ -448,6 +448,50 @@ class PathDirectivesSpec extends RoutingSpec with Inside {
     }
   }
 
+  "PathMatcher.repeat with a matcher that matches without consuming input" should {
+    import PathMatcher._
+    import akka.http.scaladsl.model.Uri.Path
+    // Runs on a separate daemon thread so a non-terminating matcher fails the test instead of hanging it.
+    def failAfter5s[T](body: => T): T = {
+      @volatile var result: Option[Either[Throwable, T]] = None
+      val t = new Thread(() => result = Some(try Right(body) catch { case e: Throwable => Left(e) }))
+      t.setDaemon(true)
+      t.start()
+      t.join(5000)
+      if (t.isAlive) fail("PathMatcher.repeat did not return within 5 seconds")
+      result.get.fold(throw _, identity)
+    }
+
+    val optionalSegment = Segment.?.tmap(t => Tuple1(t._1.getOrElse("")))
+
+    "terminate for max = Int.MaxValue with a neutral matcher" in failAfter5s {
+      PathMatchers.Neutral.repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
+    }
+
+    "terminate for max = Int.MaxValue with an optional segment" in failAfter5s {
+      optionalSegment.repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), Tuple1(List("", "")))
+    }
+
+    "terminate for max = Int.MaxValue with an optional slash-segment" in failAfter5s {
+      (Slash ~ Segment).?.tmap(t => Tuple1(t._1.getOrElse(""))).repeat(0, Int.MaxValue)
+        .apply(Path("/a/b")) shouldEqual Matched(Path(""), Tuple1(List("a", "b", "")))
+    }
+
+    "still match min repetitions before stopping" in failAfter5s {
+      optionalSegment.repeat(3, Int.MaxValue).apply(Path("/a/b")) shouldEqual
+        Matched(Path("/a/b"), Tuple1(List("", "", "")))
+    }
+
+    "match max times for a finite max" in failAfter5s {
+      optionalSegment.repeat(2, 5).apply(Path("/a/b")) shouldEqual
+        Matched(Path("/a/b"), Tuple1(List("", "", "", "", "")))
+    }
+
+    "terminate for a large finite max" in failAfter5s {
+      PathMatchers.Neutral.repeat(0, 100000).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
+    }
+  }
+
   implicit class WithIn(str: String) {
     def inThe(f: String => Unit) = convertToWordSpecStringWrapper(str) in f(str)
     def inThe(body: => Unit) = convertToWordSpecStringWrapper(str) in body
