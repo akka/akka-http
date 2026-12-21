@@ -81,7 +81,7 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val streamId = nextStreamId(r)
     val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
-      r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers)) match {
+      r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers, log)) match {
         case Some(pairs) if pairs.nonEmpty =>
           OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, pairs, None, None))
         case _ => OptionVal.None
@@ -160,11 +160,27 @@ private[http2] object HttpMessageRendering {
     lowercaseName == "content-length" || lowercaseName == "content-type" || isDroppedFromTrailer(lowercaseName, value)
 
   /** Lowercases the names and drops the fields HTTP/2 does not allow in trailers or that fail field validation. */
-  def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
+  def trailerPairs(trailers: immutable.Seq[(String, String)], log: LoggingAdapter): immutable.Seq[(String, String)] =
     trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> trimFieldValue(value) }.filter {
       case (name, value) =>
-        isValidRenderedFieldName(name) && isValidRenderedFieldValue(value) && !isEngineManagedField(name, value)
+        val reason =
+          if (!isValidRenderedFieldName(name)) "it is not a valid HTTP/2 field name"
+          else if (!isValidRenderedFieldValue(value)) "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"
+          else if (isEngineManagedField(name, value)) "it is managed by the HTTP/2 engine and must not be set explicitly"
+          else null
+        if (reason ne null) logSuppressed(log, "trailer", name, value, reason, warn = false)
+        reason eq null
     }.toVector
+
+  private val maxLoggedValueLength = 40
+
+  /** Logs name and a short value with control characters escaped, so field content cannot forge log lines or leak secrets. */
+  private def logSuppressed(log: LoggingAdapter, kind: String, name: String, value: String, reason: String, warn: Boolean): Unit = {
+    val shortValue = if (value.length > maxLoggedValueLength) value.take(maxLoggedValueLength) + "..." else value
+    val template = "Explicitly set HTTP {} '{}' with value '{}' is ignored, {}"
+    if (warn) log.warning(template, kind, RequestParsing.escaped(name), RequestParsing.escaped(shortValue), reason)
+    else log.debug(template, kind, RequestParsing.escaped(name), RequestParsing.escaped(shortValue), reason)
+  }
 
   def renderHeaders(
     headers:                 immutable.Seq[HttpHeader],
@@ -193,17 +209,20 @@ private[http2] object HttpMessageRendering {
     dateHeaderRendering:     DateHeaderRendering
   ): Unit = {
     def suppressionWarning(h: HttpHeader, msg: String): Unit =
-      log.warning("Explicitly set HTTP header '{}' is ignored, {}", h, msg)
+      logSuppressed(log, "header", h.name, h.value, msg, warn = true)
+    // invalid fields can come from a peer or proxy on every message, so only debug
+    def invalidFieldDebug(h: HttpHeader, msg: String): Unit =
+      logSuppressed(log, "header", h.name, h.value, msg, warn = false)
 
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
     // returns whether the field was added
     def addHeader(h: HttpHeader): Boolean = {
       val name = h.lowercaseName
-      if (!HttpMessageRendering.isValidRenderedFieldName(name)) { suppressionWarning(h, "it is not a valid HTTP/2 field name"); false }
+      if (!HttpMessageRendering.isValidRenderedFieldName(name)) { invalidFieldDebug(h, "it is not a valid HTTP/2 field name"); false }
       else {
         val value = HttpMessageRendering.trimFieldValue(h.value)
-        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { suppressionWarning(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"); false }
+        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { invalidFieldDebug(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"); false }
         else if (HttpMessageRendering.isEngineManagedField(name, value)) { suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly"); false }
         else {
           headerPairs += name -> value

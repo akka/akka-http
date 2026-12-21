@@ -7,7 +7,7 @@ package akka.http.impl.engine.http2
 import java.io.{ ByteArrayInputStream, ByteArrayOutputStream }
 import java.time.format.DateTimeFormatter
 import akka.http.shaded.com.twitter.hpack.{ Decoder, Encoder, HeaderListener }
-import akka.event.NoLogging
+import akka.event.{ LoggingAdapter, NoLogging }
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model.headers._
 import akka.http.scaladsl.model.{ ContentTypes, DateTime, HttpHeader, TransferEncodings }
@@ -247,10 +247,74 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
         ":status" -> "500",
         "content-length" -> "5",
         "x bad" -> "v"
-      ))
+      ), NoLogging)
       rendered.map(_._1) should contain only "x-ok"
     }
 
+    "log a dropped header value escaped and without raw CR or LF" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("x-a", "v\r\nset-cookie: admin=1")), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.debugs should have size 1
+      log.debugs.head should (include("x-a") and include("\\r\\n") and not include "\r" and not include "\n")
+    }
+
+    "log a dropped header with an invalid name escaped" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("x\r\nbad", "v")), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.debugs should have size 1
+      log.debugs.head should (not include "\r" and not include "\n")
+    }
+
+    "truncate a long dropped header value in the log" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      val secret = "s" * 200 + "\n"
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("x-a", secret)), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.debugs should have size 1
+      log.debugs.head should not include ("s" * 100)
+    }
+
+    "log an invalid attribute trailer at debug level" in {
+      val log = new RecordingLog
+      val rendered = HttpMessageRendering.trailerPairs(Seq("x-ok" -> "fine", "x-a" -> "v\r\nbad"), log)
+      rendered.map(_._1) should contain only "x-ok"
+      log.debugs should have size 1
+      log.warnings shouldBe empty
+      log.debugs.head should (include("x-a") and not include "\r" and not include "\n")
+    }
+
+    "log an invalid LastChunk trailer field at debug level" in {
+      val log = new RecordingLog
+      val rendered = HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("x-a", "v\r\nbad")), log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      rendered shouldBe empty
+      log.debugs should have size 1
+      log.warnings shouldBe empty
+    }
+
+    "keep logging an explicit Content-Length header at warning level" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(`Content-Length`(5)), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.warnings should have size 1
+      log.debugs shouldBe empty
+    }
+
+  }
+
+  private class RecordingLog extends LoggingAdapter {
+    val warnings = scala.collection.mutable.ArrayBuffer.empty[String]
+    val debugs = scala.collection.mutable.ArrayBuffer.empty[String]
+    def isErrorEnabled = true
+    def isWarningEnabled = true
+    def isInfoEnabled = true
+    def isDebugEnabled = true
+    protected def notifyError(message: String): Unit = ()
+    protected def notifyError(cause: Throwable, message: String): Unit = ()
+    protected def notifyWarning(message: String): Unit = synchronized { warnings += message }
+    protected def notifyInfo(message: String): Unit = ()
+    protected def notifyDebug(message: String): Unit = synchronized { debugs += message }
   }
 
   "Rendered values on the wire" should {
