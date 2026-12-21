@@ -504,6 +504,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
 
           conn1.sendHEADERS(2, endStream = true, Seq(RawHeader(":status", "200")))
 
+          conn1.expectGoAwayErrorCode() shouldBe Http2Protocol.ErrorCode.PROTOCOL_ERROR
           expect502WithoutCause(client.expectResponse(), "req1")
 
           sendGet("req2")
@@ -833,6 +834,17 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
       frameProbe.expectBytes(header.payloadLength)
       header.streamId
+    }
+
+    /** Error code of the next GOAWAY frame, skipping other frames */
+    def expectGoAwayErrorCode(): Http2Protocol.ErrorCode = {
+      var header = frameProbe.expectFrameHeader()
+      while (header.frameType != Http2Protocol.FrameType.GOAWAY) {
+        frameProbe.expectBytes(header.payloadLength)
+        header = frameProbe.expectFrameHeader()
+      }
+      val payload = frameProbe.expectBytes(header.payloadLength)
+      Http2Protocol.ErrorCode.byId(payload.drop(4).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
     }
 
     def expectPingRoundTrip(): Unit = {
