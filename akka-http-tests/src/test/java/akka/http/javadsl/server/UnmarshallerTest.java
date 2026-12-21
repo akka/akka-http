@@ -8,13 +8,18 @@ import akka.http.javadsl.model.*;
 import akka.http.javadsl.testkit.JUnitRouteTest;
 import akka.http.javadsl.unmarshalling.Unmarshaller;
 import akka.http.javadsl.unmarshalling.StringUnmarshallers;
+import akka.http.scaladsl.model.EntityStreamSizeException;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.Optional;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 public class UnmarshallerTest extends JUnitRouteTest {
 
@@ -77,5 +82,22 @@ public class UnmarshallerTest extends JUnitRouteTest {
 
       assertEquals("xml", resultStage.toCompletableFuture().get(3, TimeUnit.SECONDS));
     }
+  }
+
+  @Test
+  public void entityUnmarshallerWithExplicitMaxBytes() throws Exception {
+    HttpEntity.Strict entity = HttpEntities.create(ContentTypes.TEXT_PLAIN_UTF8, "0123456789");
+
+    assertEquals("0123456789",
+      Unmarshaller.entityToString(10).unmarshal(entity, system()).toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+    ExecutionException thrown = assertThrows(ExecutionException.class, () ->
+      Unmarshaller.entityToString(9).unmarshal(entity, system()).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertTrue(thrown.getCause() instanceof EntityStreamSizeException);
+
+    FormData form = Unmarshaller.entityToWwwUrlEncodedFormData(100)
+      .unmarshal(HttpEntities.create(ContentTypes.APPLICATION_X_WWW_FORM_URLENCODED, "a=1&b=2"), system())
+      .toCompletableFuture().get(3, TimeUnit.SECONDS);
+    assertEquals(Optional.of("2"), form.getFields().get("b"));
   }
 }

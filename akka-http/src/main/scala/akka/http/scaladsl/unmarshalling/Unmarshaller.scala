@@ -9,6 +9,7 @@ import akka.http.scaladsl.model._
 import akka.http.scaladsl.util.FastFuture
 import akka.http.scaladsl.util.FastFuture._
 import akka.stream.Materializer
+import akka.util.ByteString
 
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.control.{ NoStackTrace, NonFatal }
@@ -84,6 +85,50 @@ object Unmarshaller
     }
 
   // format: ON
+
+  /**
+   * Like [[byteStringUnmarshaller]], but collects at most `maxBytes` of the entity, instead of the default limit
+   * `akka.http.parsing.max-to-strict-bytes`. A size limit on the entity itself, such as `max-content-length`
+   * or one set with `withSizeLimit`, still applies as well. Fails with [[EntityStreamSizeException]] when
+   * the entity is larger than either limit.
+   */
+  def limitedByteStringUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[ByteString] =
+    PredefinedFromEntityUnmarshallers.limitedByteString(maxBytes)
+
+  /**
+   * Like [[byteArrayUnmarshaller]], but collects at most `maxBytes` of the entity.
+   * See [[limitedByteStringUnmarshaller]].
+   */
+  def limitedByteArrayUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[Array[Byte]] =
+    PredefinedFromEntityUnmarshallers.byteArrayFrom(limitedByteStringUnmarshaller(maxBytes))
+
+  /**
+   * Like [[charArrayUnmarshaller]], but collects at most `maxBytes` of the entity.
+   * See [[limitedByteStringUnmarshaller]].
+   */
+  def limitedCharArrayUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[Array[Char]] =
+    PredefinedFromEntityUnmarshallers.charArrayFrom(limitedByteStringUnmarshaller(maxBytes))
+
+  /**
+   * Like [[stringUnmarshaller]], but collects at most `maxBytes` of the entity.
+   * See [[limitedByteStringUnmarshaller]].
+   */
+  def limitedStringUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[String] =
+    PredefinedFromEntityUnmarshallers.stringFrom(limitedByteStringUnmarshaller(maxBytes))
+
+  /**
+   * Like [[defaultUrlEncodedFormDataUnmarshaller]], but collects at most `maxBytes` of the entity.
+   * See [[limitedByteStringUnmarshaller]].
+   */
+  def limitedUrlEncodedFormDataUnmarshaller(maxBytes: Long): FromEntityUnmarshaller[FormData] =
+    limitedUrlEncodedFormDataUnmarshaller(maxBytes, MediaTypes.`application/x-www-form-urlencoded`)
+
+  /**
+   * Like [[limitedUrlEncodedFormDataUnmarshaller(maxBytes:Long)*]], for the given content type ranges, as with
+   * [[PredefinedFromEntityUnmarshallers.urlEncodedFormDataUnmarshaller]].
+   */
+  def limitedUrlEncodedFormDataUnmarshaller(maxBytes: Long, ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
+    PredefinedFromEntityUnmarshallers.formDataFrom(limitedStringUnmarshaller(maxBytes), ranges)
 
   implicit def identityUnmarshaller[T]: Unmarshaller[T, T] = Unmarshaller(_ => FastFuture.successful)
 

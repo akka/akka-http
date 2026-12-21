@@ -131,6 +131,7 @@ class MiscDirectivesSpec extends RoutingSpec {
           "exceeded size limit (64 bytes)! " +
           "This may have been a parser limit (set via `akka.http.[server|client].parsing.max-content-length`), " +
           "a decoder limit (set via `akka.http.routing.decode-max-size`), " +
+          "the default limit of unmarshallers that collect the entity (set via `akka.http.parsing.max-to-strict-bytes`), " +
           "or a custom limit set with `withSizeLimit`."
       }
     }

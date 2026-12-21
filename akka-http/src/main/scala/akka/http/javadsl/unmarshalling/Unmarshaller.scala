@@ -59,6 +59,21 @@ object Unmarshaller extends akka.http.javadsl.unmarshalling.Unmarshallers {
 
   def entityToWwwUrlEncodedFormData: Unmarshaller[HttpEntity, FormData] = unmarshalling.Unmarshaller.defaultUrlEncodedFormDataUnmarshaller.map(scalaFormData => new FormData(JavaQuery(scalaFormData.fields)))
 
+  /**
+   * Like `entityToByteString()`, but collects at most `maxBytes` of the entity, instead of the default limit
+   * `akka.http.parsing.max-to-strict-bytes`. A size limit on the entity itself, such as `max-content-length`
+   * or one set with `withSizeLimit`, still applies as well.
+   */
+  def entityToByteString(maxBytes: Long): Unmarshaller[HttpEntity, ByteString] = unmarshalling.Unmarshaller.limitedByteStringUnmarshaller(maxBytes)
+  /** Like `entityToByteArray()`, but collects at most `maxBytes` of the entity. See `entityToByteString(long)`. */
+  def entityToByteArray(maxBytes: Long): Unmarshaller[HttpEntity, Array[Byte]] = unmarshalling.Unmarshaller.limitedByteArrayUnmarshaller(maxBytes)
+  /** Like `entityToCharArray()`, but collects at most `maxBytes` of the entity. See `entityToByteString(long)`. */
+  def entityToCharArray(maxBytes: Long): Unmarshaller[HttpEntity, Array[Char]] = unmarshalling.Unmarshaller.limitedCharArrayUnmarshaller(maxBytes)
+  /** Like `entityToString()`, but collects at most `maxBytes` of the entity. See `entityToByteString(long)`. */
+  def entityToString(maxBytes: Long): Unmarshaller[HttpEntity, String]         = unmarshalling.Unmarshaller.limitedStringUnmarshaller(maxBytes)
+  /** Like `entityToWwwUrlEncodedFormData()`, but collects at most `maxBytes` of the entity. See `entityToByteString(long)`. */
+  def entityToWwwUrlEncodedFormData(maxBytes: Long): Unmarshaller[HttpEntity, FormData] = unmarshalling.Unmarshaller.limitedUrlEncodedFormDataUnmarshaller(maxBytes).map(scalaFormData => new FormData(JavaQuery(scalaFormData.fields)))
+
   def entityToMultipartByteRangesUnmarshaller: Unmarshaller[HttpEntity, Multipart.ByteRanges] = downcast(unmarshalling.MultipartUnmarshallers.defaultMultipartByteRangesUnmarshaller, classOf[Multipart.ByteRanges])
   def entityToMultipartFormData: Unmarshaller[HttpEntity, Multipart.FormData]                 = downcast(unmarshalling.MultipartUnmarshallers.multipartFormDataUnmarshaller, classOf[Multipart.FormData])
   // format: ON
