@@ -341,6 +341,10 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendHEADERS(1001, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "x-unsolicited" -> "yes")))
 
         network.expect[GoAwayFrame]().errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+
+        // no response is delivered, the request in flight on stream 1 fails with the connection
+        user.responseIn.request(1)
+        user.responseIn.expectError()
       }
 
       "GOAWAY with PROTOCOL_ERROR when the server sends HEADERS on an even (server-initiated) stream" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -350,6 +354,10 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendHEADERS(2, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> "200", "x-unsolicited" -> "even")))
 
         network.expect[GoAwayFrame]().errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+
+        // no response is delivered, the request in flight on stream 1 fails with the connection
+        user.responseIn.request(1)
+        user.responseIn.expectError()
       }
 
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {

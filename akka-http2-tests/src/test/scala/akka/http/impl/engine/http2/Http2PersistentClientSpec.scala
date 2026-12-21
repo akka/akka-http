@@ -22,7 +22,8 @@ import akka.stream.{ Attributes, KillSwitches, StreamTcpException, UniqueKillSwi
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.testkit.scaladsl.StreamTestKit
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
-import akka.testkit.TestProbe
+import akka.testkit.{ EventFilter, TestProbe }
+import akka.http.impl.engine.http2.client.PersistentConnection
 import akka.util.ByteString
 import org.scalatest.concurrent.ScalaFutures
 
@@ -384,6 +385,42 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    "when the connection emits a response that matches no pending request" should {
+      "discard its entity, log a warning and keep delivering responses" in {
+        val connectionRequests = TestProbe()
+        val connectionResponses = TestPublisher.probe[HttpResponse]()
+        val connectionFlow = Flow.fromSinkAndSourceMat(
+          Sink.foreach[HttpRequest](connectionRequests.ref ! _),
+          Source.fromPublisher(connectionResponses))((_, _) =>
+            Future.successful(Http.OutgoingConnection(
+              InetSocketAddress.createUnresolved("localhost", 0),
+              InetSocketAddress.createUnresolved("localhost", 0))))
+        val requestsOut = TestPublisher.probe[HttpRequest]()
+        val responsesIn = TestSubscriber.probe[HttpResponse]()
+        Source.fromPublisher(requestsOut)
+          .via(PersistentConnection.managedConnection(connectionFlow, ClientConnectionSettings(system).http2Settings))
+          .runWith(Sink.fromSubscriber(responsesIn))
+
+        requestsOut.sendNext(HttpRequest())
+        responsesIn.request(1)
+        val request = connectionRequests.expectMsgType[HttpRequest]
+
+        val unmatchedEntity = TestPublisher.probe[ByteString]()
+        EventFilter.warning(start = "Dropping HTTP/2 response", occurrences = 1).intercept {
+          connectionResponses.sendNext(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(unmatchedEntity))))
+        }
+        unmatchedEntity.expectRequest()
+        unmatchedEntity.sendComplete()
+
+        responsesIn.expectNoMessage(100.millis)
+        connectionResponses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(request.attributes))
+        responsesIn.expectNext().status shouldBe StatusCodes.Accepted
+
+        requestsOut.sendComplete()
+        connectionResponses.sendComplete()
+      }
+    }
+
     "when the server resets a stream before the response headers" should {
       class RawSetup extends TestSetup(tls) {
         val connectionProbe = TestProbe()
@@ -454,6 +491,29 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           conn2.sendHEADERS(streamId3, endStream = true, Seq(RawHeader(":status", "200")))
           client.expectResponse().status shouldBe StatusCodes.OK
           streamId2 should not be streamId1
+        }
+      }
+
+      "answer the request in flight with a 502 and use a new connection when the server sends HEADERS on a stream the client never opened" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(2, endStream = true, Seq(RawHeader(":status", "200")))
+
+          expect502WithoutCause(client.expectResponse(), "req1")
+
+          sendGet("req2")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId2 = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.OK
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
         }
       }
 
