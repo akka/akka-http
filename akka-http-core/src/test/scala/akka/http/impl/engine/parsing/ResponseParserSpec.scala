@@ -653,6 +653,22 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
       }
 
+      "a bare CR in the reason phrase" in new Test {
+        for (reason <- Seq("Foo\rBar", "\rFoo", "Foo\r") if newLine == "\r\n" || !reason.endsWith("\r"); split <- Seq(false, true))
+          withClue(s"reason ${reason.map(_.toInt)} split=$split: ") {
+            firstOutput(s"HTTP/1.1 299 $reason${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(_, ErrorInfo(summary, _)) if summary.contains("reason phrase") =>
+            }
+          }
+      }
+
+      "a reason phrase ended by CRLF or LF" in new Test {
+        for (nl <- Seq("\r\n", "\n"); split <- Seq(false, true))
+          firstOutput(s"HTTP/1.1 299 Foo Bar${nl}Content-Length: 0${nl}${nl}", split) should matchPattern {
+            case ResponseStart(status, _, _, _, _, _) if status.reason == "Foo Bar" =>
+          }
+      }
+
       "a DEL character in a header value" in new Test {
         Seq("HTTP/1.1 200 OK\r\nX-Fancy: foo\u007Fbar\r\nContent-Length: 0\r\n\r\n") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode, ErrorInfo("Illegal character '\\u007f' in header value"))))
