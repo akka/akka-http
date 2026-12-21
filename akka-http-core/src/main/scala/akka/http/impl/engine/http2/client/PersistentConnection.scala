@@ -11,7 +11,7 @@ import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
 import akka.http.impl.engine.http2.Http2StreamHandling.RequestStreamResetException
 import akka.http.scaladsl.settings.Http2ClientSettings
-import akka.stream.scaladsl.{ Flow, Keep, Source }
+import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.stage.TimerGraphStageLogic
 import akka.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler, StageLogging }
 import akka.stream.{ Attributes, FlowShape, Inlet, Outlet, StreamTcpException }
@@ -250,12 +250,18 @@ private[http2] object PersistentConnection {
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = {
             val response = responseIn.grab()
-            val tag = response.attribute(associationTagKey).get
-            require(ongoingRequests.contains(tag))
-            ongoingRequests -= tag
-            if (requestTimeout > Duration.Zero) cancelTimer(RequestTimedOut(tag))
-            push(responseOut, response.removeAttribute(associationTagKey))
-            if (recycling && ongoingRequests.isEmpty) recycleNow()
+            response.attribute(associationTagKey) match {
+              case Some(tag) if ongoingRequests.contains(tag) =>
+                ongoingRequests -= tag
+                if (requestTimeout > Duration.Zero) cancelTimer(RequestTimedOut(tag))
+                push(responseOut, response.removeAttribute(associationTagKey))
+                if (recycling && ongoingRequests.isEmpty) recycleNow()
+              case _ =>
+                // Drop the response and cancel its entity, which resets the stream and frees its slot.
+                log.warning("Dropping HTTP/2 response that cannot be correlated to a pending request")
+                response.entity.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer)
+                responseIn.pull()
+            }
           }
 
           override def onUpstreamFinish(): Unit = {

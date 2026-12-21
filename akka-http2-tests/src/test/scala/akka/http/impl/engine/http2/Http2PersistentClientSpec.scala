@@ -457,6 +457,30 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "answer the request in flight with a 502 and use a new connection when the server sends HEADERS on a stream the client never opened" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(2, endStream = true, Seq(RawHeader(":status", "200")))
+
+          conn1.expectGoAwayErrorCode() shouldBe Http2Protocol.ErrorCode.PROTOCOL_ERROR
+          expect502WithoutCause(client.expectResponse(), "req1")
+
+          sendGet("req2")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId2 = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.OK
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
+        }
+      }
+
       "answer only the request above the GOAWAY last stream id with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
@@ -773,6 +797,17 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
       frameProbe.expectBytes(header.payloadLength)
       header.streamId
+    }
+
+    /** Error code of the next GOAWAY frame, skipping other frames */
+    def expectGoAwayErrorCode(): Http2Protocol.ErrorCode = {
+      var header = frameProbe.expectFrameHeader()
+      while (header.frameType != Http2Protocol.FrameType.GOAWAY) {
+        frameProbe.expectBytes(header.payloadLength)
+        header = frameProbe.expectFrameHeader()
+      }
+      val payload = frameProbe.expectBytes(header.payloadLength)
+      Http2Protocol.ErrorCode.byId(payload.drop(4).iterator.getInt(java.nio.ByteOrder.BIG_ENDIAN))
     }
 
     def expectPingRoundTrip(): Unit = {
