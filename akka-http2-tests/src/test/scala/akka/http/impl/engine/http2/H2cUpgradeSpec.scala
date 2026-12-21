@@ -115,6 +115,6 @@ HTTP2-Settings: $settings
         (value >> 8).toByte,
         value.toByte)
     }
-    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String
+    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String.replace('+', '-').replace('/', '_')
   }
 }
