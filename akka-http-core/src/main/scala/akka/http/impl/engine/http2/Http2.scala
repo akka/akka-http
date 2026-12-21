@@ -8,6 +8,7 @@ import akka.actor.{ ActorSystem, ClassicActorSystemProvider, ExtendedActorSystem
 import akka.annotation.InternalApi
 import akka.event.LoggingAdapter
 import akka.http.impl.engine.HttpConnectionIdleTimeoutBidi
+import akka.http.impl.engine.http2.FrameEvent.Setting
 import akka.http.impl.engine.server.{ GracefulTerminatorStage, MasterServerTerminator, ServerTerminator, UpgradeToOtherProtocolResponseHeader }
 import akka.http.impl.util.LogByteStringTools
 import akka.http.scaladsl.Http.OutgoingConnection
@@ -32,7 +33,7 @@ import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
-import scala.util.{ Failure, Success }
+import scala.util.{ Failure, Success, Try }
 
 /**
  * INTERNAL API
@@ -155,6 +156,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
     }
   }
 
+  private def validUpgradeSetting(setting: Setting): Boolean =
+    Try(Http2Compliance.validateRemoteSetting(setting, receiverIsClient = false)).isSuccess
+
   private def handleUpgradeRequests(
     handler:  HttpRequest => Future[HttpResponse],
     settings: ServerSettings,
@@ -173,7 +177,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
         upgradeSettings match {
           // Must be exactly one
-          case immutable.Seq(Success(settingsFromHeader)) =>
+          case immutable.Seq(Success(settingsFromHeader)) if settingsFromHeader.forall(validUpgradeSetting) =>
             // inject the actual upgrade request with a stream identifier of 1
             // https://http2.github.io/http2-spec/#rfc.section.3.2
             val injectedRequest = Source.single(req.addAttribute(Http2.streamId, 1))
@@ -196,6 +200,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                 )
               )
             )
+          case immutable.Seq(Success(_)) =>
+            log.warning("Invalid value in http2-settings header in upgrade, continuing with HTTP/1.1")
+            handler(req)
           case immutable.Seq(Failure(e)) =>
             log.warning("Failed to parse http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
             handler(req)
