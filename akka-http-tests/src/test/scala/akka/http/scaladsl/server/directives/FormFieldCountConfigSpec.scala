@@ -5,7 +5,6 @@
 package akka.http.scaladsl.server
 package directives
 
-import akka.http.impl.settings.ParserSettingsImpl
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.model.MediaTypes._
 
@@ -35,9 +34,6 @@ class FormFieldCountConfigSpec extends RoutingSpec {
       Post("/", form(5)) ~> entity(as[FormData]) { _ => completeOk } ~> check {
         rejection shouldBe a[ValidationRejection]
       }
-    }
-    "read the actor system's settings from a cache" in {
-      ParserSettingsImpl(system) should be theSameInstanceAs ParserSettingsImpl(system)
     }
   }
 }

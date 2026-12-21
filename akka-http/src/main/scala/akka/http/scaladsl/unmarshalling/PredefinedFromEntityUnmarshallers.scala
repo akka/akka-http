@@ -39,7 +39,8 @@ trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
 
   /**
    * Unmarshals `application/x-www-form-urlencoded` entities and rejects those with more fields
-   * than `parserSettings.maxFormFieldCount`.
+   * than `parserSettings.maxFormFieldCount`. Only that setting comes from `parserSettings`. Collecting
+   * the entity still uses `max-to-strict-bytes` from `akka.http.parsing`.
    */
   def urlEncodedFormDataUnmarshaller(parserSettings: ParserSettings, ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
     PredefinedFromEntityUnmarshallers.formDataFrom(stringUnmarshaller, ranges, parserSettings)
