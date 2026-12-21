@@ -190,6 +190,56 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       out.exists(_._1 == "content-type") shouldBe false
     }
 
+    "render exactly one date and server field when custom headers of those names are set" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(
+        Seq(new NamedCustomHeader("date", "custom"), new NamedCustomHeader("server", "custom")),
+        builder,
+        Some("server" -> "engine"))
+      val out = builder.result()
+      out.filter(_._1 == "date") should have size 1
+      out.filter(_._1 == "date").head._2 should not be "custom"
+      out.filter(_._1 == "server") shouldEqual Seq("server" -> "engine")
+    }
+
+    "render exactly one user-agent field when a custom header of that name is set" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(new NamedCustomHeader("user-agent", "custom")), builder, Some("user-agent" -> "engine"))
+      builder.result().filter(_._1 == "user-agent") shouldEqual Seq("user-agent" -> "engine")
+    }
+
+    "drop custom te, connection and transfer-encoding headers" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(
+        Seq(
+          new NamedCustomHeader("te", "gzip"),
+          new NamedCustomHeader("connection", "close"),
+          new NamedCustomHeader("transfer-encoding", "chunked")),
+        builder)
+      builder.result().map(_._1) shouldEqual Seq("date")
+    }
+
+    "keep a custom te: trailers header" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(new NamedCustomHeader("te", "trailers")), builder)
+      builder.result() should contain("te" -> "trailers")
+    }
+
+    "drop te, connection and transfer-encoding from trailers" in {
+      HttpMessageRendering.trailerPairs(Seq(
+        "te" -> "gzip", "Connection" -> "close", "Transfer-Encoding" -> "chunked", "x-ok" -> "fine")).map(_._1) shouldEqual Seq("x-ok")
+    }
+
+    "still add the engine server and date fields when the model headers are dropped as invalid" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(Server(ProductVersion("bad\rvalue"))), builder, Some("server" -> "engine"))
+      builder.result().filter(_._1 == "server") shouldEqual Seq("server" -> "engine")
+
+      val clientBuilder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(`User-Agent`(ProductVersion("bad\rvalue"))), clientBuilder, Some("user-agent" -> "engine"))
+      clientBuilder.result().filter(_._1 == "user-agent") shouldEqual Seq("user-agent" -> "engine")
+    }
+
     "drop injected and reserved fields from trailers" in {
       val rendered = HttpMessageRendering.trailerPairs(Seq(
         "x-ok" -> "fine",
