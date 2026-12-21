@@ -400,6 +400,28 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       }
     }
 
+    "ignore the key id of an unsigned token if using dev mode" in {
+      val twoSecrets = configTemplate(s"""{
+             key-id: key-a
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           },
+           {
+             key-id: key-b
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString("other".getBytes)}"
+           }""")
+      val config = ConfigFactory.parseString("akka.http.jwt.dev = on")
+        .withFallback(ConfigFactory.parseString(twoSecrets))
+        .withFallback(ConfigFactory.load())
+      val route = jwt(settings = JwtSettings.apply(config)) { _ => complete("ok") }
+      val header = Base64.getUrlEncoder.withoutPadding.encodeToString("""{"alg":"none","kid":"nope"}""".getBytes)
+      val claims = Base64.getUrlEncoder.withoutPadding.encodeToString(JsObject(basicClaims).compactPrint.getBytes)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(s"$header.$claims."))) ~> route ~> check {
+        responseAs[String] shouldBe "ok"
+      }
+    }
+
     "ignore signature if using dev mode" in {
       val devModeSettings = "akka.http.jwt.dev = on"
       val config = ConfigFactory.parseString(devModeSettings).withFallback(ConfigFactory.load())

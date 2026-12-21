@@ -142,6 +142,7 @@ private[jwt] object JwtSupport {
               // We have a single validating secret, just use that and hope for the best.
               validateToken(token, single)
             case _ =>
+              def isHmac(secret: JwtSecret) = secret.secret.isInstanceOf[JwtSymmetricAlgorithmSecret]
               // Filter out the secrets that can't be used for this tokens algorithm
               val validForAlgorithm = header.algorithm match {
                 case Some(alg) =>
@@ -154,8 +155,12 @@ private[jwt] object JwtSupport {
                 case Nil =>
                   Left(JwtValidationException("Failed to verify JWT token due to unsupported algorithm"))
                 case single :: Nil =>
-                  // Now we have a single secret, use that and hope for the best.
-                  validateToken(token, single)
+                  // Among several HMAC secrets, a key id must name the selected one.
+                  header.keyId match {
+                    case Some(keyId) if keyId != single.keyId && isHmac(single) && issuerBasedValidators.count(isHmac) > 1 =>
+                      Left(JwtValidationException("Failed to verify JWT token due to unknown key id"))
+                    case _ => validateToken(token, single)
+                  }
                 case _ =>
                   // Let's match by keyid
                   header.keyId match {
