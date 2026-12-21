@@ -207,6 +207,16 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       the[ParsingException] thrownBy parseLine("Fancy: foo\rbar\r\nx") should have message "Illegal character '\\r' in header value"
     }
 
+    "reject a bare CR at the start of a header line" in new TestSetup() {
+      the[ParsingException] thrownBy parseLine("\rContent-Length: 34\r\nx") should have message "Illegal character '\\r' in header name"
+    }
+
+    "leave the cache unchanged when rejecting a bare CR at the start of a header line" in new TestSetup() {
+      val sizes = parser.formatSizes
+      the[ParsingException] thrownBy parseLine("\rcontent-length: 34\r\nx")
+      parser.formatSizes shouldEqual sizes
+    }
+
     "keep a UTF-8 lead byte without enough continuation bytes as one character and end the line at the terminator" in new TestSetup() {
       def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
       for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b")) {

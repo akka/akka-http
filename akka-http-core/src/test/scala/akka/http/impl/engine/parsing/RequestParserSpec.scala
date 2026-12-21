@@ -1240,6 +1240,21 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         }
       }
 
+      "a bare CR at the start of a header line (rejected, not folded into the header name)" in new Test {
+        "POST /hdr HTTP/1.1\r\nHost: x\r\n\rContent-Length: 34\r\n\r\n" should parseToError(
+          BadRequest, ErrorInfo("Illegal character '\\r' in header name"))
+      }
+
+      "a bare CR at the start of a header line after a line ended by a bare LF" in new Test {
+        Seq("POST /hdr HTTP/1.1\nHost: x\n\rContent-Length: 34\n\n") should generalRawMultiParseTo(
+          Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
+      }
+
+      "a bare CR at the start of a header line when the read ends right after the CR" in new Test {
+        Seq("POST /hdr HTTP/1.1\r\nHost: x\r\n\r", "Content-Length: 34\r\n\r\n") should generalRawMultiParseTo(
+          Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
+      }
+
       "a chunked request with a content length" in new Test {
         """PATCH /data HTTP/1.1
           |Transfer-Encoding: chunked
