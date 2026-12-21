@@ -108,6 +108,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings, p
       @tailrec def scanNewLineIdx(idx: Int): Int =
         if (idx - startIdx <= maxResponseReasonLength)
           if (isNewLine(idx)) idx
+          else if (byteChar(input, idx) == '\r') throw new ParsingException("Illegal character '\\r' in response reason phrase")
           else scanNewLineIdx(idx + 1)
         else throw new ParsingException("Response reason phrase exceeds the configured limit of " +
           maxResponseReasonLength + " characters")

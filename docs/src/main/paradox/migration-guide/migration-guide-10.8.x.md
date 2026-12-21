@@ -176,6 +176,7 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * A CR or LF in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps these characters in the name.
 * A chunk size line longer than `akka.http.parsing.max-chunk-ext-length` (256 characters by default, but at least 16), including leading zeros and whitespace after the size. The limit applies to the size and whitespace before any extension. The extension has its own limit of the same length.
 * A bare CR or a tab instead of the space between the request target and the HTTP version in a request line, and a bare CR or a tab inside the request target. A bare LF is still accepted as line end in the start line.
+* A bare CR in the reason phrase of a response status line.
 
 In the `warn` and `ignore` modes of `illegal-response-header-value-processing-mode`, an illegal character in a header value is now always removed from the value. Before, the parser removed it only when the value also contained a tab, a folded line or a multi-byte UTF-8 character.
 
