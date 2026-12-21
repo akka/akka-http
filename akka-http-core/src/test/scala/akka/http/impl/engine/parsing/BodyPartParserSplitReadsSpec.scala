@@ -78,5 +78,9 @@ class BodyPartParserSplitReadsSpec extends AkkaSpecWithMaterializer {
       checkSplitIndependent("a", "JI\r\n--a\r\n--a--", "[part ]")
       render("a", reads("JI\r\n--a\r\n--a--", Seq(1, 2, 9, 2))) shouldEqual "[part ]"
     }
+    "parse many consecutive empty parts in one read without overflowing the stack" in {
+      val input = "--b\n" * 50000 + "--b--"
+      render("b", Seq(ByteString(input))) shouldEqual "[part ]" * 50000
+    }
   }
 }

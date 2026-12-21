@@ -188,10 +188,7 @@ private[http] final class BodyPartParser(
 
           case BoundaryHeader =>
             emit(BodyPartStart(headers.toList, _ => HttpEntity.empty(contentType)))
-            val ix = lineStart + eolConfiguration.boundaryLength
-            if (eolConfiguration.isEndOfLine(input, ix)) parseHeaderLines(input, ix + eolConfiguration.eolLength, headers, headerCount, None)
-            else if (doubleDash(input, ix)) setShouldTerminate()
-            else fail("Illegal multipart boundary in message content")
+            afterBoundary(headers, headerCount)(input, lineStart + eolConfiguration.boundaryLength)
 
           case EmptyHeader                      => parseEntity(headers.toList, contentType)(input, lineEnd)
 
@@ -206,6 +203,24 @@ private[http] final class BodyPartParser(
 
           case h =>
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, cth)
+        }
+      }
+
+      // The part is already emitted: running out of data here waits for more without emitting again.
+      def afterBoundary(headers: ListBuffer[HttpHeader], headerCount: Int)(input: ByteString, ix: Int): StateResult = {
+        val next =
+          try {
+            if (eolConfiguration.isEndOfLine(input, ix)) 1
+            else if (doubleDash(input, ix)) 2
+            else 0
+          } catch {
+            case NotEnoughDataException => -1
+          }
+        next match {
+          case -1 => continue(input, ix)(afterBoundary(headers, headerCount))
+          case 1  => trampoline(parseHeaderLines(input, ix + eolConfiguration.eolLength, headers, headerCount, None))
+          case 2  => setShouldTerminate()
+          case _  => fail("Illegal multipart boundary in message content")
         }
       }
 
