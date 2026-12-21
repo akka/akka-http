@@ -177,33 +177,35 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
         upgradeSettings match {
           // Must be exactly one
-          case immutable.Seq(Success(settingsFromHeader)) if settingsFromHeader.forall(upgradeSettingError(_).isEmpty) =>
-            // inject the actual upgrade request with a stream identifier of 1
-            // https://http2.github.io/http2-spec/#rfc.section.3.2
-            val injectedRequest = Source.single(req.addAttribute(Http2.streamId, 1))
-
-            val serverLayer: Flow[ByteString, ByteString, Future[Done]] = Flow.fromGraph(
-              Flow[HttpRequest]
-                .watchTermination()(Keep.right)
-                .prepend(injectedRequest)
-                .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handler)(handlerExecutionContext(settings)))
-                // the settings from the header are injected into the blueprint as initial demuxer settings
-                .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry, Http().dateHeaderRendering))(Keep.left))
-
-            Future.successful(
-              HttpResponse(
-                StatusCodes.SwitchingProtocols,
-                immutable.Seq[HttpHeader](
-                  ConnectionUpgradeHeader,
-                  UpgradeHeader,
-                  UpgradeToOtherProtocolResponseHeader(serverLayer)
-                )
-              )
-            )
           case immutable.Seq(Success(settingsFromHeader)) =>
-            val error = settingsFromHeader.iterator.flatMap(upgradeSettingError).next()
-            log.warning("Invalid value in http2-settings header in upgrade [{}], continuing with HTTP/1.1", error)
-            handler(req)
+            settingsFromHeader.iterator.flatMap(upgradeSettingError).nextOption() match {
+              case None =>
+                // inject the actual upgrade request with a stream identifier of 1
+                // https://http2.github.io/http2-spec/#rfc.section.3.2
+                val injectedRequest = Source.single(req.addAttribute(Http2.streamId, 1))
+
+                val serverLayer: Flow[ByteString, ByteString, Future[Done]] = Flow.fromGraph(
+                  Flow[HttpRequest]
+                    .watchTermination()(Keep.right)
+                    .prepend(injectedRequest)
+                    .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handler)(handlerExecutionContext(settings)))
+                    // the settings from the header are injected into the blueprint as initial demuxer settings
+                    .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry, Http().dateHeaderRendering))(Keep.left))
+
+                Future.successful(
+                  HttpResponse(
+                    StatusCodes.SwitchingProtocols,
+                    immutable.Seq[HttpHeader](
+                      ConnectionUpgradeHeader,
+                      UpgradeHeader,
+                      UpgradeToOtherProtocolResponseHeader(serverLayer)
+                    )
+                  )
+                )
+              case Some(error) =>
+                log.warning("Invalid value in http2-settings header in upgrade [{}], continuing with HTTP/1.1", error)
+                handler(req)
+            }
           case immutable.Seq(Failure(e)) =>
             log.warning("Failed to parse http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
             handler(req)
