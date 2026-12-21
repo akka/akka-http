@@ -229,6 +229,21 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
               Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "body")))
         }
       }
+      "an LF close delimiter in the preamble, in reads split before the line ending is known" in {
+        Seq("J+mB3?(Eb\n--a--\n--a\n--a zGCC" -> 2, "mfr?5Z\n--a--\n\r--a\n. wOE,sTfj" -> 4).foreach {
+          case (content, readSize) =>
+            val chunks = content.grouped(readSize).map(ByteString(_)).toVector
+            Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "a", content.length.toLong, Source(chunks)))
+              .to[Multipart.General] should haveParts()
+        }
+      }
+      "an empty first part followed by a delimiter split across reads" in {
+        val content = "--b\n--b--\nF"
+        val chunks = content.grouped(2).map(ByteString(_)).toVector
+        val entity = HttpEntity.Default(`multipart/mixed` withBoundary "b", content.length.toLong, Source(chunks))
+        val parts = Await.result(Unmarshal(entity).to[Multipart.General].flatMap(_.parts.runWith(Sink.seq)), 3.seconds.dilated)
+        parts.size shouldEqual 1
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed` withBoundary "simple boundary",
