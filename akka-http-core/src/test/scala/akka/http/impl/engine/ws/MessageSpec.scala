@@ -1100,6 +1100,32 @@ class MessageSpec extends AkkaSpecWithMaterializer(
         }
       }
 
+      "pass through a limit failure of the user's own stream" in {
+        val text = TextMessage.Streamed(Source(List("abc", "def", "ghi")).limit(2)).toStrict(1.second, maxBytes = 1000).failed
+        val binary = BinaryMessage.Streamed(Source(List(ByteString("abc"), ByteString("def"), ByteString("ghi"))).limit(2)).toStrict(1.second, maxBytes = 1000).failed
+        Seq(text, binary).foreach { f =>
+          val failure = Await.result(f, 1.second)
+          failure shouldBe a[akka.stream.StreamLimitReachedException]
+          failure.asInstanceOf[akka.stream.StreamLimitReachedException].n should be(2)
+        }
+      }
+      "not scan or fail text of any size when the limit is infinite" in {
+        val text = TextMessage.Streamed(Source.single("\u20ac" * 1000)).toStrict(1.second, maxBytes = Long.MaxValue)
+        Await.result(text, 1.second).text should have length 1000
+        Await.result(TextMessage.Strict("\u20ac" * 1000).toStrict(1.second, maxBytes = Long.MaxValue), 1.second).text should have length 1000
+      }
+      "decide strict and streamed text exactly at the length based bounds" in {
+        val text = "\u20ac" * 10 // 10 chars, 30 bytes
+        Seq(29L -> false, 30L -> true, 31L -> true, 9L -> false, 10L -> false).foreach {
+          case (max, ok) =>
+            Await.ready(TextMessage.Strict(text).toStrict(1.second, max), 1.second).value.get.isSuccess should be(ok)
+            Await.ready(TextMessage.Streamed(Source.single(text)).toStrict(1.second, max), 1.second).value.get.isSuccess should be(ok)
+        }
+        val ascii = "a" * 10 // length equals the bound, 3 * length does not fit
+        Await.result(TextMessage.Strict(ascii).toStrict(1.second, 10), 1.second).text should be(ascii)
+        Await.result(TextMessage.Strict(ascii).toStrict(1.second, 9).failed, 1.second) shouldBe an[EntityStreamException]
+      }
+
       // 8 MiB, the default of max-to-strict-bytes
       val eightMiB = 8L * 1024 * 1024
       def parts(char: String, count: Int, rest: String): List[String] =
