@@ -24,7 +24,8 @@ import akka.http.impl.util.{ AkkaSpecWithMaterializer, LogByteStringTools }
 import akka.http.scaladsl.settings.WebSocketSettings
 import akka.testkit._
 import akka.stream.OverflowStrategy
-import akka.stream.StreamLimitReachedException
+import akka.http.scaladsl.model.EntityStreamException
+import akka.http.javadsl.model.{ ws => javadsl }
 import org.scalatest.concurrent.Eventually
 
 import scala.concurrent.Await
@@ -1053,7 +1054,7 @@ class MessageSpec extends AkkaSpecWithMaterializer(
             .Streamed(Source(pre :: msg :: post :: Nil))
             .toStrict(1.second, maxBytes = 4).failed, 1.second
         )
-        failure shouldBe a[StreamLimitReachedException]
+        failure shouldBe an[EntityStreamException]
       }
       "convert streamed text to strict text when within the maximum size" in {
         Await.result(
@@ -1068,7 +1069,7 @@ class MessageSpec extends AkkaSpecWithMaterializer(
             .Streamed(Source(ByteString(pre.getBytes("UTF-8")) :: ByteString(msg.getBytes("UTF-8")) :: ByteString(post.getBytes("UTF-8")) :: Nil))
             .toStrict(1.second, maxBytes = 4).failed, 1.second
         )
-        failure shouldBe a[StreamLimitReachedException]
+        failure shouldBe an[EntityStreamException]
       }
       "convert streamed binary to strict binary when within the maximum size" in {
         Await.result(
@@ -1082,21 +1083,102 @@ class MessageSpec extends AkkaSpecWithMaterializer(
           BinaryMessage.Strict(ByteString(msg.getBytes("UTF-8")))
             .toStrict(1.second, maxBytes = 1).failed, 1.second
         )
-        failure shouldBe a[StreamLimitReachedException]
+        failure shouldBe an[EntityStreamException]
       }
-      "use akka.http.parsing.max-to-strict-bytes as the default limit for toStrict without an explicit maxBytes" in {
-        val smallSystem = ActorSystem(
-          "MessageSpecSmallStrict",
-          ConfigFactory.parseString("akka.http.parsing.max-to-strict-bytes = 4")
-            .withFallback(system.settings.config))
-        try {
-          val mat: Materializer = Materializer(smallSystem)
-          val failure = Await.result(
-            TextMessage.Streamed(Source(pre :: msg :: post :: Nil)).toStrict(1.second)(mat).failed, 1.second)
-          failure shouldBe a[StreamLimitReachedException]
-          Await.result(
-            TextMessage.Streamed(Source.single("ab")).toStrict(1.second)(mat), 1.second) should be(TextMessage.Strict("ab"))
-        } finally Await.result(smallSystem.terminate(), 5.seconds)
+      "fail to convert an oversized strict text to strict text" in {
+        val failure = Await.result(TextMessage.Strict("abcdef").toStrict(1.second, maxBytes = 5).failed, 1.second)
+        failure shouldBe an[EntityStreamException]
+        Await.result(TextMessage.Strict("abcde").toStrict(1.second, maxBytes = 5), 1.second) should be(TextMessage.Strict("abcde"))
+      }
+      "name WebSocket and the setting in the failure when a message is too large" in {
+        val textFailure = Await.result(TextMessage.Streamed(Source.single("abcdef")).toStrict(1.second, maxBytes = 5).failed, 1.second)
+        val binaryFailure = Await.result(BinaryMessage.Streamed(Source.single(ByteString("abcdef"))).toStrict(1.second, maxBytes = 5).failed, 1.second)
+        Seq(textFailure, binaryFailure).foreach { f =>
+          f shouldBe an[EntityStreamException]
+          f.getMessage should include("WebSocket")
+          f.getMessage should include("max-to-strict-bytes")
+        }
+      }
+
+      // 8 MiB, the default of max-to-strict-bytes
+      val eightMiB = 8L * 1024 * 1024
+      def parts(char: String, count: Int, rest: String): List[String] =
+        (Iterator.fill(count)(char).grouped(100000).map(_.mkString) ++ Iterator.single(rest)).toList
+
+      Seq(
+        ("ASCII", "a", 1),
+        ("2-byte", "\u00e4", 2),
+        ("3-byte", "\u20ac", 3),
+        ("4-byte surrogate pair", "\uD83D\uDE00", 4)
+      ).foreach {
+          case (name, char, bytes) =>
+            val count = (eightMiB / bytes).toInt
+            val rest = "a" * (eightMiB - count.toLong * bytes).toInt
+            s"count $name characters as UTF-8 bytes against the maximum size" in {
+              Await.result(
+                TextMessage.Streamed(Source(parts(char, count, rest))).toStrict(10.seconds, eightMiB), 10.seconds
+              ).text.length should be(count * char.length + rest.length)
+              val failure = Await.result(
+                TextMessage.Streamed(Source(parts(char, count, rest + "a"))).toStrict(10.seconds, eightMiB).failed, 10.seconds)
+              failure shouldBe an[EntityStreamException]
+              Await.result(
+                TextMessage.Strict(parts(char, count, rest).mkString).toStrict(10.seconds, eightMiB), 10.seconds
+              ).text.length should be(count * char.length + rest.length)
+              Await.result(
+                TextMessage.Strict(parts(char, count, rest + "a").mkString).toStrict(10.seconds, eightMiB).failed, 10.seconds
+              ) shouldBe an[EntityStreamException]
+            }
+        }
+
+      "fail streamed text of 9 MiB of 3-byte characters with the default limit" in withStrictLimit("8m") { mat =>
+        val failure = Await.result(
+          TextMessage.Streamed(Source(parts("\u20ac", 3 * 1024 * 1024, ""))).toStrict(10.seconds)(mat).failed, 10.seconds)
+        failure shouldBe an[EntityStreamException]
+      }
+
+      "use akka.http.parsing.max-to-strict-bytes as the default limit for text toStrict without an explicit maxBytes" in withStrictLimit("4") { mat =>
+        val failure = Await.result(
+          TextMessage.Streamed(Source(pre :: msg :: post :: Nil)).toStrict(1.second)(mat).failed, 1.second)
+        failure shouldBe an[EntityStreamException]
+        Await.result(
+          TextMessage.Streamed(Source.single("ab")).toStrict(1.second)(mat), 1.second) should be(TextMessage.Strict("ab"))
+        Await.result(TextMessage.Strict("abcdef").toStrict(1.second)(mat).failed, 1.second) shouldBe an[EntityStreamException]
+      }
+      "use akka.http.parsing.max-to-strict-bytes as the default limit for binary toStrict without an explicit maxBytes" in withStrictLimit("4") { mat =>
+        val failure = Await.result(
+          BinaryMessage.Streamed(Source.single(ByteString("abcdef"))).toStrict(1.second)(mat).failed, 1.second)
+        failure shouldBe an[EntityStreamException]
+        Await.result(
+          BinaryMessage.Streamed(Source.single(ByteString("ab"))).toStrict(1.second)(mat), 1.second) should be(BinaryMessage.Strict(ByteString("ab")))
+        Await.result(BinaryMessage.Strict(ByteString("abcdef")).toStrict(1.second)(mat).failed, 1.second) shouldBe an[EntityStreamException]
+      }
+      "apply the default limit in the Java toStrict without maxBytes" in withStrictLimit("4") { mat =>
+        val text: javadsl.TextMessage = TextMessage.Streamed(Source.single("abcdef"))
+        val binary: javadsl.BinaryMessage = BinaryMessage.Streamed(Source.single(ByteString("abcdef")))
+        val strictText: javadsl.TextMessage = TextMessage.Strict("abcdef")
+        val strictBinary: javadsl.BinaryMessage = BinaryMessage.Strict(ByteString("abcdef"))
+        Seq[() => java.util.concurrent.CompletionStage[_]](
+          () => text.toStrict(1000, mat),
+          () => binary.toStrict(1000, mat),
+          () => strictText.toStrict(1000, mat),
+          () => strictBinary.toStrict(1000, mat)
+        ).foreach { call =>
+            val e = intercept[java.util.concurrent.ExecutionException](call().toCompletableFuture.get(1, java.util.concurrent.TimeUnit.SECONDS))
+            e.getCause shouldBe an[EntityStreamException]
+          }
+      }
+      "apply maxBytes in the Java toStrict overloads" in {
+        val text: javadsl.TextMessage = TextMessage.Streamed(Source.single("abcdef"))
+        val binary: javadsl.BinaryMessage = BinaryMessage.Streamed(Source.single(ByteString("abcdef")))
+        Seq[() => java.util.concurrent.CompletionStage[_]](
+          () => text.toStrict(1000, 5, materializer),
+          () => binary.toStrict(1000, 5, materializer)
+        ).foreach { call =>
+            val e = intercept[java.util.concurrent.ExecutionException](call().toCompletableFuture.get(1, java.util.concurrent.TimeUnit.SECONDS))
+            e.getCause shouldBe an[EntityStreamException]
+          }
+        text.toStrict(1000, 6, materializer).toCompletableFuture.get(1, java.util.concurrent.TimeUnit.SECONDS).getStrictText should be("abcdef")
+        binary.toStrict(1000, 6, materializer).toCompletableFuture.get(1, java.util.concurrent.TimeUnit.SECONDS).getStrictData should be(ByteString("abcdef"))
       }
     }
     "support per-message-compression extension" in pending
@@ -1252,6 +1334,15 @@ class MessageSpec extends AkkaSpecWithMaterializer(
       probe.expectError()
     }
 
+  }
+
+  def withStrictLimit[T](limit: String)(body: Materializer => T): T = {
+    val limitedSystem = ActorSystem(
+      "MessageSpecStrictLimit",
+      ConfigFactory.parseString(s"akka.http.parsing.max-to-strict-bytes = $limit")
+        .withFallback(system.settings.config))
+    try body(Materializer(limitedSystem))
+    finally Await.result(limitedSystem.terminate(), 5.seconds)
   }
 
   def printEvent[T](marker: String): Flow[T, T, NotUsed] = Flow[T].log(marker)
