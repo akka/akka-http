@@ -257,10 +257,9 @@ private[http2] object PersistentConnection {
                 push(responseOut, response.removeAttribute(associationTagKey))
                 if (recycling && ongoingRequests.isEmpty) recycleNow()
               case _ =>
-                // A response that cannot be correlated to a pending request must not crash the connection.
-                // The underlying HTTP/2 connection already rejects a server HEADERS on a stream the client did
-                // not open; drop anything that still slips through here and keep the connection flowing.
-                log.debug("Dropping HTTP/2 response that cannot be correlated to a pending request")
+                // Drop the response, discard its entity and pull the next response.
+                log.warning("Dropping HTTP/2 response that cannot be correlated to a pending request")
+                response.discardEntityBytes()(subFusingMaterializer)
                 responseIn.pull()
             }
           }
