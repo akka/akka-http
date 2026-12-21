@@ -130,16 +130,29 @@ private[http2] object HttpMessageRendering {
     chars
   }
 
-  /** RFC 9113 §8.2.1: field values must not contain NUL, CR or LF. */
+  /**
+   * RFC 9113 §8.2.1: field values must not contain NUL, CR or LF. Characters above 0xFF are rejected as well,
+   * HPACK would truncate them to their low byte, which could turn them into one of those.
+   */
   private[http2] def isValidRenderedFieldValue(value: String): Boolean = {
     val len = value.length
     var i = 0
     while (i < len) {
       val c = value.charAt(i)
-      if (c == '\r' || c == '\n' || c == '\u0000') return false
+      if (c == '\r' || c == '\n' || c == '\u0000' || c > 0xFF) return false
       i += 1
     }
     true
+  }
+
+  /** RFC 9113 §8.2.1: a field value must not start or end with SP or HTAB; returns the same instance if there is nothing to trim. */
+  private[http2] def trimFieldValue(value: String): String = {
+    def ws(c: Char) = c == ' ' || c == '\t'
+    var start = 0
+    var end = value.length
+    while (start < end && ws(value.charAt(start))) start += 1
+    while (end > start && ws(value.charAt(end - 1))) end -= 1
+    if (start == 0 && end == value.length) value else value.substring(start, end)
   }
 
   /** Fields the HTTP/2 engine renders itself or that HTTP/2 forbids; an application must not set them as a plain header. */
@@ -148,7 +161,7 @@ private[http2] object HttpMessageRendering {
 
   /** Lowercases the names and drops the fields HTTP/2 does not allow in trailers or that fail field validation. */
   def trailerPairs(trailers: immutable.Seq[(String, String)]): immutable.Seq[(String, String)] =
-    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value }.filter {
+    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> trimFieldValue(value) }.filter {
       case (name, value) =>
         isValidRenderedFieldName(name) && isValidRenderedFieldValue(value) && !isEngineManagedField(name, value)
     }.toVector
@@ -189,9 +202,9 @@ private[http2] object HttpMessageRendering {
       if (!HttpMessageRendering.isValidRenderedFieldName(name))
         suppressionWarning(h, "it is not a valid HTTP/2 field name")
       else {
-        val value = h.value
+        val value = HttpMessageRendering.trimFieldValue(h.value)
         if (!HttpMessageRendering.isValidRenderedFieldValue(value))
-          suppressionWarning(h, "its value contains an illegal character (CR, LF or NUL)")
+          suppressionWarning(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)")
         else if (HttpMessageRendering.isEngineManagedField(name, value))
           suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly")
         else
