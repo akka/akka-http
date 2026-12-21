@@ -1,0 +1,2 @@
+# internal multipart parser: new abstract method on the private[http] EndOfLineConfiguration
+ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.impl.engine.parsing.BodyPartParser#EndOfLineConfiguration.isDefined")
