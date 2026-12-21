@@ -10,6 +10,8 @@ import akka.stream.{ Materializer, StreamLimitReachedException, javadsl }
 import akka.stream.scaladsl.Source
 import akka.util.{ ByteString, ByteStringBuilder }
 import akka.http.impl.settings.ParserSettingsImpl
+import akka.http.impl.util.Utf8Length
+import akka.http.scaladsl.model.{ EntityStreamException, ErrorInfo }
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
@@ -20,6 +22,14 @@ import scala.jdk.FutureConverters._
  * The ADT for WebSocket messages. A message can either be a binary or a text message.
  */
 sealed trait Message extends akka.http.javadsl.model.ws.Message
+
+object Message {
+  private[ws] def tooLarge(maxBytes: Long): EntityStreamException =
+    new EntityStreamException(new ErrorInfo(
+      "WebSocket message too large",
+      s"The WebSocket message was longer than the maximum of $maxBytes bytes for toStrict. " +
+        "The default maximum is the setting `akka.http.parsing.max-to-strict-bytes`."))
+}
 
 /**
  * Represents a WebSocket text message. A text message can either be a [[TextMessage.Strict]] in which case
@@ -34,27 +44,34 @@ sealed trait TextMessage extends akka.http.javadsl.model.ws.TextMessage with Mes
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout,
-   * or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than the
-   * configured `akka.http.parsing.max-to-strict-bytes` (in characters). Set that setting to `infinite`
-   * to collect without a limit, or use the overload that takes an explicit `maxBytes`.
+   * The Future is failed with a TimeoutException if the stream is not completed after the given timeout,
+   * or with an [[akka.http.scaladsl.model.EntityStreamException]] if the UTF-8 encoding of the collected text is
+   * longer than the maximum number of bytes configured in `akka.http.parsing.max-to-strict-bytes` (default 8m).
+   * This applies to a strict message as well. Set that setting to `infinite` to collect without a limit,
+   * or use the overload that takes an explicit `maxBytes`.
+   *
+   * Note that this method reads the limit from the `akka.http.parsing` section only, as
+   * [[akka.http.scaladsl.model.HttpEntity#toStrict]] does. It does not follow
+   * `akka.http.server.parsing.max-to-strict-bytes` or `akka.http.client.parsing.max-to-strict-bytes`.
+   * To use a different limit, pass an explicit `maxBytes`.
    */
   def toStrict(timeout: FiniteDuration)(implicit fm: Materializer): Future[TextMessage.Strict] =
     toStrict(timeout, ParserSettingsImpl(fm.system).maxToStrictBytes)
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with a TimeoutException if the stream isn't completed after the given timeout,
-   * or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than `maxBytes`
-   * characters.
+   * The Future is failed with a TimeoutException if the stream is not completed after the given timeout,
+   * or with an [[akka.http.scaladsl.model.EntityStreamException]] if the UTF-8 encoding of the collected text
+   * is longer than `maxBytes` bytes. This applies to a strict message as well.
    */
   def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[TextMessage.Strict] =
     this match {
       case TextMessage.Strict(text) =>
-        if (text.length.toLong > maxBytes) Future.failed(new StreamLimitReachedException(maxBytes))
+        if (Utf8Length.of(text) > maxBytes) Future.failed(Message.tooLarge(maxBytes))
         else Future.successful(TextMessage.Strict(text))
       case TextMessage.Streamed(textStream) => textStream
-        .limitWeighted(maxBytes)(_.length.toLong)
+        .limitWeighted(maxBytes)(Utf8Length.of)
+        .mapError { case _: StreamLimitReachedException => Message.tooLarge(maxBytes) }
         .completionTimeout(timeout)
         .runFold(new StringBuilder())((b, s) => b.append(s))
         .map(b => b.toString)(fm.executionContext)
@@ -107,26 +124,34 @@ sealed trait BinaryMessage extends akka.http.javadsl.model.ws.BinaryMessage with
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with an TimeoutException if the stream isn't completed after the given timeout,
-   * or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than the
-   * configured `akka.http.parsing.max-to-strict-bytes`. Set that setting to `infinite` to collect
-   * without a limit, or use the overload that takes an explicit `maxBytes`.
+   * The Future is failed with a TimeoutException if the stream is not completed after the given timeout,
+   * or with an [[akka.http.scaladsl.model.EntityStreamException]] if the collected data is larger than the
+   * maximum number of bytes configured in `akka.http.parsing.max-to-strict-bytes` (default 8m).
+   * This applies to a strict message as well. Set that setting to `infinite` to collect without a limit,
+   * or use the overload that takes an explicit `maxBytes`.
+   *
+   * Note that this method reads the limit from the `akka.http.parsing` section only, as
+   * [[akka.http.scaladsl.model.HttpEntity#toStrict]] does. It does not follow
+   * `akka.http.server.parsing.max-to-strict-bytes` or `akka.http.client.parsing.max-to-strict-bytes`.
+   * To use a different limit, pass an explicit `maxBytes`.
    */
   def toStrict(timeout: FiniteDuration)(implicit fm: Materializer): Future[BinaryMessage.Strict] =
     toStrict(timeout, ParserSettingsImpl(fm.system).maxToStrictBytes)
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The Future is failed with a TimeoutException if the stream isn't completed after the given timeout,
-   * or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than `maxBytes`.
+   * The Future is failed with a TimeoutException if the stream is not completed after the given timeout,
+   * or with an [[akka.http.scaladsl.model.EntityStreamException]] if the collected data is larger than
+   * `maxBytes` bytes. This applies to a strict message as well.
    */
   def toStrict(timeout: FiniteDuration, maxBytes: Long)(implicit fm: Materializer): Future[BinaryMessage.Strict] =
     this match {
       case BinaryMessage.Strict(binary) =>
-        if (binary.length.toLong > maxBytes) Future.failed(new StreamLimitReachedException(maxBytes))
+        if (binary.length.toLong > maxBytes) Future.failed(Message.tooLarge(maxBytes))
         else Future.successful(BinaryMessage.Strict(binary))
       case BinaryMessage.Streamed(binaryStream) => binaryStream
         .limitWeighted(maxBytes)(_.length.toLong)
+        .mapError { case _: StreamLimitReachedException => Message.tooLarge(maxBytes) }
         .completionTimeout(timeout)
         .runFold(new ByteStringBuilder())((b, e) => b.append(e))
         .map(b => b.result())(fm.executionContext)

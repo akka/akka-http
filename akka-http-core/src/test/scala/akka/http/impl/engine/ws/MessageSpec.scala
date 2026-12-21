@@ -1130,6 +1130,12 @@ class MessageSpec extends AkkaSpecWithMaterializer(
             }
         }
 
+      "count a surrogate pair split over two parts at least as large as its size" in {
+        val failure = Await.result(
+          TextMessage.Streamed(Source("\uD83D" :: "\uDE00" :: Nil)).toStrict(1.second, maxBytes = 3).failed, 1.second)
+        failure shouldBe an[EntityStreamException]
+      }
+
       "fail streamed text of 9 MiB of 3-byte characters with the default limit" in withStrictLimit("8m") { mat =>
         val failure = Await.result(
           TextMessage.Streamed(Source(parts("\u20ac", 3 * 1024 * 1024, ""))).toStrict(10.seconds)(mat).failed, 10.seconds)

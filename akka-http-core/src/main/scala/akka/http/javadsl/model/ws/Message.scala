@@ -70,14 +70,24 @@ abstract class TextMessage extends Message {
   def asTextMessage: TextMessage = this
   def asBinaryMessage: BinaryMessage = throw new ClassCastException("This message is not a binary message.")
   def asScala: sm.ws.TextMessage
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The CompletionStage is failed with a TimeoutException if the stream is not completed after the given
+   * timeout, or with an [[akka.http.scaladsl.model.EntityStreamException]] if the UTF-8 encoding of the
+   * collected text is longer than the maximum number of bytes configured in
+   * `akka.http.parsing.max-to-strict-bytes` (default 8m). This applies to a strict message as well.
+   * That setting is read from the `akka.http.parsing` section only. To use a different limit, use the
+   * overload that takes `maxBytes`.
+   */
   def toStrict(timeoutMillis: Long, materializer: Materializer): CompletionStage[sm.ws.TextMessage.Strict]
   //#message-model
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The CompletionStage is failed with a TimeoutException if the stream isn't completed after the given
-   * timeout, or with a [[akka.stream.StreamLimitReachedException]] if the collected text is longer than
-   * `maxBytes` characters.
+   * The CompletionStage is failed with a TimeoutException if the stream is not completed after the given
+   * timeout, or with an [[akka.http.scaladsl.model.EntityStreamException]] if the UTF-8 encoding of the
+   * collected text is longer than `maxBytes` bytes. This applies to a strict message as well.
    */
   def toStrict(timeoutMillis: Long, maxBytes: Long, materializer: Materializer): CompletionStage[sm.ws.TextMessage.Strict] =
     asScala.toStrict(timeoutMillis.millis, maxBytes)(materializer).asJava
@@ -142,13 +152,22 @@ abstract class BinaryMessage extends Message {
   def asTextMessage: TextMessage = throw new ClassCastException("This message is not a text message.")
   def asBinaryMessage: BinaryMessage = this
   def asScala: sm.ws.BinaryMessage
+
+  /**
+   * Collects all possible parts and returns a potentially future Strict Message for easier processing.
+   * The CompletionStage is failed with a TimeoutException if the stream is not completed after the given
+   * timeout, or with an [[akka.http.scaladsl.model.EntityStreamException]] if the collected data is larger
+   * than the maximum number of bytes configured in `akka.http.parsing.max-to-strict-bytes` (default 8m).
+   * This applies to a strict message as well. That setting is read from the `akka.http.parsing` section only.
+   * To use a different limit, use the overload that takes `maxBytes`.
+   */
   def toStrict(timeoutMillis: Long, materializer: Materializer): CompletionStage[sm.ws.BinaryMessage.Strict]
 
   /**
    * Collects all possible parts and returns a potentially future Strict Message for easier processing.
-   * The CompletionStage is failed with a TimeoutException if the stream isn't completed after the given
-   * timeout, or with a [[akka.stream.StreamLimitReachedException]] if the collected data is larger than
-   * `maxBytes`.
+   * The CompletionStage is failed with a TimeoutException if the stream is not completed after the given
+   * timeout, or with an [[akka.http.scaladsl.model.EntityStreamException]] if the collected data is larger
+   * than `maxBytes` bytes. This applies to a strict message as well.
    */
   def toStrict(timeoutMillis: Long, maxBytes: Long, materializer: Materializer): CompletionStage[sm.ws.BinaryMessage.Strict] =
     asScala.toStrict(timeoutMillis.millis, maxBytes)(materializer).asJava
