@@ -114,10 +114,18 @@ private[http2] object RequestParsing {
 
         val (path, rawQueryString) = pathAndRawQuery
         val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
-        val uri = Uri(scheme, authorityOrDefault, path, rawQueryString)
         val attributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
 
-        new HttpRequest(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        // An invalid :scheme/:path/:authority (Uri) or a method that does not allow the entity (HttpRequest) only fails
+        // here. Turn it into a per-stream BadRequest (RFC 9113 section 8.1.1) instead of failing the whole connection.
+        try {
+          val uri = Uri(scheme, authorityOrDefault, path, rawQueryString)
+          new HttpRequest(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        } catch {
+          case e: ExceptionWithErrorInfo => parseError(s"Invalid request URI: ${escaped(e.info.summary)}")
+          case e: IllegalArgumentException =>
+            parseError(escaped(Option(e.getMessage).fold(e.toString)(_.stripPrefix("requirement failed: "))))
+        }
       }
 
       @tailrec

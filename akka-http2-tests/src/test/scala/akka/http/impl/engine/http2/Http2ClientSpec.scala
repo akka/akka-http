@@ -1298,6 +1298,31 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       }
     }
 
+    "reject invalid settings from the server" should {
+      def rejects(setting: Setting, error: ErrorCode) = {
+        new TestSetupWithoutHandshake with NetProbes {
+          network.toNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+          network.expectSETTINGS()
+          network.sendFrame(SettingsFrame(immutable.Seq(setting)))
+          network.expectGOAWAY()._2 should ===(error)
+          network.toNet.expectComplete() // rejected SETTINGS must not be acknowledged
+        }
+      }
+      "SETTINGS_ENABLE_PUSH of 1 with PROTOCOL_ERROR" in
+        rejects(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 1), ErrorCode.PROTOCOL_ERROR)
+      "SETTINGS_ENABLE_PUSH of 2 with PROTOCOL_ERROR" in
+        rejects(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 2), ErrorCode.PROTOCOL_ERROR)
+      "SETTINGS_MAX_FRAME_SIZE below the minimum with PROTOCOL_ERROR" in
+        rejects(Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MinFrameSize - 1), ErrorCode.PROTOCOL_ERROR)
+      "SETTINGS_MAX_FRAME_SIZE above the maximum with PROTOCOL_ERROR" in
+        rejects(Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MaxFrameSize + 1), ErrorCode.PROTOCOL_ERROR)
+      "SETTINGS_MAX_FRAME_SIZE of 0xFFFFFFFF with PROTOCOL_ERROR" in
+        rejects(Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 0xFFFFFFFF), ErrorCode.PROTOCOL_ERROR)
+      "SETTINGS_ENABLE_PUSH of 0 is accepted" in new TestSetup(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)) with NetProbes {
+        connectionShouldStillBeUsable()
+      }
+    }
+
     "respect settings" should {
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of outgoing streams" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 3)

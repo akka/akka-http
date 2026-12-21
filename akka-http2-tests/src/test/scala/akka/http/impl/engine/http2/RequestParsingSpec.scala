@@ -811,6 +811,37 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       }
     }
 
+    "answer a :scheme that is not allowed in a request URI with 400 and one message prefix" in {
+      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "ftp", ":authority" -> "localhost:8000", ":path" -> "/"))
+      info.summary should ===("Malformed request: Invalid request URI: `uri` must have scheme \"http\", \"https\", \"ws\", \"wss\" or no scheme")
+      info.errorHeaderName should ===("")
+    }
+
+    "escape the offending :scheme characters in the 400 message" in {
+      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "ht\ttp", ":authority" -> "localhost:8000", ":path" -> "/"))
+      info.summary should startWith("Malformed request: Invalid request URI: ")
+      info.summary should not include "\t"
+      info.errorHeaderName should ===("")
+    }
+
+    "answer a :path starting with // without :authority with 400" in {
+      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "//x"))
+      info.summary should startWith("Malformed request: Invalid request URI: ")
+      info.summary should not include "Malformed request: Invalid request URI: Malformed"
+      info.errorHeaderName should ===("")
+    }
+
+    "answer a HEAD or TRACE request with an entity with 400" in {
+      forAll(Seq("HEAD", "TRACE")) { method =>
+        // HEADERS without END_STREAM, so the request has an entity
+        val info = parseExpectError(
+          Vector(":method" -> method, ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/"),
+          data = Source.single(ByteString("x")))
+        info.summary should ===(s"Malformed request: Requests with method '$method' must have an empty entity")
+        info.errorHeaderName should ===("")
+      }
+    }
+
     "count the query towards max-uri-length of the :path" in {
       val ok = "/?" + "a".repeat(maxUriLength - 2)
       parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> ok)).uri.rawQueryString should ===(Some("a".repeat(maxUriLength - 2)))

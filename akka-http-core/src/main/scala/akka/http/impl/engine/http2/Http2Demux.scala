@@ -613,15 +613,25 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private def applyRemoteSettings(settings: immutable.Seq[Setting]): Boolean = {
         var settingsAppliedOk = true
 
-        settings.foreach {
-          case Setting(Http2Protocol.SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, value) =>
-            if (value >= 0) {
-              debug(s"Setting initial window to $value")
-              multiplexer.updateDefaultWindow(value)
-            } else {
-              pushGOAWAY(FLOW_CONTROL_ERROR, s"Invalid value for SETTINGS_INITIAL_WINDOW_SIZE: $value")
+        settings.foreach { setting =>
+          val validationError =
+            try { Http2Compliance.validateRemoteSetting(setting, receiverIsClient = !isServer); None }
+            catch { case e: Http2Compliance.Http2ProtocolException => Some(e) }
+          validationError match {
+            case Some(e) =>
+              pushGOAWAY(e.errorCode, e.getMessage)
               settingsAppliedOk = false
-            }
+            case None => applyValidRemoteSetting(setting)
+          }
+        }
+        settingsAppliedOk
+      }
+
+      private def applyValidRemoteSetting(setting: Setting): Unit =
+        setting match {
+          case Setting(Http2Protocol.SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, value) =>
+            debug(s"Setting initial window to $value")
+            multiplexer.updateDefaultWindow(value)
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, value) =>
             multiplexer.updateMaxFrameSize(value)
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
@@ -632,8 +642,6 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           case Setting(id, value) =>
             debug(s"Ignoring setting $id -> $value (in Demux)")
         }
-        settingsAppliedOk
-      }
 
       override protected def onTimer(timerKey: Any): Unit = timerKey match {
         case GoAwayGracePeriod =>
