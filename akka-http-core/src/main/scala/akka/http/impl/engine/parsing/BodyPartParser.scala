@@ -126,43 +126,46 @@ private[http] final class BodyPartParser(
           case NotEnoughDataException => continue(input, 0)((newInput, _) => tryParseInitialBoundary(newInput))
         }
 
-      // Preamble bytes dropped while the line ending is undefined. If LF gets decided, they are searched again
-      // for LF delimiters. Released as soon as the line ending is decided as CRLF or the preamble ends.
-      private var preambleHead = new java.io.ByteArrayOutputStream
+      // Set when a dropped part of the preamble contains an LF close delimiter while the line ending is undefined.
+      // An LF open delimiter would define the line ending, so only the close delimiter needs to be remembered.
+      private var lfCloseDelimiterDropped = false
+      private lazy val lfConfiguration = DefinedEndOfLineConfiguration("\n", boundary)
 
-      def parsePreamble(read: ByteString): StateResult = {
-        val wasDefined = eolConfiguration.isDefined
-        eolConfiguration = eolConfiguration.defineOnce(read)
-        val input =
-          if (!wasDefined && eolConfiguration.isDefined) {
-            val head = ByteString.fromArrayUnsafe(preambleHead.toByteArray)
-            preambleHead = new java.io.ByteArrayOutputStream
-            if (head.nonEmpty && eolConfiguration.eol == "\n") (head ++ read).compact else read
-          } else read
-        try {
-          @tailrec def rec(index: Int): StateResult = {
-            val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
-            if (eolConfiguration.isEndOfLine(input, needleEnd)) {
-              preambleHead = new java.io.ByteArrayOutputStream
-              parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
-            } else if (doubleDash(input, needleEnd)) {
-              preambleHead = new java.io.ByteArrayOutputStream
-              setShouldTerminate()
-            } else rec(needleEnd)
-          }
-          rec(0)
-        } catch {
-          case NotEnoughDataException =>
-            // Keep only the tail that could still begin a boundary: the whole needle plus the byte after it,
-            // because isEndOfLine or doubleDash can run out of data on that byte. For LF this is the exact minimum.
-            // compact stops the tail from keeping the array of the last read alive.
-            val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
-            val dropEnd = input.length - keep
-            if (dropEnd > 0) {
-              if (!eolConfiguration.isDefined) preambleHead.write(input.take(dropEnd).toArray)
-              continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
-            } else continue(input, 0)((newInput, _) => parsePreamble(newInput))
+      private def containsLfCloseDelimiter(input: ByteString): Boolean = {
+        @tailrec def rec(index: Int): Boolean = {
+          val needleEnd = lfConfiguration.boyerMoore.nextIndex(input, index) + lfConfiguration.needle.length
+          doubleDash(input, needleEnd) || rec(needleEnd)
         }
+        try rec(0)
+        catch { case NotEnoughDataException => false }
+      }
+
+      def parsePreamble(input: ByteString): StateResult = {
+        val wasDefined = eolConfiguration.isDefined
+        eolConfiguration = eolConfiguration.defineOnce(input)
+        if (!wasDefined && eolConfiguration.isDefined && lfCloseDelimiterDropped && eolConfiguration.eol == "\n")
+          setShouldTerminate()
+        else
+          try {
+            @tailrec def rec(index: Int): StateResult = {
+              val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
+              if (eolConfiguration.isEndOfLine(input, needleEnd)) parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
+              else if (doubleDash(input, needleEnd)) setShouldTerminate()
+              else rec(needleEnd)
+            }
+            rec(0)
+          } catch {
+            case NotEnoughDataException =>
+              // Keep only the tail that could still begin a boundary: the whole needle plus the byte after it,
+              // because isEndOfLine or doubleDash can run out of data on that byte. For LF this is the exact minimum.
+              // compact stops the tail from keeping the array of the last read alive.
+              val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
+              val dropEnd = input.length - keep
+              if (dropEnd > 0) {
+                if (!eolConfiguration.isDefined && !lfCloseDelimiterDropped) lfCloseDelimiterDropped = containsLfCloseDelimiter(input)
+                continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
+              } else continue(input, 0)((newInput, _) => parsePreamble(newInput))
+          }
       }
 
       @tailrec def parseHeaderLines(input: ByteString, lineStart: Int, headers: ListBuffer[HttpHeader] = ListBuffer[HttpHeader](),
