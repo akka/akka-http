@@ -197,18 +197,18 @@ private[http2] object HttpMessageRendering {
 
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
-    def addHeader(h: HttpHeader): Unit = {
+    // returns whether the field was added
+    def addHeader(h: HttpHeader): Boolean = {
       val name = h.lowercaseName
-      if (!HttpMessageRendering.isValidRenderedFieldName(name))
-        suppressionWarning(h, "it is not a valid HTTP/2 field name")
+      if (!HttpMessageRendering.isValidRenderedFieldName(name)) { suppressionWarning(h, "it is not a valid HTTP/2 field name"); false }
       else {
         val value = HttpMessageRendering.trimFieldValue(h.value)
-        if (!HttpMessageRendering.isValidRenderedFieldValue(value))
-          suppressionWarning(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)")
-        else if (HttpMessageRendering.isEngineManagedField(name, value))
-          suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly")
-        else
+        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { suppressionWarning(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"); false }
+        else if (HttpMessageRendering.isEngineManagedField(name, value)) { suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly"); false }
+        else {
           headerPairs += name -> value
+          true
+        }
       }
     }
 
@@ -218,23 +218,24 @@ private[http2] object HttpMessageRendering {
       if ((header.renderInResponses && isServer) || (header.renderInRequests && !isServer)) {
         header match {
           case x: Server if isServer =>
-            addHeader(x)
-            peerIdSeen = true
+            peerIdSeen |= addHeader(x)
 
           case x: `User-Agent` if !isServer =>
-            addHeader(x)
-            peerIdSeen = true
+            peerIdSeen |= addHeader(x)
 
           case x: Date if isServer =>
-            addHeader(x)
-            dateSeen = true
+            dateSeen |= addHeader(x)
 
           case x if RequestParsing.isLegacyConnectionField(x.lowercaseName) =>
             // proxies often forward these, so not a warning
             log.debug("Connection-specific HTTP header '{}' is not allowed for HTTP/2 and is ignored", x.name)
 
+          case x: CustomHeader if (x is "date") || (x is "server") || (x is "user-agent") =>
+            suppressionWarning(x, "illegal CustomHeader")
+
           case x: CustomHeader =>
             addHeader(x)
+            ()
 
           case x: RawHeader if (x is "content-type") || (x is "content-length") || (x is "transfer-encoding") ||
             (x is "date") || (x is "server") || (x is "user-agent") || (x is "connection") =>
@@ -254,6 +255,7 @@ private[http2] object HttpMessageRendering {
 
           case x =>
             addHeader(x)
+            ()
         }
       }
     }
