@@ -1066,6 +1066,31 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
+      "with a bare CR or a tab instead of the space before the HTTP version" in new Test {
+        for (sep <- Seq("\r", "\t"); target <- Seq("/a", "/"); split <- Seq(false, true))
+          withClue(s"sep ${sep.head.toInt} target $target split=$split: ") {
+            firstOutput(s"GET $target${sep}HTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
+      "with a bare CR or a tab in the request target" in new Test {
+        for (bad <- Seq("/a\rb", "/a\tb"); split <- Seq(false, true))
+          withClue(s"target ${bad.map(c => c.toInt)} split=$split: ") {
+            firstOutput(s"GET $bad HTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
+      "with a request line ending in CRLF or LF after the HTTP version" in new Test {
+        for (nl <- Seq("\r\n", "\n"); split <- Seq(false, true))
+          firstOutput(s"GET /a HTTP/1.1${nl}Host: x${nl}${nl}", split) should matchPattern {
+            case RequestStart(_, _, _, _, _, _, _, _) =>
+          }
+      }
+
       "with a DEL or NUL character in a header value" in new Test {
         "GET / HTTP/1.1\r\nX-Fancy: foo\u007Fbar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
         "GET / HTTP/1.1\r\nX-Fancy: foo\u0000bar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u0000' in header value"))
