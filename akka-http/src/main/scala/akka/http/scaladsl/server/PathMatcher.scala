@@ -109,6 +109,9 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
               self(start) match {
                 case Matched(remaining, extraction) =>
                   reverseExtractions ::= extraction
+                  // After the first iteration (which has no separator) an iteration that consumes nothing
+                  // would repeat identically, so an unbounded max would never end.
+                  if ((remaining eq pos) && count > 0 && max == Int.MaxValue && count + 1 >= min) continue = false
                   pos = remaining
                   count += 1
                 case Unmatched => continue = false
