@@ -126,15 +126,30 @@ private[http] final class BodyPartParser(
           case NotEnoughDataException => continue(input, 0)((newInput, _) => tryParseInitialBoundary(newInput))
         }
 
-      def parsePreamble(input: ByteString): StateResult =
+      // Preamble bytes dropped while the line ending is undefined. If LF gets decided, they are searched again
+      // for LF delimiters. Released as soon as the line ending is decided as CRLF or the preamble ends.
+      private var preambleHead = new java.io.ByteArrayOutputStream
+
+      def parsePreamble(read: ByteString): StateResult = {
+        val wasDefined = eolConfiguration.isDefined
+        eolConfiguration = eolConfiguration.defineOnce(read)
+        val input =
+          if (!wasDefined && eolConfiguration.isDefined) {
+            val head = ByteString.fromArrayUnsafe(preambleHead.toByteArray)
+            preambleHead = new java.io.ByteArrayOutputStream
+            if (head.nonEmpty && eolConfiguration.eol == "\n") (head ++ read).compact else read
+          } else read
         try {
           @tailrec def rec(index: Int): StateResult = {
             val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
-            if (eolConfiguration.isEndOfLine(input, needleEnd)) parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
-            else if (doubleDash(input, needleEnd)) setShouldTerminate()
-            else rec(needleEnd)
+            if (eolConfiguration.isEndOfLine(input, needleEnd)) {
+              preambleHead = new java.io.ByteArrayOutputStream
+              parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
+            } else if (doubleDash(input, needleEnd)) {
+              preambleHead = new java.io.ByteArrayOutputStream
+              setShouldTerminate()
+            } else rec(needleEnd)
           }
-          eolConfiguration = eolConfiguration.defineOnce(input)
           rec(0)
         } catch {
           case NotEnoughDataException =>
@@ -143,9 +158,12 @@ private[http] final class BodyPartParser(
             // compact stops the tail from keeping the array of the last read alive.
             val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
             val dropEnd = input.length - keep
-            if (dropEnd > 0) continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
-            else continue(input, 0)((newInput, _) => parsePreamble(newInput))
+            if (dropEnd > 0) {
+              if (!eolConfiguration.isDefined) preambleHead.write(input.take(dropEnd).toArray)
+              continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
+            } else continue(input, 0)((newInput, _) => parsePreamble(newInput))
         }
+      }
 
       @tailrec def parseHeaderLines(input: ByteString, lineStart: Int, headers: ListBuffer[HttpHeader] = ListBuffer[HttpHeader](),
                                     headerCount: Int = 0, cth: Option[`Content-Type`] = None): StateResult = {
@@ -312,6 +330,7 @@ private[http] object BodyPartParser {
      * We need to define afterward but only once and avoid redefining it several times.
      */
     def defineOnce(input: ByteString): EndOfLineConfiguration
+    def isDefined: Boolean
 
     val eolLength: Int = eol.length
 
@@ -342,10 +361,12 @@ private[http] object BodyPartParser {
 
   case class DefinedEndOfLineConfiguration(eol: String, boundary: String) extends EndOfLineConfiguration {
     override def defineOnce(input: ByteString): EndOfLineConfiguration = this
+    override def isDefined: Boolean = true
   }
 
   case class UndefinedEndOfLineConfiguration(boundary: String) extends EndOfLineConfiguration {
     override def eol: String = "\r\n"
+    override def isDefined: Boolean = false
 
     override def defineOnce(byteString: ByteString): EndOfLineConfiguration = {
       // Hypothesis: There is either CRLF or LF as EOL, no mix possible
