@@ -252,3 +252,13 @@ The new overload `toStrict(timeout, maxBytes)` takes the limit as an argument.
 ## HTTP/2 SETTINGS validation
 
 A server or client sends a `GOAWAY` and does not acknowledge a SETTINGS frame that has `SETTINGS_ENABLE_PUSH` other than 0 or 1, a `SETTINGS_MAX_FRAME_SIZE` outside 16384 to 16777215, or a `SETTINGS_INITIAL_WINDOW_SIZE` above 2^31-1. The error code is `PROTOCOL_ERROR`, except `FLOW_CONTROL_ERROR` for `SETTINGS_INITIAL_WINDOW_SIZE`. A client also sends `GOAWAY` with `PROTOCOL_ERROR` when the server sends `SETTINGS_ENABLE_PUSH` with 1. When an `HTTP2-Settings` header of an h2c upgrade request has such a value, the server does not upgrade and answers the request over HTTP/1.1.
+
+## Form field count limit
+
+The unmarshaller for `application/x-www-form-urlencoded` entities now accepts at most `max-form-field-count` fields (10000 by default). An entity with more fields fails to unmarshal, and the form field directives reject the request. `formField` and `formFields` reject with a `MalformedFormFieldRejection`, and `formFieldMap`, `formFieldSeq` and `formFieldMultiMap` with a `MalformedRequestContentRejection`.
+
+The form field directives read the limit from the request's parser settings, so it can be set with `akka.http.server.parsing.max-form-field-count` or with `withMaxFormFieldCount` on the parser settings of a request context. Parser settings passed to a server binding in code (`ServerSettings.parserSettings`) do not change the limit. Use `akka.http.server.parsing`, or `withParserSettings` in the route.
+
+`entity(as[FormData])` with the default unmarshaller, and the client side, use `akka.http.parsing.max-form-field-count`. To apply other parser settings there, use `Unmarshaller.urlEncodedFormDataUnmarshaller(parserSettings, ranges)`. In the Java API, use `Unmarshaller.entityToWwwUrlEncodedFormData(parserSettings)`.
+
+The directives `formFieldMap`, `formFieldSeq` and `formFieldMultiMap` now also parse `multipart/form-data` entities with the request's parser settings and log. Before, they used the settings from the actor system's configuration.

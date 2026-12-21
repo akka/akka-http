@@ -128,7 +128,7 @@ object Unmarshaller
    * [[PredefinedFromEntityUnmarshallers.urlEncodedFormDataUnmarshaller]].
    */
   def limitedUrlEncodedFormDataUnmarshaller(maxBytes: Long, ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
-    PredefinedFromEntityUnmarshallers.formDataFrom(limitedStringUnmarshaller(maxBytes), ranges)
+    PredefinedFromEntityUnmarshallers.formDataFrom(limitedStringUnmarshaller(maxBytes), ranges, null)
 
   implicit def identityUnmarshaller[T]: Unmarshaller[T, T] = Unmarshaller(_ => FastFuture.successful)
 

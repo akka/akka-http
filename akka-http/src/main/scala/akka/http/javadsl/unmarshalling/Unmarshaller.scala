@@ -58,6 +58,11 @@ object Unmarshaller extends akka.http.javadsl.unmarshalling.Unmarshallers {
   def entityToString: Unmarshaller[HttpEntity, String]         = unmarshalling.Unmarshaller.stringUnmarshaller
 
   def entityToWwwUrlEncodedFormData: Unmarshaller[HttpEntity, FormData] = unmarshalling.Unmarshaller.defaultUrlEncodedFormDataUnmarshaller.map(scalaFormData => new FormData(JavaQuery(scalaFormData.fields)))
+  /**
+   * Like `entityToWwwUrlEncodedFormData()`, but rejects entities with more fields than `parserSettings.maxFormFieldCount`.
+   * Only that setting comes from `parserSettings`. Collecting the entity still uses `max-to-strict-bytes` from `akka.http.parsing`.
+   */
+  def entityToWwwUrlEncodedFormData(parserSettings: akka.http.javadsl.settings.ParserSettings): Unmarshaller[HttpEntity, FormData] = unmarshalling.Unmarshaller.urlEncodedFormDataUnmarshaller(parserSettings.asInstanceOf[akka.http.scaladsl.settings.ParserSettings], akka.http.scaladsl.model.MediaTypes.`application/x-www-form-urlencoded`).map(scalaFormData => new FormData(JavaQuery(scalaFormData.fields)))
 
   /**
    * Like `entityToByteString()`, but collects at most `maxBytes` of the entity, instead of the default limit

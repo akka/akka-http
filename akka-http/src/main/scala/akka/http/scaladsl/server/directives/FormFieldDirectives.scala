@@ -99,7 +99,7 @@ object FormFieldDirectives extends FormFieldDirectives {
 
     extract { ctx =>
       import ctx.{ executionContext, materializer }
-      Unmarshal(ctx.request.entity).to[StrictForm].fast.flatMap { form =>
+      Impl.strictFormUnmarshaller(ctx)(ctx.request.entity).fast.flatMap { form =>
         val fields = form.fields.collect {
           case (name, field) if name.nonEmpty =>
             Unmarshal(field).to[String].map(fieldString => (name, fieldString))
@@ -292,9 +292,9 @@ object FormFieldDirectives extends FormFieldDirectives {
       case Failure(x)                                  => reject(MalformedFormFieldRejection(fieldName, x.getMessage.nullAsEmpty, Option(x.getCause)))
     }
 
-    private def strictFormUnmarshaller(ctx: RequestContext): SFU =
+    private[directives] def strictFormUnmarshaller(ctx: RequestContext): SFU =
       StrictForm.unmarshaller(
-        Unmarshaller.defaultUrlEncodedFormDataUnmarshaller,
+        Unmarshaller.urlEncodedFormDataUnmarshaller(ctx.parserSettings, akka.http.scaladsl.model.MediaTypes.`application/x-www-form-urlencoded`),
         MultipartUnmarshallers.multipartFormDataUnmarshaller(ctx.log, ctx.parserSettings)
       )
     val stringFromStrictForm: FSFFU[String] = StrictForm.Field.unmarshaller(StrictForm.Field.FieldUnmarshaller.stringFieldUnmarshaller)
