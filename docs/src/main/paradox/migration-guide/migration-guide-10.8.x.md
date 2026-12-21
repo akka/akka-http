@@ -248,3 +248,7 @@ akka.http.parsing.max-to-strict-bytes = 32m
 ```
 
 The new overload `toStrict(timeout, maxBytes)` takes the limit as an argument.
+
+## HTTP/2 SETTINGS validation
+
+A server or client fails the connection with a `GOAWAY` and does not acknowledge a SETTINGS frame that has `SETTINGS_ENABLE_PUSH` other than 0 or 1, a `SETTINGS_MAX_FRAME_SIZE` outside 16384 to 16777215, or a `SETTINGS_INITIAL_WINDOW_SIZE` above 2^31-1. A client also fails the connection when the server sends `SETTINGS_ENABLE_PUSH` with 1. When an `HTTP2-Settings` header of an h2c upgrade request has such a value, the server does not upgrade and answers the request over HTTP/1.1.
