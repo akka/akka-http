@@ -276,7 +276,7 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
                        |just preamble text""".stripMarginWithNewline(lineFeed))))
           .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual "Unexpected end of multipart entity"
       }
-      "a large body without a boundary arriving in many small chunks (bounded, linear-time search)" in {
+      "a large body without a boundary arriving in many small chunks (linear-time search)" in {
         // Searching for the first boundary must stay linear in the input size. With a super-linear search
         // this body does not finish within the deadline below. The parser finishes in milliseconds.
         val chunkCount = 1200

@@ -4,7 +4,9 @@
 
 package akka.http.impl.engine.parsing
 
-import scala.concurrent.Await
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 
 import akka.event.NoLogging
@@ -77,6 +79,48 @@ class BodyPartParserSplitReadsSpec extends AkkaSpecWithMaterializer {
     "not emit an empty part twice when it follows a preamble and the next delimiter is split" in {
       checkSplitIndependent("a", "JI\r\n--a\r\n--a--", "[part ]")
       render("a", reads("JI\r\n--a\r\n--a--", Seq(1, 2, 9, 2))) shouldEqual "[part ]"
+    }
+    "retain only a bounded tail of a preamble without delimiter or boundary text" in {
+      val chunkSize = 8192
+      val rt = Runtime.getRuntime
+      def usedBytes(): Long = {
+        (1 to 3).foreach { _ => System.gc(); Thread.sleep(50) }
+        rt.totalMemory - rt.freeMemory
+      }
+      // Memory still held while the parser waits for more data after it has taken `chunkCount` chunks.
+      def retainedBytes(chunkCount: Int): Long = {
+        val allRead = Promise[Unit]()
+        val measured = new CountDownLatch(1)
+        // Asking for the next chunk after the last one means the parser has finished the last chunk.
+        // The iterator blocks there until the test has measured. It creates fresh arrays, so no one else holds the data.
+        val chunks = new Iterator[ByteString] {
+          private var remaining = chunkCount
+          def hasNext: Boolean = {
+            if (remaining == 0) {
+              allRead.trySuccess(())
+              measured.await(60, TimeUnit.SECONDS)
+            }
+            remaining > 0
+          }
+          def next(): ByteString = {
+            remaining -= 1
+            ByteString(Array.fill[Byte](chunkSize)('x'))
+          }
+        }
+        val parser = new BodyPartParser(ContentTypes.`text/plain(UTF-8)`, "BOUNDARY", NoLogging, settings)
+        val before = usedBytes()
+        val done = Source.fromIterator(() => chunks).via(parser).runWith(Sink.ignore)
+        Await.result(allRead.future, 60.seconds)
+        val retained = usedBytes() - before
+        measured.countDown()
+        Await.result(done, 10.seconds)
+        retained
+      }
+      retainedBytes(100) // loads classes and starts the stream machinery
+      val chunkCount = 12288 // 96 MiB in total
+      val retained = retainedBytes(chunkCount)
+      system.log.info("retained {} KiB after {} MiB of preamble", retained / 1024, chunkSize.toLong * chunkCount / 1048576)
+      retained should be < 16L * 1024 * 1024
     }
     "parse many consecutive empty parts in one read without overflowing the stack" in {
       val input = "--b\n" * 50000 + "--b--"
