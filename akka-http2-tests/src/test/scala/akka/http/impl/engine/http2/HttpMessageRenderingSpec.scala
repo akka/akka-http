@@ -10,7 +10,7 @@ import akka.http.shaded.com.twitter.hpack.{ Decoder, Encoder, HeaderListener }
 import akka.event.{ LoggingAdapter, NoLogging }
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model.headers._
-import akka.http.scaladsl.model.{ ContentTypes, DateTime, HttpHeader, TransferEncodings }
+import akka.http.scaladsl.model.{ ContentType, ContentTypes, DateTime, HttpCharset, HttpCharsets, HttpEntity, HttpHeader, MediaType, TransferEncodings }
 
 import scala.collection.immutable.Seq
 import scala.collection.immutable.VectorBuilder
@@ -379,6 +379,122 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
         Seq("x-ws" -> "v", "x-tab" -> "v", "x-in" -> "a b")
     }
   }
+
+  "The rendered entity content type" should {
+    def contentTypeFields(entity: HttpEntity, log: LoggingAdapter = NoLogging): Seq[(String, String)] = {
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.addContentHeaders(builder, entity, log)
+      builder.result()
+    }
+    def withParam(value: String) =
+      ContentType(MediaType.customWithOpenCharset("text", "x", params = Map("a" -> value)), HttpCharsets.`UTF-8`)
+
+    "be unchanged when valid" in {
+      contentTypeFields(HttpEntity(ContentTypes.`application/json`, "{}")) shouldEqual
+        Seq("content-type" -> "application/json", "content-length" -> "2")
+      contentTypeFields(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "a")).head shouldEqual ("content-type" -> "text/plain; charset=UTF-8")
+    }
+
+    "be dropped when a parameter value contains CR or LF" in {
+      val out = contentTypeFields(HttpEntity(withParam("x\r\ny: z"), "a"))
+      out.map(_._1) shouldEqual Seq("content-length")
+    }
+
+    "be dropped when a parameter value contains characters above 0xFF" in {
+      val out = contentTypeFields(HttpEntity(withParam("x\u010D\u010Ay: z"), "a"))
+      out.map(_._1) shouldEqual Seq("content-length")
+      noControlBytesIn(out)
+    }
+
+    "be dropped when the media type contains CR or LF" in {
+      val ct = MediaType.customWithOpenCharset("text", "x\r\ny").toContentType(HttpCharsets.`UTF-8`)
+      contentTypeFields(HttpEntity(ct, "a")).map(_._1) shouldEqual Seq("content-length")
+    }
+
+    "be trimmed when the charset name has surrounding whitespace" in {
+      val ct = ContentType(akka.http.scaladsl.model.MediaTypes.`text/plain`, HttpCharset.custom(" utf-8 \t"))
+      val value = contentTypeFields(HttpEntity(ct, "a")).find(_._1 == "content-type").get._2
+      value should not endWith " "
+      value should not endWith "\t"
+    }
+
+    "be logged escaped at debug level when dropped" in {
+      val log = new RecordingLog
+      contentTypeFields(HttpEntity(withParam("x\r\ny: z"), "a"), log)
+      log.debugs should have size 1
+      log.warnings shouldBe empty
+      log.debugs.head should (include("content-type") and not include "\r" and not include "\n")
+    }
+  }
+
+  "The peer id field" should {
+    "be dropped when invalid, without breaking the message" in {
+      Seq("bad\rvalue", "bad\nvalue", "bad\u0000value", "bad\u010D\u010Avalue").foreach { v =>
+        val builder = new VectorBuilder[(String, String)]
+        renderServerHeaders(Seq.empty, builder, Some("server" -> v))
+        builder.result().exists(_._1 == "server") shouldBe false
+        builder.result().exists(_._1 == "date") shouldBe true
+        val cb = new VectorBuilder[(String, String)]
+        renderClientHeaders(Seq.empty, cb, Some("user-agent" -> v))
+        cb.result().exists(_._1 == "user-agent") shouldBe false
+      }
+    }
+
+    "be trimmed" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq.empty, builder, Some("server" -> " engine/1 "))
+      builder.result().filter(_._1 == "server") shouldEqual Seq("server" -> "engine/1")
+    }
+  }
+
+  "Duplicate typed date, server and user-agent headers" should {
+    "render one date field" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(Date(DateTime(1981, 3, 6, 20, 30, 24)), Date(DateTime(1982, 3, 6, 20, 30, 24))), builder)
+      builder.result().filter(_._1 == "date") shouldEqual Seq("date" -> DateTime(1981, 3, 6, 20, 30, 24).toRfc1123DateTimeString)
+    }
+
+    "render the first server field" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(Server("one"), Server("two")), builder, Some("server" -> "engine"))
+      builder.result().filter(_._1 == "server") shouldEqual Seq("server" -> "one")
+    }
+
+    "render the first user-agent field" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(`User-Agent`("one"), `User-Agent`("two")), builder, Some("user-agent" -> "engine"))
+      builder.result().filter(_._1 == "user-agent") shouldEqual Seq("user-agent" -> "one")
+    }
+
+    "keep a later valid field when the first is invalid" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(Server(ProductVersion("bad\rvalue")), Server("two")), builder)
+      builder.result().filter(_._1 == "server") shouldEqual Seq("server" -> "two")
+    }
+  }
+
+  "Logging of dropped fields" should {
+    "escape U+2028 and U+2029" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("x-a", "v\u2028fake\u2029line\r\n")), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.debugs should have size 1
+      log.debugs.head should (not include "\u2028" and not include "\u2029" and include("\\u2028") and include("\\u2029"))
+    }
+
+    "truncate a long header name" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("n" * 200, "v\r\n")), builder, None, log, isServer = true, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      log.debugs should have size 1
+      log.debugs.head should not include ("n" * 100)
+    }
+  }
+
+  private def noControlBytesIn(pairs: Seq[(String, String)]): Unit =
+    pairs.foreach {
+      case (_, value) => value.filter(c => c == 0 || c == '\r' || c == '\n' || c > 0xFF) shouldBe empty
+    }
 
   private def renderClientHeaders(headers: immutable.Seq[HttpHeader], builder: VectorBuilder[(String, String)], peerIdHeader: Option[(String, String)] = None): Unit =
     HttpMessageRendering.renderHeaders(headers, builder, peerIdHeader, NoLogging, isServer = false, shouldRenderAutoHeaders = true, dateHeaderRendering = DateHeaderRendering.Unavailable)
