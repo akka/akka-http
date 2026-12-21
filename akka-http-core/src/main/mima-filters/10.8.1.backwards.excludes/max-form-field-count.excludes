@@ -1,0 +1,6 @@
+# new parsing setting max-form-field-count, added to @DoNotInherit settings classes
+ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.javadsl.settings.ParserSettings.getMaxFormFieldCount")
+ProblemFilters.exclude[ReversedMissingMethodProblem]("akka.http.scaladsl.settings.ParserSettings.maxFormFieldCount")
+
+# changes to internal settings implementation
+ProblemFilters.exclude[Problem]("akka.http.impl.settings.*")

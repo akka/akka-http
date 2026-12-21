@@ -7,8 +7,10 @@ package akka.http.scaladsl.unmarshalling
 import akka.annotation.InternalApi
 import akka.util.ByteString
 import akka.http.scaladsl.util.FastFuture
+import akka.http.scaladsl.util.FastFuture._
 import akka.http.scaladsl.model._
 import akka.http.impl.settings.ParserSettingsImpl
+import akka.http.scaladsl.settings.ParserSettings
 
 trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
 
@@ -33,7 +35,14 @@ trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
   implicit def defaultUrlEncodedFormDataUnmarshaller: FromEntityUnmarshaller[FormData] =
     urlEncodedFormDataUnmarshaller(MediaTypes.`application/x-www-form-urlencoded`)
   def urlEncodedFormDataUnmarshaller(ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
-    PredefinedFromEntityUnmarshallers.formDataFrom(stringUnmarshaller, ranges)
+    PredefinedFromEntityUnmarshallers.formDataFrom(stringUnmarshaller, ranges, null)
+
+  /**
+   * Unmarshals `application/x-www-form-urlencoded` entities and rejects those with more fields
+   * than `parserSettings.maxFormFieldCount`.
+   */
+  def urlEncodedFormDataUnmarshaller(parserSettings: ParserSettings, ranges: ContentTypeRange*): FromEntityUnmarshaller[FormData] =
+    PredefinedFromEntityUnmarshallers.formDataFrom(stringUnmarshaller, ranges, parserSettings)
 }
 
 object PredefinedFromEntityUnmarshallers extends PredefinedFromEntityUnmarshallers {
@@ -79,16 +88,27 @@ object PredefinedFromEntityUnmarshallers extends PredefinedFromEntityUnmarshalle
       else bytes.decodeString(Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset)
     }
 
-  /** INTERNAL API */
+  /**
+   * INTERNAL API
+   *
+   * `parserSettings == null` uses the actor system's settings, which are cached.
+   */
   @InternalApi
-  private[unmarshalling] def formDataFrom(strings: FromEntityUnmarshaller[String], ranges: Seq[ContentTypeRange]): FromEntityUnmarshaller[FormData] =
-    strings.forContentTypes(ranges: _*).mapWithInput { (entity, string) =>
-      if (entity.isKnownEmpty) FormData.Empty
-      else {
-        try FormData(Uri.Query(string, Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset))
-        catch {
-          case IllegalUriException(info) =>
-            throw new IllegalArgumentException(info.formatPretty.replace("Query,", "form content,"))
+  private[unmarshalling] def formDataFrom(strings: FromEntityUnmarshaller[String], ranges: Seq[ContentTypeRange], parserSettings: ParserSettings): FromEntityUnmarshaller[FormData] =
+    Unmarshaller.withMaterializer { implicit ec => implicit mat => (entity: HttpEntity) =>
+      val maxFormFieldCount = Option(parserSettings).getOrElse(ParserSettingsImpl(mat.system)).maxFormFieldCount
+      strings.forContentTypes(ranges: _*).apply(entity).fast.map { string =>
+        if (entity.isKnownEmpty) FormData.Empty
+        else {
+          // count before parsing so that the fields of an oversized form are not built
+          if (string.count(_ == '&') + 1 > maxFormFieldCount)
+            throw new IllegalArgumentException(
+              s"form content contains more than the configured limit of $maxFormFieldCount form fields")
+          try FormData(Uri.Query(string, Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset))
+          catch {
+            case IllegalUriException(info) =>
+              throw new IllegalArgumentException(info.formatPretty.replace("Query,", "form content,"))
+          }
         }
       }
     }

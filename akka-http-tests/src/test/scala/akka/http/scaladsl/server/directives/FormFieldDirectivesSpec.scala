@@ -331,4 +331,71 @@ class FormFieldDirectivesSpec extends RoutingSpec {
       BenchUtils.nanoRace(colliding(), regular()) should be < 3.0 // speed must be in same order of magnitude
     }
   }
+
+  "The form field count limit" should {
+    def form(n: Int) = HttpEntity(`application/x-www-form-urlencoded`, (1 to n).map(i => s"f$i=v").mkString("&"))
+    def withLimit(n: Int)(inner: Route): Route =
+      mapRequestContext(ctx => ctx.withParserSettings(ctx.parserSettings.withMaxFormFieldCount(n)))(inner)
+
+    "accept a form with exactly the default maximum number of fields" in {
+      Post("/", form(10000)) ~> formFieldMap { m => complete(m.size.toString) } ~> check {
+        responseAs[String] shouldEqual "10000"
+      }
+    }
+    "reject a form with more fields than the default maximum" in {
+      Post("/", form(10001)) ~> formFieldMap { _ => completeOk } ~> check {
+        rejection shouldBe a[MalformedRequestContentRejection]
+      }
+    }
+    "accept a form with exactly the maximum of the request's parser settings" in {
+      Post("/", form(3)) ~> withLimit(3)(formFieldMap { m => complete(m.size.toString) }) ~> check {
+        responseAs[String] shouldEqual "3"
+      }
+    }
+    "reject a form with more fields than the maximum of the request's parser settings" in {
+      Post("/", form(4)) ~> withLimit(3)(formFieldMap { _ => completeOk }) ~> check {
+        rejection shouldBe a[MalformedRequestContentRejection]
+      }
+    }
+    "accept a form above the default maximum when the request's parser settings raise it" in {
+      Post("/", form(10001)) ~> withLimit(20000)(formFieldMap { m => complete(m.size.toString) }) ~> check {
+        responseAs[String] shouldEqual "10001"
+      }
+    }
+    "apply to single field directives" in {
+      Post("/", form(4)) ~> withLimit(3)(formField("f1") { _ => completeOk }) ~> check {
+        rejection shouldBe a[MalformedFormFieldRejection]
+      }
+      Post("/", form(3)) ~> withLimit(3)(formField("f1") { _ => completeOk }) ~> check {
+        status shouldEqual StatusCodes.OK
+      }
+    }
+    "apply to entity(as[FormData]) with the default maximum" in {
+      Post("/", form(10000)) ~> entity(as[FormData]) { f => complete(f.fields.size.toString) } ~> check {
+        responseAs[String] shouldEqual "10000"
+      }
+      Post("/", form(10001)) ~> entity(as[FormData]) { _ => completeOk } ~> check {
+        rejection shouldBe a[ValidationRejection]
+      }
+    }
+    "apply to entity(as[FormData]) with an unmarshaller created from parser settings" in {
+      import akka.http.scaladsl.unmarshalling.Unmarshaller
+      val route = extractParserSettings { ps =>
+        implicit val um: FromEntityUnmarshaller[FormData] = Unmarshaller.urlEncodedFormDataUnmarshaller(ps.withMaxFormFieldCount(3), `application/x-www-form-urlencoded`)
+        entity(as[FormData]) { f => complete(f.fields.size.toString) }
+      }
+      Post("/", form(3)) ~> route ~> check {
+        responseAs[String] shouldEqual "3"
+      }
+      Post("/", form(4)) ~> route ~> check {
+        rejection shouldBe a[ValidationRejection]
+      }
+    }
+    "not limit multipart forms by field count" in {
+      val parts = (1 to 4).map(i => s"f$i" -> HttpEntity("v")).toMap
+      Post("/", Multipart.FormData(parts)) ~> withLimit(3)(formFieldMap { m => complete(m.size.toString) }) ~> check {
+        responseAs[String] shouldEqual "4"
+      }
+    }
+  }
 }
