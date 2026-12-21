@@ -186,7 +186,7 @@ private[http2] object HttpMessageRendering {
     short.map(c => if (c == '\u2028' || c == '\u2029') "\\u%04x".format(c.toInt) else akka.http.impl.engine.parsing.escape(c)).mkString
   }
 
-  /** Logs a short name and value with control characters escaped, so field content cannot forge log lines or leak secrets. */
+  /** Logs the field name and the first characters of the value, escaped so field content cannot forge log lines. */
   private def logSuppressed(log: LoggingAdapter, kind: String, name: String, value: String, reason: String, warn: Boolean): Unit = {
     val template = "Explicitly set HTTP {} '{}' with value '{}' is ignored, {}"
     if (warn) log.warning(template, kind, escapedForLog(name), escapedForLog(value), reason)
@@ -237,8 +237,12 @@ private[http2] object HttpMessageRendering {
       else {
         val value = HttpMessageRendering.trimFieldValue(h.value)
         if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { invalidFieldDebug(h, invalidValueReason); false }
-        else if (HttpMessageRendering.isEngineManagedField(name, value)) { suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly"); false }
-        else {
+        else if (HttpMessageRendering.isEngineManagedField(name, value)) {
+          // a proxy may forward te, so that one is only logged at debug
+          if (name == "te") invalidFieldDebug(h, "its value is not 'trailers'")
+          else suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly")
+          false
+        } else {
           headerPairs += name -> value
           true
         }
