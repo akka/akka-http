@@ -111,7 +111,7 @@ private[engine] final class HttpHeaderParser private (
   def parseHeaderLine(input: ByteString, lineStart: Int = 0)(cursor: Int = lineStart, nodeIx: Int = 0): Int = {
     def startValueBranch(rootValueIx: Int, valueParser: HeaderValueParser) = {
       val (header, endIx) = valueParser(this, input, cursor, onIllegalHeader)
-      if (valueParser.cachingEnabled)
+      if (valueParser.cachingEnabled && !containsNul(input, cursor, endIx))
         try {
           val valueIx = newValueIndex // compute early in order to trigger OutOfTrieSpaceExceptions before any change
           unshareIfRequired()
@@ -188,11 +188,18 @@ private[engine] final class HttpHeaderParser private (
       }
     else fail(s"HTTP header name exceeds the configured limit of ${limit - start - 1} characters", StatusCodes.RequestHeaderFieldsTooLarge)
 
+  // a NUL byte in a cache key would collide with the trie's end marker
+  private def containsNul(input: ByteString, from: Int, until: Int): Boolean = {
+    var i = from
+    while (i < until && input(i) != 0) i += 1
+    i < until
+  }
+
   @tailrec
   private def parseHeaderValue(input: ByteString, valueStart: Int, branch: ValueBranch)(cursor: Int = valueStart, nodeIx: Int = branch.branchRootNodeIx): Int = {
     def parseAndInsertHeader() = {
       val (header, endIx) = branch.parser(this, input, valueStart, onIllegalHeader)
-      if (branch.spaceLeft)
+      if (branch.spaceLeft && !containsNul(input, valueStart, endIx))
         try {
           insert(input, header)(cursor, endIx, nodeIx, colonIx = 0)
           values(branch.valueIx) = branch.withValueCountIncreased
