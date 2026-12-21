@@ -98,8 +98,12 @@ private[http2] object HttpMessageRendering {
    * Mutates `headerPairs` adding headers related to content (type and length).
    */
   def addContentHeaders(headerPairs: VectorBuilder[(String, String)], entity: HttpEntity, log: LoggingAdapter): Unit = {
-    if (entity.contentType ne ContentTypes.NoContentType)
-      headerPairs += "content-type" -> entity.contentType.toString
+    if (entity.contentType ne ContentTypes.NoContentType) {
+      val value = trimFieldValue(entity.contentType.toString)
+      // an invalid content type is dropped like any other invalid field, the other streams of the connection are not affected
+      if (isValidRenderedFieldValue(value)) headerPairs += "content-type" -> value
+      else logSuppressed(log, "header", "content-type", value, invalidValueReason, warn = false)
+    }
     entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
   }
 
@@ -165,21 +169,28 @@ private[http2] object HttpMessageRendering {
       case (name, value) =>
         val reason =
           if (!isValidRenderedFieldName(name)) "it is not a valid HTTP/2 field name"
-          else if (!isValidRenderedFieldValue(value)) "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"
+          else if (!isValidRenderedFieldValue(value)) invalidValueReason
           else if (isEngineManagedField(name, value)) "it is managed by the HTTP/2 engine and must not be set explicitly"
           else null
         if (reason ne null) logSuppressed(log, "trailer", name, value, reason, warn = false)
         reason eq null
     }.toVector
 
-  private val maxLoggedValueLength = 40
+  private val invalidValueReason = "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"
 
-  /** Logs name and a short value with control characters escaped, so field content cannot forge log lines or leak secrets. */
+  private val maxLoggedLength = 40
+
+  private def escapedForLog(s: String): String = {
+    val short = if (s.length > maxLoggedLength) s.take(maxLoggedLength) + "..." else s
+    // U+2028 and U+2029 are line separators that Character.isISOControl does not cover
+    short.map(c => if (c == '\u2028' || c == '\u2029') "\\u%04x".format(c.toInt) else akka.http.impl.engine.parsing.escape(c)).mkString
+  }
+
+  /** Logs a short name and value with control characters escaped, so field content cannot forge log lines or leak secrets. */
   private def logSuppressed(log: LoggingAdapter, kind: String, name: String, value: String, reason: String, warn: Boolean): Unit = {
-    val shortValue = if (value.length > maxLoggedValueLength) value.take(maxLoggedValueLength) + "..." else value
     val template = "Explicitly set HTTP {} '{}' with value '{}' is ignored, {}"
-    if (warn) log.warning(template, kind, RequestParsing.escaped(name), RequestParsing.escaped(shortValue), reason)
-    else log.debug(template, kind, RequestParsing.escaped(name), RequestParsing.escaped(shortValue), reason)
+    if (warn) log.warning(template, kind, escapedForLog(name), escapedForLog(value), reason)
+    else log.debug(template, kind, escapedForLog(name), escapedForLog(value), reason)
   }
 
   def renderHeaders(
@@ -214,6 +225,9 @@ private[http2] object HttpMessageRendering {
     def invalidFieldDebug(h: HttpHeader, msg: String): Unit =
       logSuppressed(log, "header", h.name, h.value, msg, warn = false)
 
+    def duplicateFieldDebug(h: HttpHeader): Unit =
+      logSuppressed(log, "header", h.name, h.value, "the field was already set by an earlier header", warn = false)
+
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
     // returns whether the field was added
@@ -222,7 +236,7 @@ private[http2] object HttpMessageRendering {
       if (!HttpMessageRendering.isValidRenderedFieldName(name)) { invalidFieldDebug(h, "it is not a valid HTTP/2 field name"); false }
       else {
         val value = HttpMessageRendering.trimFieldValue(h.value)
-        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { invalidFieldDebug(h, "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"); false }
+        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { invalidFieldDebug(h, invalidValueReason); false }
         else if (HttpMessageRendering.isEngineManagedField(name, value)) { suppressionWarning(h, "it is managed by the HTTP/2 engine and must not be set explicitly"); false }
         else {
           headerPairs += name -> value
@@ -237,13 +251,13 @@ private[http2] object HttpMessageRendering {
       if ((header.renderInResponses && isServer) || (header.renderInRequests && !isServer)) {
         header match {
           case x: Server if isServer =>
-            peerIdSeen |= addHeader(x)
+            if (peerIdSeen) duplicateFieldDebug(x) else peerIdSeen = addHeader(x)
 
           case x: `User-Agent` if !isServer =>
-            peerIdSeen |= addHeader(x)
+            if (peerIdSeen) duplicateFieldDebug(x) else peerIdSeen = addHeader(x)
 
           case x: Date if isServer =>
-            dateSeen |= addHeader(x)
+            if (dateSeen) duplicateFieldDebug(x) else dateSeen = addHeader(x)
 
           case x if RequestParsing.isLegacyConnectionField(x.lowercaseName) =>
             // proxies often forward these, so not a warning
@@ -285,8 +299,11 @@ private[http2] object HttpMessageRendering {
 
     if (shouldRenderAutoHeaders && !peerIdSeen) {
       peerIdHeader match {
-        case Some(peerIdTuple) => headerPairs += peerIdTuple
-        case None              =>
+        case Some((name, rawValue)) =>
+          val value = trimFieldValue(rawValue)
+          if (isValidRenderedFieldValue(value)) headerPairs += name -> value
+          else logSuppressed(log, "header", name, value, invalidValueReason, warn = false)
+        case None =>
       }
     }
 

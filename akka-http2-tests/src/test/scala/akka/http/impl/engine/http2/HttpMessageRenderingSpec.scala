@@ -10,7 +10,8 @@ import akka.http.shaded.com.twitter.hpack.{ Decoder, Encoder, HeaderListener }
 import akka.event.{ LoggingAdapter, NoLogging }
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model.headers._
-import akka.http.scaladsl.model.{ ContentType, ContentTypes, DateTime, HttpCharset, HttpCharsets, HttpEntity, HttpHeader, MediaType, TransferEncodings }
+import akka.util.ByteString
+import akka.http.scaladsl.model.{ ContentType, ContentTypes, DateTime, HttpCharsets, HttpEntity, HttpHeader, MediaType, TransferEncodings }
 
 import scala.collection.immutable.Seq
 import scala.collection.immutable.VectorBuilder
@@ -411,11 +412,9 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       contentTypeFields(HttpEntity(ct, "a")).map(_._1) shouldEqual Seq("content-length")
     }
 
-    "be trimmed when the charset name has surrounding whitespace" in {
-      val ct = ContentType(akka.http.scaladsl.model.MediaTypes.`text/plain`, HttpCharset.custom(" utf-8 \t"))
-      val value = contentTypeFields(HttpEntity(ct, "a")).find(_._1 == "content-type").get._2
-      value should not endWith " "
-      value should not endWith "\t"
+    "be trimmed when the media type has trailing whitespace" in {
+      val ct = ContentType(MediaType.customBinary("application", "x \t", MediaType.Compressible))
+      contentTypeFields(HttpEntity(ct, ByteString("a"))).find(_._1 == "content-type").get._2 shouldEqual "application/x"
     }
 
     "be logged escaped at debug level when dropped" in {
