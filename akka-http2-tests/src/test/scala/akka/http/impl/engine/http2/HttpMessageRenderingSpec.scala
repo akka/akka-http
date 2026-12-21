@@ -4,7 +4,9 @@
 
 package akka.http.impl.engine.http2
 
+import java.io.{ ByteArrayInputStream, ByteArrayOutputStream }
 import java.time.format.DateTimeFormatter
+import akka.http.shaded.com.twitter.hpack.{ Decoder, Encoder, HeaderListener }
 import akka.event.NoLogging
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model.headers._
@@ -199,6 +201,69 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       rendered.map(_._1) should contain only "x-ok"
     }
 
+  }
+
+  "Rendered values on the wire" should {
+    // chars above 0xFF are truncated to their low byte by HPACK: U+010D -> CR, U+010A -> LF, U+0100 -> NUL
+    val sneaky = Seq("v\u010D\u010Aset-cookie: admin=1", "a\u0100b", "a\u4F60", "\u010A", "a\u0101\u010D")
+
+    def decode(pairs: Seq[(String, String)], huffman: Boolean): Seq[(String, String)] = {
+      val ctor = classOf[Encoder].getDeclaredConstructor(classOf[Int], classOf[Boolean], classOf[Boolean], classOf[Boolean])
+      ctor.setAccessible(true)
+      val encoder = ctor.newInstance(Int.box(4096), Boolean.box(false), Boolean.box(huffman), Boolean.box(!huffman))
+      val bos = new ByteArrayOutputStream()
+      pairs.foreach { case (n, v) => encoder.encodeHeader(bos, n, v, false) }
+      val out = Vector.newBuilder[(String, String)]
+      val decoder = new Decoder(8192, 4096)
+      decoder.decode(new ByteArrayInputStream(bos.toByteArray), new HeaderListener {
+        def addHeader(name: String, value: String, parsed: AnyRef, sensitive: Boolean): AnyRef = { out += (name -> value); parsed }
+      })
+      out.result()
+    }
+
+    def noControlBytes(pairs: Seq[(String, String)]) =
+      Seq(true, false).foreach { huffman =>
+        decode(pairs, huffman).foreach {
+          case (_, value) => value.filter(c => c == 0 || c == '\r' || c == '\n') shouldBe empty
+        }
+      }
+
+    "not carry CR, LF or NUL for values with characters above 0xFF in headers" in {
+      sneaky.foreach { value =>
+        val builder = new VectorBuilder[(String, String)]
+        renderServerHeaders(Seq(RawHeader("x-a", value)), builder)
+        builder.result().exists(_._1 == "x-a") shouldBe false
+        noControlBytes(builder.result())
+      }
+    }
+
+    "not carry CR, LF or NUL for values with characters above 0xFF in trailers" in {
+      val pairs = HttpMessageRendering.trailerPairs(sneaky.map("x-a" -> _) :+ ("x-ok" -> "fine"))
+      pairs.map(_._1) should contain only "x-ok"
+      noControlBytes(pairs)
+    }
+
+    "keep a value with characters up to 0xFF" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader("x-a", "caf\u00E9")), builder)
+      builder.result().filter(_._1 == "x-a") shouldEqual Seq("x-a" -> "caf\u00E9")
+    }
+  }
+
+  "Rendered values with surrounding whitespace" should {
+    "be trimmed in headers" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader("x-ws", " v "), RawHeader("x-tab", "\t v w\t"), RawHeader("x-empty", " \t ")), builder)
+      val out = builder.result().toMap
+      out("x-ws") shouldEqual "v"
+      out("x-tab") shouldEqual "v w"
+      out("x-empty") shouldEqual ""
+    }
+
+    "be trimmed in trailers" in {
+      HttpMessageRendering.trailerPairs(Seq("x-ws" -> " v ", "x-tab" -> "\tv\t", "x-in" -> "a b")) shouldEqual
+        Seq("x-ws" -> "v", "x-tab" -> "v", "x-in" -> "a b")
+    }
   }
 
   private def renderClientHeaders(headers: immutable.Seq[HttpHeader], builder: VectorBuilder[(String, String)], peerIdHeader: Option[(String, String)] = None): Unit =
