@@ -75,6 +75,17 @@ class Http2MaxContentLengthSpec extends AkkaSpecWithMaterializer("""
         sendPost(binding, undeclared(40)).status should ===(StatusCodes.OK)
       }
     }
+    "accept a request between max-to-strict-bytes and max-content-length" in {
+      withServer(limitUndeclared = true, maxContentLength = 200) { binding =>
+        sendPost(binding, undeclared(100)).status should ===(StatusCodes.OK)
+        sendPost(binding, declared(100)).status should ===(StatusCodes.OK)
+      }
+    }
+    "respond with 413 for a request above max-content-length that is above max-to-strict-bytes" in {
+      withServer(limitUndeclared = true, maxContentLength = 200) { binding =>
+        sendPost(binding, undeclared(205)).status should ===(StatusCodes.ContentTooLarge)
+      }
+    }
     "respond with 413 when collecting an entity without declared content-length over max-to-strict-bytes" in {
       withServer(limitUndeclared = false) { binding =>
         sendPost(binding, undeclared(100)).status should ===(StatusCodes.ContentTooLarge)

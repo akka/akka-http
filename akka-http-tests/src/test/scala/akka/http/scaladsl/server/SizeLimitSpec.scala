@@ -12,6 +12,8 @@ import akka.http.scaladsl.coding.{ Coders, Decoder }
 import akka.http.scaladsl.model.HttpEntity.Chunk
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings, `Content-Encoding` }
+import akka.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings, ServerSettings }
+import akka.http.scaladsl.unmarshalling.Unmarshal
 import akka.http.scaladsl.server.Directives._
 import akka.stream.Materializer
 import akka.stream.scaladsl.{ Flow, Source }
@@ -257,6 +259,63 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
     "accept entities bigger than configured with akka.http.parsing.max-content-length" in {
       Http().singleRequest(Post(s"http:/${binding.localAddress}/withoutSizeLimit", entityOfSize(maxContentLength + 1)))
         .futureValue.status shouldEqual StatusCodes.OK
+    }
+  }
+
+  "a route on a server with max-content-length between max-content-length and max-to-strict-bytes" should {
+    val route = path("between") {
+      post {
+        entity(as[String]) { e =>
+          complete(s"Got ${e.length}")
+        }
+      }
+    }
+    def bindWith(maxLength: Long) = {
+      val settings = ServerSettings(system)
+      Http().newServerAt("localhost", port = 0)
+        .withSettings(settings.withParserSettings(settings.parserSettings.withMaxContentLength(maxLength)))
+        .bind(route).futureValue
+    }
+    val binding = bindWith(maxToStrictBytes + 800)
+    val infiniteBinding = bindWith(Long.MaxValue)
+
+    "accept a chunked request above max-to-strict-bytes and below max-content-length" in {
+      val response = Http().singleRequest(Post(s"http:/${binding.localAddress}/between", chunkedEntityOfSize(maxToStrictBytes + 300))).futureValue
+      response.status shouldEqual StatusCodes.OK
+      Unmarshal(response).to[String].futureValue shouldEqual s"Got ${maxToStrictBytes + 300}"
+    }
+    "accept a request with declared length above max-to-strict-bytes and below max-content-length" in {
+      Http().singleRequest(Post(s"http:/${binding.localAddress}/between", entityOfSize(maxToStrictBytes + 300)))
+        .futureValue.status shouldEqual StatusCodes.OK
+    }
+    "reject a request above max-content-length" in {
+      Http().singleRequest(Post(s"http:/${binding.localAddress}/between", chunkedEntityOfSize(maxToStrictBytes + 801)))
+        .futureValue.status shouldEqual StatusCodes.ContentTooLarge
+    }
+    "accept a chunked request above max-to-strict-bytes when max-content-length is infinite" in {
+      Http().singleRequest(Post(s"http:/${infiniteBinding.localAddress}/between", chunkedEntityOfSize(maxToStrictBytes + 300)))
+        .futureValue.status shouldEqual StatusCodes.OK
+    }
+  }
+
+  "a client with a raised max-content-length" should {
+    val route = path("response") {
+      get {
+        complete(HttpEntity.Chunked.fromData(ContentTypes.`text/plain(UTF-8)`, byteSource(maxToStrictBytes + 300)))
+      }
+    }
+    val binding = Http().newServerAt("localhost", port = 0).bind(route).futureValue
+    val clientSettings = ClientConnectionSettings(system).withParserSettings(ClientConnectionSettings(system).parserSettings.withMaxContentLength(maxToStrictBytes + 800))
+    val poolSettings = ConnectionPoolSettings(system).withConnectionSettings(clientSettings)
+
+    "unmarshal a chunked response above max-to-strict-bytes from the pool" in {
+      val response = Http().singleRequest(Get(s"http:/${binding.localAddress}/response"), settings = poolSettings).futureValue
+      Unmarshal(response).to[String].futureValue.length shouldEqual (maxToStrictBytes + 300)
+    }
+    "unmarshal a chunked response above max-to-strict-bytes from an outgoing connection" in {
+      val flow = Http().connectionTo("localhost").toPort(binding.localAddress.getPort).withClientConnectionSettings(clientSettings).http()
+      val response = Source.single(Get("/response")).via(flow).runWith(akka.stream.scaladsl.Sink.head).futureValue
+      Unmarshal(response).to[String].futureValue.length shouldEqual (maxToStrictBytes + 300)
     }
   }
 
