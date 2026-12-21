@@ -1075,6 +1075,31 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
+      "with a request line without a version" in new Test {
+        for (split <- Seq(false, true))
+          withClue(s"split=$split: ") {
+            firstOutput(s"GET /${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(HttpVersionNotSupported, _) =>
+            }
+          }
+      }
+
+      "with a NUL byte in a header value in the warn mode, followed by a second message" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); name <- Seq("X-A", "Content-Type"))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            val msg = s"GET / HTTP/1.1${newLine}$name: a\u0000b${newLine}Host: x${newLine}${newLine}"
+            val next = s"GET / HTTP/1.1${newLine}$name: ab${newLine}Host: y${newLine}${newLine}"
+            withClue(s"mode $m header $name: ") {
+              val out = Source(List(msg, next, msg, next).map(m => SessionBytes(TLSPlacebo.dummySession, ByteString(m.getBytes("ISO-8859-1")))))
+                .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+              out.collect { case r: RequestStart => r.headers.last.value } shouldEqual Seq("x", "y", "x", "y")
+            }
+          }
+      }
+
       "with a bare CR or a tab in the request target" in new Test {
         for (bad <- Seq("/a\rb", "/a\tb"); split <- Seq(false, true))
           withClue(s"target ${bad.map(c => c.toInt)} split=$split: ") {

@@ -653,6 +653,26 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
       }
 
+      "a NUL byte in a header value in the warn and ignore modes, followed by a second message" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); name <- Seq("X-A", "Content-Type"))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            val msg = s"HTTP/1.1 200 OK${newLine}$name: a\u0000b${newLine}Server: x${newLine}Content-Length: 0${newLine}${newLine}"
+            val next = s"HTTP/1.1 200 OK${newLine}$name: ab${newLine}Server: y${newLine}Content-Length: 0${newLine}${newLine}"
+            withClue(s"mode $m header $name: ") {
+              val headerParser = HttpHeaderParser(parserSettings, system.log)
+              val out = List(msg, next, msg, next).map { m =>
+                val parser = new HttpResponseParser(parserSettings, headerParser)
+                parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+                parser.parseSessionBytes(SessionBytes(TLSPlacebo.dummySession, ByteString(m.getBytes("ISO-8859-1"))))
+              }
+              out.collect { case r: ResponseStart => r.headers.find(_.name == "Server").get.value } shouldEqual Seq("x", "y", "x", "y")
+            }
+          }
+      }
+
       "a bare CR in the reason phrase" in new Test {
         for (reason <- Seq("Foo\rBar", "\rFoo", "Foo\r") if newLine == "\r\n" || !reason.endsWith("\r"); split <- Seq(false, true))
           withClue(s"reason ${reason.map(_.toInt)} split=$split: ") {
