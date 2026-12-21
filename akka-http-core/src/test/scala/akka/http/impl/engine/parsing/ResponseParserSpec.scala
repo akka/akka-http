@@ -639,6 +639,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           400: StatusCode, ErrorInfo("Illegal response status code"))))
       }
 
+      "illegal characters in a header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foobar", "foo\tba\rr" -> "foo bar", "a\rb\u00E9" -> "ab\u00E9"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split value $v: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}X-A: $v${newLine}X-B: b${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+                case ResponseStart(_, _, _, hs, _, _) if hs.map(_.name) == List("X-A", "X-B") && hs.head.value == expected && hs(1).value == "b" =>
+              }
+            }
+          }
+      }
+
       "a DEL character in a header value" in new Test {
         Seq("HTTP/1.1 200 OK\r\nX-Fancy: foo\u007Fbar\r\nContent-Length: 0\r\n\r\n") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode, ErrorInfo("Illegal character '\\u007f' in header value"))))

@@ -1052,6 +1052,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
       }
 
+      "with illegal characters in a header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foobar", "foo\tba\rr" -> "foo bar", "a\rb\u00E9" -> "ab\u00E9"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split value $v: ") {
+              firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+                case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(_.name) == List("X-A", "X-B", "Host") && hs.head.value == expected && hs(1).value == "b" =>
+              }
+            }
+          }
+      }
+
       "with a DEL or NUL character in a header value" in new Test {
         "GET / HTTP/1.1\r\nX-Fancy: foo\u007Fbar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
         "GET / HTTP/1.1\r\nX-Fancy: foo\u0000bar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u0000' in header value"))

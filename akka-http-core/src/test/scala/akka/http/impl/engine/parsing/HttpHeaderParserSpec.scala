@@ -217,6 +217,30 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       parser.formatSizes shouldEqual sizes
     }
 
+    "drop illegal characters from a header value in the warn and ignore modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
+        (value, expected) <- Seq(
+          "foo\rbar" -> "foobar",
+          "foo\u0001bar" -> "foobar",
+          "\rfoo" -> "foo",
+          "foo\r" -> "foo",
+          "a\rb\rc" -> "abc",
+          "foo\u007Fbar" -> "foobar",
+          "foo\tba\rr" -> "foo bar",
+          "fo\rob\tar" -> "foob ar",
+          "a\r\u00E9b" -> "a\u00E9b",
+          "a\u00E9b\rc" -> "a\u00E9bc",
+          "a\r b\n c" -> "a b c")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderValueProcessingMode = mode)) {
+        withClue(s"mode $mode value ${value.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
+          val (ix, header) = parseLine(s"X-Fancy: $value${newLine}X-Next: n${newLine}x")
+          header shouldEqual RawHeader("X-Fancy", expected)
+          ix shouldEqual ByteString(s"X-Fancy: $value${newLine}").length
+        }
+      }
+    }
+
     "keep a UTF-8 lead byte without enough continuation bytes as one character and end the line at the terminator" in new TestSetup() {
       def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
       for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b")) {
