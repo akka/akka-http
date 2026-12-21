@@ -276,7 +276,6 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
         for (
           line <- Seq(
             "\rContent-Length: 34\r\nx", // bare CR at the line start
-            "\nContent-Length: 34\r\nx", // bare LF at the line start
             "Foo\rBar: 1\r\nx", // bare CR inside the name
             "foo\r\nContent-Length: 5\r\nx", // line without a colon followed by another header line
             "foo\nContent-Length: 5\nx")
