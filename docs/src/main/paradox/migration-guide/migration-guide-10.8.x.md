@@ -228,3 +228,23 @@ On the server, no response is sent on that stream. The buffered request data is 
 A request that was still being collected for a strict entity is not dispatched to the route. If the route already received the request and has not answered yet, the stream keeps counting against `max-concurrent-streams` until the route answers, after the server reset the stream because the peer exceeded the stream-level window. The response is then dropped without sending anything. On other streams, a `RST_STREAM` from the peer frees the stream as before. On a stream that the server reset after the exceeded window, the peer's `RST_STREAM` is ignored and the stream keeps its slot until the route answers.
 
 On the client, the request entity that is still being sent on that stream is cancelled, the response entity fails, and the stream is free for the next request at once. Before, the client kept sending the request entity.
+
+## WebSocket `toStrict` limit
+
+Since Akka HTTP 10.8.1, `toStrict` on `TextMessage` and `BinaryMessage` fails with an `EntityStreamException` if the
+message is larger than `akka.http.parsing.max-to-strict-bytes`, as `HttpEntity.toStrict` does. The default is `8m`.
+Before, `toStrict` collected a message of any size.
+
+* The limit counts bytes. For text messages it counts the bytes of the UTF-8 encoding.
+* The limit also applies to messages that are already strict, so the result does not depend on how the message was split into frames.
+* The Java method `toStrict(timeoutMillis, materializer)` applies the same default limit.
+* `toStrict` without an explicit limit reads the setting from `akka.http.parsing` only. It does not follow
+  `akka.http.server.parsing.max-to-strict-bytes` or `akka.http.client.parsing.max-to-strict-bytes`.
+
+To accept larger messages, raise the limit or pass an explicit limit:
+
+```
+akka.http.parsing.max-to-strict-bytes = 32m
+```
+
+The new overload `toStrict(timeout, maxBytes)` takes the limit as an argument.
