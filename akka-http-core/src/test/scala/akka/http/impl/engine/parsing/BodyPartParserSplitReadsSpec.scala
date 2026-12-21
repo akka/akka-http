@@ -37,7 +37,7 @@ class BodyPartParserSplitReadsSpec extends AkkaSpecWithMaterializer {
 
   private def reads(input: String, sizes: Seq[Int]): Seq[ByteString] = {
     val bytes = ByteString(input, "ISO-8859-1")
-    val sizesIt = sizes.iterator ++ Iterator.continually(Int.MaxValue)
+    val sizesIt = Iterator.continually(sizes).flatten
     Iterator.unfold(bytes) { rest =>
       if (rest.isEmpty) None else { val (a, b) = rest.splitAt(sizesIt.next()); Some((a, b)) }
     }.toVector
@@ -64,6 +64,13 @@ class BodyPartParserSplitReadsSpec extends AkkaSpecWithMaterializer {
     "find an LF close delimiter in the preamble before the line ending is known (2)" in {
       checkSplitIndependent("a", "mfr?5Z\n--a--\n\r--a\n. wOE,sTfj", "")
       render("a", reads("mfr?5Z\n--a--\n\r--a\n. wOE,sTfj", Seq(4))) shouldEqual ""
+    }
+    "ignore an LF close delimiter in the preamble when the line ending turns out to be CRLF" in {
+      val input = "xy\n--a--\r\n--a\r\n\r\nbody\r\n--a--"
+      render("a", Seq(ByteString(input, "ISO-8859-1"))) shouldEqual "[part body]"
+      // entity chunks depend on the reads, so join them
+      render("a", reads(input, Seq(1))).replace("><", "") shouldEqual "[part]<body>"
+      render("a", reads(input, Seq(3))).replace("><", "") shouldEqual "[part]<body>"
     }
     "emit an empty first part once when the next delimiter is split (boundary -)" in {
       checkSplitIndependent("-", "\r\n---\r\n-----", "[part ]")
