@@ -211,6 +211,24 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
           .to[Multipart.General] should haveParts(
             Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "body content")))
       }
+      "a close delimiter as first delimiter, in one-byte reads" in {
+        // the preamble text decides the line ending, then only the close delimiter follows
+        val content = s"12345${lineFeed}preamble${lineFeed}--12345--"
+        val chunks = content.map(c => ByteString(c.toString))
+        Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "12345", content.length.toLong, Source(chunks)))
+          .to[Multipart.General] should haveParts()
+      }
+      "a part after a long preamble, split into reads at every offset of the delimiter" in {
+        val preamble = "x" * 200
+        val content = s"$preamble${lineFeed}--12345${lineFeed}${lineFeed}body${lineFeed}--12345--"
+        val delimiterStart = preamble.length
+        (delimiterStart to content.length).foreach { splitAt =>
+          val chunks = Vector(content.take(splitAt), content.drop(splitAt)).filter(_.nonEmpty).map(ByteString(_))
+          Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "12345", content.length.toLong, Source(chunks)))
+            .to[Multipart.General] should haveParts(
+              Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "body")))
+        }
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed` withBoundary "simple boundary",
@@ -252,7 +270,7 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
       }
       "a large body without a boundary arriving in many small chunks (bounded, linear-time search)" in {
         // Searching for the first boundary must stay linear in the input size. With a super-linear search
-        // this body does not finish within the deadline below (at this size it took far longer than 20s).
+        // this body does not finish within the deadline below. The parser finishes in milliseconds.
         val chunkCount = 1200
         val chunkSize = 1460
         val chunk = ByteString(Array.fill[Byte](chunkSize)('x')) // no boundary bytes

@@ -138,8 +138,9 @@ private[http] final class BodyPartParser(
           rec(0)
         } catch {
           case NotEnoughDataException =>
-            // The discarded preamble is dropped, keeping only the tail that could still begin a boundary.
-            // This bounds the retained buffer and the per-read scan, so the search stays linear in the input.
+            // Keep only the tail that could still begin a boundary: the whole needle plus the byte after it,
+            // because isEndOfLine or doubleDash can run out of data on that byte. For LF this is the exact minimum.
+            // compact stops the tail from keeping the array of the last read alive.
             val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
             val dropEnd = input.length - keep
             if (dropEnd > 0) continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
