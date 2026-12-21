@@ -178,7 +178,8 @@ private[engine] final class HttpHeaderParser private (
       (byteChar(input, ix), settings.illegalResponseHeaderNameProcessingMode) match {
         case (':', _) => ix
         case (c, _) if tchar(c) => scanHeaderNameAndReturnIndexOfColon(input, start, limit)(ix + 1)
-        case (c @ ('\r' | '\n'), _) => fail(s"Illegal character '${escape(c)}' in header name")
+        // CR and LF end a line, NUL would collide with the trie's end marker
+        case (c @ ('\r' | '\n' | '\u0000'), _) => fail(s"Illegal character '${escape(c)}' in header name")
         case (c, IllegalResponseHeaderNameProcessingMode.Error) => fail(s"Illegal character '${escape(c)}' in header name")
         case (c, IllegalResponseHeaderNameProcessingMode.Warn) =>
           log.warning(s"Header key contains illegal character '${escape(c)}'")
