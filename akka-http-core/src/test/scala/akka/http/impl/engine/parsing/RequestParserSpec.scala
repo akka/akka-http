@@ -1089,6 +1089,15 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
+      "with a bare CR in a header value in the error mode" in new Test {
+        for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
+          withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {
+            firstOutput(s"GET / HTTP/1.1${newLine}$name: $v${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
       "with a request line without a version" in new Test {
         for (split <- Seq(false, true))
           withClue(s"split=$split: ") {

@@ -687,6 +687,15 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
       }
 
+      "a bare CR in a header value in the error mode" in new Test {
+        for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
+          withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {
+            firstOutput(s"HTTP/1.1 200 OK${newLine}$name: $v${newLine}Server: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(_, _) =>
+            }
+          }
+      }
+
       "a bare CR in the reason phrase" in new Test {
         for (reason <- Seq("Foo\rBar", "\rFoo", "Foo\r") if newLine == "\r\n" || !reason.endsWith("\r"); split <- Seq(false, true))
           withClue(s"reason ${reason.map(_.toInt)} split=$split: ") {

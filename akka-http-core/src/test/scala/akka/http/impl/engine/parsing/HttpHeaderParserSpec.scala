@@ -217,6 +217,25 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       parser.formatSizes shouldEqual sizes
     }
 
+    "reject a bare CR in a header value in the error mode, for raw and modeled headers, cold and warm" in {
+      for {
+        name <- Seq("X-A", "Fancy", "Content-Length", "Content-Type", "Host", "Connection", "Transfer-Encoding", "Server", "Accept")
+        value <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y", "text/plain\rX: y", "a\rb", "a \rb")
+        warm <- Seq(false, true)
+      } new TestSetup() {
+        withClue(s"header $name value ${value.replace("\r", "<CR>")} warm=$warm: ") {
+          if (warm) {
+            val ok = if (name == "Content-Length") "5" else "text/plain"
+            parseLine(s"$name: $ok${newLine}x")
+            parseLine(s"$name: $ok${newLine}x")
+          }
+          val result = scala.util.Try(parseLine(s"$name: $value${newLine}x"))
+          result.isFailure shouldEqual true
+          result.failed.get shouldBe a[ParsingException]
+        }
+      }
+    }
+
     "drop illegal characters from a header value in the warn and ignore modes" in {
       for {
         mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
