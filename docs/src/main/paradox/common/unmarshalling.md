@@ -74,8 +74,9 @@ The default is read from the shared `akka.http.parsing` section only. The unmars
 They do change `toStrictEntity`, `extractStrictEntity` and the form field directives, which collect through
 `toStrictEntity`.
 
-Transforming the data bytes of an entity, for example with `transformDataBytes`, removes its limit, so the default
-applies to the result. Use `withSizeLimit` or `withoutSizeLimit` on the transformed entity to set one.
+Transforming the data bytes of an entity, for example with `transformDataBytes`, keeps the earlier limit, and the
+default applies on top of it, as for any entity without an explicit limit. Only a later `withSizeLimit` or
+`withoutSizeLimit` on the transformed entity replaces the earlier limit and the default.
 
 The unmarshallers in the JSON and XML support modules use the default as well, but they refer to
 `Unmarshaller.byteStringUnmarshaller` or `byteArrayUnmarshaller` directly. A local implicit unmarshaller
