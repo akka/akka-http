@@ -3216,19 +3216,27 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       "reject SETTINGS_MAX_FRAME_SIZE below the allowed minimum with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MinFrameSize - 1)
         network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        network.expectNoBytes(100.millis) // rejected SETTINGS must not be acknowledged
       }
       "reject SETTINGS_MAX_FRAME_SIZE above the allowed maximum with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MaxFrameSize + 1)
         network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        network.expectNoBytes(100.millis) // rejected SETTINGS must not be acknowledged
       }
       "reject SETTINGS_MAX_FRAME_SIZE of 0xFFFFFFFF with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         // 0xFFFFFFFF is -1 as a signed Int; it must not reach the send path
         network.sendSETTING(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, -1)
         network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        network.expectNoBytes(100.millis) // rejected SETTINGS must not be acknowledged
       }
       "reject SETTINGS_ENABLE_PUSH with a value other than 0 or 1 with PROTOCOL_ERROR" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendSETTING(SettingIdentifier.SETTINGS_ENABLE_PUSH, 2)
         network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        network.expectNoBytes(100.millis) // rejected SETTINGS must not be acknowledged
+      }
+      "accept SETTINGS_ENABLE_PUSH of 1 from a client" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendSETTING(SettingIdentifier.SETTINGS_ENABLE_PUSH, 1)
+        network.expectSettingsAck()
       }
       "received SETTINGS_MAX_FRAME_SIZE should cause outgoing DATA to be chunked up into at-most-that-size parts " inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         val maxSize = Math.pow(2, 15).toInt // 32768, valid value (between 2^14 and 2^24 - 1)

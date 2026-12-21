@@ -51,6 +51,31 @@ class H2cUpgradeSpec extends AkkaSpecWithMaterializer("""
       testWith(settings)
     }
 
+    "continue with HTTP/1.1 when HTTP2-Settings has SETTINGS_MAX_FRAME_SIZE of 0xFFFFFFFF" in {
+      testDeclined(encode(Seq((SETTINGS_MAX_FRAME_SIZE, -1))))
+    }
+    "continue with HTTP/1.1 when HTTP2-Settings has SETTINGS_MAX_FRAME_SIZE below the minimum" in {
+      testDeclined(encode(Seq((SETTINGS_MAX_FRAME_SIZE, 100))))
+    }
+    "continue with HTTP/1.1 when HTTP2-Settings has SETTINGS_ENABLE_PUSH of 2" in {
+      testDeclined(encode(Seq((SETTINGS_ENABLE_PUSH, 2))))
+    }
+    "continue with HTTP/1.1 when HTTP2-Settings has an invalid SETTINGS_INITIAL_WINDOW_SIZE" in {
+      testDeclined(encode(Seq((SETTINGS_INITIAL_WINDOW_SIZE, -1))))
+    }
+
+    def testDeclined(settings: String): Unit = {
+      val upgradeRequest = s"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nHTTP2-Settings: $settings\r\n\r\n"
+      val frameProbe = Http2FrameProbe()
+
+      Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
+        .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+        .runWith(frameProbe.sink)
+
+      val expected = "HTTP/1.1 418 I'm a teapot"
+      frameProbe.plainDataProbe.expectBytes(expected.length).utf8String shouldBe expected
+    }
+
     def testWith(settings: String): Unit = {
       val upgradeRequest =
         s"""GET / HTTP/1.1
