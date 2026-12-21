@@ -156,8 +156,8 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
     }
   }
 
-  private def validUpgradeSetting(setting: Setting): Boolean =
-    Try(Http2Compliance.validateRemoteSetting(setting, receiverIsClient = false)).isSuccess
+  private def upgradeSettingError(setting: Setting): Option[String] =
+    Try(Http2Compliance.validateRemoteSetting(setting, receiverIsClient = false)).failed.toOption.map(_.getMessage)
 
   private def handleUpgradeRequests(
     handler:  HttpRequest => Future[HttpResponse],
@@ -177,7 +177,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
         upgradeSettings match {
           // Must be exactly one
-          case immutable.Seq(Success(settingsFromHeader)) if settingsFromHeader.forall(validUpgradeSetting) =>
+          case immutable.Seq(Success(settingsFromHeader)) if settingsFromHeader.forall(upgradeSettingError(_).isEmpty) =>
             // inject the actual upgrade request with a stream identifier of 1
             // https://http2.github.io/http2-spec/#rfc.section.3.2
             val injectedRequest = Source.single(req.addAttribute(Http2.streamId, 1))
@@ -200,8 +200,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                 )
               )
             )
-          case immutable.Seq(Success(_)) =>
-            log.warning("Invalid value in http2-settings header in upgrade, continuing with HTTP/1.1")
+          case immutable.Seq(Success(settingsFromHeader)) =>
+            val error = settingsFromHeader.iterator.flatMap(upgradeSettingError).next()
+            log.warning("Invalid value in http2-settings header in upgrade [{}], continuing with HTTP/1.1", error)
             handler(req)
           case immutable.Seq(Failure(e)) =>
             log.warning("Failed to parse http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)

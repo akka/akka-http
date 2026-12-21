@@ -35,9 +35,9 @@ private[http2] object Http2Compliance {
   def validateMaxFrameSize(value: Int): Unit = {
     import Http2Protocol.MinFrameSize
     import Http2Protocol.MaxFrameSize
-    // values above 2^31-1 are negative as Int
-    if (value < 0 || value < MinFrameSize) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, s"MAX_FRAME_SIZE MUST NOT be < than $MinFrameSize, attempted setting to: ${Integer.toUnsignedString(value)}!")
-    if (value > MaxFrameSize) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, s"MAX_FRAME_SIZE MUST NOT be > than $MaxFrameSize, attempted setting to: ${Integer.toUnsignedString(value)}!")
+    // values above 2^31-1 are negative as Int and below the minimum
+    if (value < MinFrameSize || value > MaxFrameSize)
+      throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, s"MAX_FRAME_SIZE MUST be between $MinFrameSize and $MaxFrameSize, attempted setting to: ${Integer.toUnsignedString(value)}!")
   }
 
   /**
