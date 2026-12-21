@@ -98,6 +98,8 @@ The server and client no longer send `keep-alive`, `proxy-connection` or `upgrad
 
 A server still answers a request that carries one of these fields with `400 Bad Request`, because RFC 9113 requires it.
 
+The server and client drop a header or trailer field that the application sets and that has an illegal name, or a value with NUL, CR, LF or a character above `U+00FF`. They remove leading and trailing spaces and tabs from the value of every field they send. A field set explicitly with a `Date`, `Server` or `User-Agent` header replaces the engine's field, but a `CustomHeader` with one of these names is dropped, as a `RawHeader` is.
+
 The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. HTTP/1 is not affected.
 
 The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.

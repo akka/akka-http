@@ -227,7 +227,7 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
 
     "drop te, connection and transfer-encoding from trailers" in {
       HttpMessageRendering.trailerPairs(Seq(
-        "te" -> "gzip", "Connection" -> "close", "Transfer-Encoding" -> "chunked", "x-ok" -> "fine")).map(_._1) shouldEqual Seq("x-ok")
+        "te" -> "gzip", "Connection" -> "close", "Transfer-Encoding" -> "chunked", "x-ok" -> "fine"), NoLogging).map(_._1) shouldEqual Seq("x-ok")
     }
 
     "still add the engine server and date fields when the model headers are dropped as invalid" in {
@@ -352,7 +352,7 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
     }
 
     "not carry CR, LF or NUL for values with characters above 0xFF in trailers" in {
-      val pairs = HttpMessageRendering.trailerPairs(sneaky.map("x-a" -> _) :+ ("x-ok" -> "fine"))
+      val pairs = HttpMessageRendering.trailerPairs(sneaky.map("x-a" -> _) :+ ("x-ok" -> "fine"), NoLogging)
       pairs.map(_._1) should contain only "x-ok"
       noControlBytes(pairs)
     }
@@ -375,7 +375,7 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
     }
 
     "be trimmed in trailers" in {
-      HttpMessageRendering.trailerPairs(Seq("x-ws" -> " v ", "x-tab" -> "\tv\t", "x-in" -> "a b")) shouldEqual
+      HttpMessageRendering.trailerPairs(Seq("x-ws" -> " v ", "x-tab" -> "\tv\t", "x-in" -> "a b"), NoLogging) shouldEqual
         Seq("x-ws" -> "v", "x-tab" -> "v", "x-in" -> "a b")
     }
   }
