@@ -368,8 +368,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           } else {
             if (!isClosed(substreamIn)) {
               cancel(substreamIn)
-              // The cancellation is delayed and meanwhile terminates the stage on upstream failure or completion,
-              // which would drop the queued GOAWAY. Ignore both until the cancellation takes effect.
+              // With a non-zero `stream-cancellation-delay` the cancellation takes effect late. Until then,
+              // upstream failure or completion would terminate the stage and drop the queued GOAWAY, so ignore both.
               setHandler(substreamIn, new InHandler {
                 override def onPush(): Unit = ()
                 override def onUpstreamFinish(): Unit = ()
