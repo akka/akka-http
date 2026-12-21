@@ -202,6 +202,41 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
             Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first pa\rrt, implicitly typed")),
             Multipart.General.BodyPart.Strict(HttpEntity(`application/octet-stream`, ByteString("second part, explicitly typed"))))
       }
+      "a part after a preamble larger than the boundary-search window, arriving in small chunks" in {
+        val preamble = "x" * 10000
+        val content =
+          s"${preamble}${lineFeed}--12345${lineFeed}${lineFeed}body content${lineFeed}--12345--"
+        val byteStrings = content.grouped(64).map(s => ByteString(s)).toVector
+        Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "12345", content.length.toLong, Source(byteStrings)))
+          .to[Multipart.General] should haveParts(
+            Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "body content")))
+      }
+      "a close delimiter as first delimiter, in one-byte reads" in {
+        // the preamble text decides the line ending, then only the close delimiter follows
+        val content = s"12345${lineFeed}preamble${lineFeed}--12345--"
+        val chunks = content.map(c => ByteString(c.toString))
+        Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "12345", content.length.toLong, Source(chunks)))
+          .to[Multipart.General] should haveParts()
+      }
+      "a part after a long preamble, split into reads at every offset of the delimiter" in {
+        val preamble = "x" * 200
+        val content = s"$preamble${lineFeed}--12345${lineFeed}${lineFeed}body${lineFeed}--12345--"
+        val delimiterStart = preamble.length
+        (delimiterStart to content.length).foreach { splitAt =>
+          val chunks = Vector(content.take(splitAt), content.drop(splitAt)).filter(_.nonEmpty).map(ByteString(_))
+          Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "12345", content.length.toLong, Source(chunks)))
+            .to[Multipart.General] should haveParts(
+              Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "body")))
+        }
+      }
+      "an LF close delimiter in the preamble, in reads split before the line ending is known" in {
+        Seq("J+mB3?(Eb\n--a--\n--a\n--a zGCC" -> 2, "mfr?5Z\n--a--\n\r--a\n. wOE,sTfj" -> 4).foreach {
+          case (content, readSize) =>
+            val chunks = content.grouped(readSize).map(ByteString(_)).toVector
+            Unmarshal(HttpEntity.Default(`multipart/mixed` withBoundary "a", content.length.toLong, Source(chunks)))
+              .to[Multipart.General] should haveParts()
+        }
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed` withBoundary "simple boundary",
@@ -240,6 +275,18 @@ trait MultipartUnmarshallersSpec extends AkkaSpecWithMaterializer {
           ByteString("""this is
                        |just preamble text""".stripMarginWithNewline(lineFeed))))
           .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual "Unexpected end of multipart entity"
+      }
+      "a large body without a boundary arriving in many small chunks (linear-time search)" in {
+        // Searching for the first boundary must stay linear in the input size. With a super-linear search
+        // this body does not finish within the deadline below. The parser finishes in milliseconds.
+        val chunkCount = 1200
+        val chunkSize = 1460
+        val chunk = ByteString(Array.fill[Byte](chunkSize)('x')) // no boundary bytes
+        val chunks = Vector.fill(chunkCount)(chunk)
+        val totalLength = chunkCount.toLong * chunkSize
+        val entity = HttpEntity.Default(`multipart/form-data` withBoundary "BOUNDARY", totalLength, Source(chunks))
+        val consumed = Unmarshal(entity).to[Multipart.General].flatMap(_.parts.runWith(Sink.ignore))
+        Await.result(consumed.failed, 20.seconds.dilated).getMessage shouldEqual "Unexpected end of multipart entity"
       }
       "a stray boundary" in {
         Await.result(Unmarshal(HttpEntity(

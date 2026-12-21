@@ -126,19 +126,47 @@ private[http] final class BodyPartParser(
           case NotEnoughDataException => continue(input, 0)((newInput, _) => tryParseInitialBoundary(newInput))
         }
 
-      def parsePreamble(input: ByteString): StateResult =
-        try {
-          @tailrec def rec(index: Int): StateResult = {
-            val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
-            if (eolConfiguration.isEndOfLine(input, needleEnd)) parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
-            else if (doubleDash(input, needleEnd)) setShouldTerminate()
-            else rec(needleEnd)
-          }
-          eolConfiguration = eolConfiguration.defineOnce(input)
-          rec(0)
-        } catch {
-          case NotEnoughDataException => continue(input, 0)((newInput, _) => parsePreamble(newInput))
+      // Set when a dropped part of the preamble contains an LF close delimiter while the line ending is undefined.
+      // An LF open delimiter would define the line ending, so only the close delimiter needs to be remembered.
+      private var lfCloseDelimiterDropped = false
+      private lazy val lfConfiguration = DefinedEndOfLineConfiguration("\n", boundary)
+
+      private def containsLfCloseDelimiter(input: ByteString): Boolean = {
+        @tailrec def rec(index: Int): Boolean = {
+          val needleEnd = lfConfiguration.boyerMoore.nextIndex(input, index) + lfConfiguration.needle.length
+          doubleDash(input, needleEnd) || rec(needleEnd)
         }
+        try rec(0)
+        catch { case NotEnoughDataException => false }
+      }
+
+      def parsePreamble(input: ByteString): StateResult = {
+        val wasDefined = eolConfiguration.isDefined
+        eolConfiguration = eolConfiguration.defineOnce(input)
+        if (!wasDefined && eolConfiguration.isDefined && lfCloseDelimiterDropped && eolConfiguration.eol == "\n")
+          setShouldTerminate()
+        else
+          try {
+            @tailrec def rec(index: Int): StateResult = {
+              val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
+              if (eolConfiguration.isEndOfLine(input, needleEnd)) parseHeaderLines(input, needleEnd + eolConfiguration.eolLength)
+              else if (doubleDash(input, needleEnd)) setShouldTerminate()
+              else rec(needleEnd)
+            }
+            rec(0)
+          } catch {
+            case NotEnoughDataException =>
+              // Keep only the tail that could still begin a boundary: the whole needle plus the byte after it,
+              // because isEndOfLine or doubleDash can run out of data on that byte. For LF this is the exact minimum.
+              // compact stops the tail from keeping the array of the last read alive.
+              val keep = eolConfiguration.needle.length + eolConfiguration.eolLength
+              val dropEnd = input.length - keep
+              if (dropEnd > 0) {
+                if (!eolConfiguration.isDefined && !lfCloseDelimiterDropped) lfCloseDelimiterDropped = containsLfCloseDelimiter(input)
+                continue(input.drop(dropEnd).compact, 0)((newInput, _) => parsePreamble(newInput))
+              } else continue(input, 0)((newInput, _) => parsePreamble(newInput))
+          }
+      }
 
       @tailrec def parseHeaderLines(input: ByteString, lineStart: Int, headers: ListBuffer[HttpHeader] = ListBuffer[HttpHeader](),
                                     headerCount: Int = 0, cth: Option[`Content-Type`] = None): StateResult = {
@@ -163,10 +191,7 @@ private[http] final class BodyPartParser(
 
           case BoundaryHeader =>
             emit(BodyPartStart(headers.toList, _ => HttpEntity.empty(contentType)))
-            val ix = lineStart + eolConfiguration.boundaryLength
-            if (eolConfiguration.isEndOfLine(input, ix)) parseHeaderLines(input, ix + eolConfiguration.eolLength, headers, headerCount, None)
-            else if (doubleDash(input, ix)) setShouldTerminate()
-            else fail("Illegal multipart boundary in message content")
+            afterBoundary(headers, headerCount)(input, lineStart + eolConfiguration.boundaryLength)
 
           case EmptyHeader                      => parseEntity(headers.toList, contentType)(input, lineEnd)
 
@@ -181,6 +206,24 @@ private[http] final class BodyPartParser(
 
           case h =>
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, cth)
+        }
+      }
+
+      // The part is already emitted: running out of data here waits for more without emitting again.
+      def afterBoundary(headers: ListBuffer[HttpHeader], headerCount: Int)(input: ByteString, ix: Int): StateResult = {
+        val next =
+          try {
+            if (eolConfiguration.isEndOfLine(input, ix)) 1
+            else if (doubleDash(input, ix)) 2
+            else 0
+          } catch {
+            case NotEnoughDataException => -1
+          }
+        next match {
+          case -1 => continue(input, ix)(afterBoundary(headers, headerCount))
+          case 1  => trampoline(parseHeaderLines(input, ix + eolConfiguration.eolLength, headers, headerCount, None))
+          case 2  => setShouldTerminate()
+          case _  => fail("Illegal multipart boundary in message content")
         }
       }
 
@@ -305,6 +348,7 @@ private[http] object BodyPartParser {
      * We need to define afterward but only once and avoid redefining it several times.
      */
     def defineOnce(input: ByteString): EndOfLineConfiguration
+    def isDefined: Boolean
 
     val eolLength: Int = eol.length
 
@@ -335,10 +379,12 @@ private[http] object BodyPartParser {
 
   case class DefinedEndOfLineConfiguration(eol: String, boundary: String) extends EndOfLineConfiguration {
     override def defineOnce(input: ByteString): EndOfLineConfiguration = this
+    override def isDefined: Boolean = true
   }
 
   case class UndefinedEndOfLineConfiguration(boundary: String) extends EndOfLineConfiguration {
     override def eol: String = "\r\n"
+    override def isDefined: Boolean = false
 
     override def defineOnce(byteString: ByteString): EndOfLineConfiguration = {
       // Hypothesis: There is either CRLF or LF as EOL, no mix possible
