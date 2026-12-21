@@ -27,6 +27,7 @@ import org.scalatest.time.{ Millis, Seconds, Span }
 import org.scalatest.BeforeAndAfterAll
 
 import scala.collection.immutable
+import scala.concurrent.duration._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -262,7 +263,7 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
     }
   }
 
-  "a route on a server with max-content-length between max-content-length and max-to-strict-bytes" should {
+  "a route on a server with max-content-length above max-to-strict-bytes" should {
     val route = path("between") {
       post {
         entity(as[String]) { e =>
@@ -284,9 +285,14 @@ class SizeLimitSpec extends AnyWordSpec with Matchers with RequestBuilding with 
       response.status shouldEqual StatusCodes.OK
       Unmarshal(response).to[String].futureValue shouldEqual s"Got ${maxToStrictBytes + 300}"
     }
-    "accept a request with declared length above max-to-strict-bytes and below max-content-length" in {
-      Http().singleRequest(Post(s"http:/${binding.localAddress}/between", entityOfSize(maxToStrictBytes + 300)))
-        .futureValue.status shouldEqual StatusCodes.OK
+    "accept a streamed request with declared length above max-to-strict-bytes and below max-content-length" in {
+      // the delayed second part keeps the entity from arriving at the server as a strict entity
+      val size = maxToStrictBytes + 300
+      val data = Source.single(ByteString("0" * 100)).concat(Source.single(ByteString("0" * (size - 100))).initialDelay(300.millis))
+      val entity = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, size, data)
+      val response = Http().singleRequest(Post(s"http:/${binding.localAddress}/between", entity)).futureValue
+      response.status shouldEqual StatusCodes.OK
+      Unmarshal(response).to[String].futureValue shouldEqual s"Got $size"
     }
     "reject a request above max-content-length" in {
       Http().singleRequest(Post(s"http:/${binding.localAddress}/between", chunkedEntityOfSize(maxToStrictBytes + 801)))

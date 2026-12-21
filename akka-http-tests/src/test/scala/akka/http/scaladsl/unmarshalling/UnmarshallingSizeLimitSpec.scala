@@ -77,6 +77,14 @@ class UnmarshallingSizeLimitSpec extends AnyFreeSpec with Matchers with BeforeAn
       collectFailure(chunked.withSizeLimit(1000).transformDataBytes(Flow[ByteString])) shouldBe a[EntityStreamSizeException]
       collect(chunked.withSizeLimit(1000).transformDataBytes(Flow[ByteString]).withSizeLimit(1000)).size shouldEqual 100
     }
+    "keep the earlier size limit of an entity after a transformation" in {
+      // 12 bytes: below max-to-strict-bytes, above the earlier limit of 8
+      val small = HttpEntity.Chunked.fromData(ContentTypes.`text/plain(UTF-8)`, Source(List(ByteString("0123456789"), ByteString("ab"))))
+      collectFailure(small.withSizeLimit(8).transformDataBytes(Flow[ByteString])) shouldBe a[EntityStreamSizeException]
+      // a later withSizeLimit or withoutSizeLimit replaces the earlier limit
+      collect(small.withSizeLimit(8).transformDataBytes(Flow[ByteString]).withSizeLimit(1000)).size shouldEqual 12
+      collect(small.withSizeLimit(8).transformDataBytes(Flow[ByteString]).withoutSizeLimit).size shouldEqual 12
+    }
     "with an explicit maxBytes" - {
       def collectWith(maxBytes: Long, entity: HttpEntity): ByteString =
         Await.result(Unmarshaller.limitedByteStringUnmarshaller(maxBytes)(entity), 3.seconds.dilated)
