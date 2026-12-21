@@ -366,7 +366,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               refusedStreamFailure
             }
           } else {
-            if (!isClosed(substreamIn)) cancel(substreamIn)
+            if (!isClosed(substreamIn)) {
+              cancel(substreamIn)
+              // The cancellation is delayed and meanwhile terminates the stage on upstream failure or completion,
+              // which would drop the queued GOAWAY. Ignore both until the cancellation takes effect.
+              setHandler(substreamIn, new InHandler {
+                override def onPush(): Unit = ()
+                override def onUpstreamFinish(): Unit = ()
+                override def onUpstreamFailure(ex: Throwable): Unit = ()
+              })
+            }
             if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
           }
           completeIfDone() // completes frameOut once the GOAWAY was flushed
