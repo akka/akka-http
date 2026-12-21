@@ -168,6 +168,27 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
       }
+      "respond with 400 to a HEAD or TRACE request with an entity and keep the connection usable" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val valid = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        user.requestIn.request(1)
+        Seq("HEAD", "TRACE").zipWithIndex.foreach {
+          case (method, idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+            // no END_STREAM on the HEADERS, so the request carries an entity
+            network.sendHEADERS(badStream, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = false).head should ===(":status" -> "400")
+            network.expectDATAFrame(badStream)
+            // the client has not ended its side of the stream, so the server resets it after the response
+            network.expectRST_STREAM(badStream, ErrorCode.NO_ERROR)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(valid))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
         import headers.`Cache-Control`
