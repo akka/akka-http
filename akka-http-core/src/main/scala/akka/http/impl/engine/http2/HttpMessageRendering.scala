@@ -256,7 +256,7 @@ private[http2] object HttpMessageRendering {
           case x: `User-Agent` if !isServer =>
             if (peerIdSeen) duplicateFieldDebug(x) else peerIdSeen = addHeader(x)
 
-          case x: Date if isServer =>
+          case x: Date =>
             if (dateSeen) duplicateFieldDebug(x) else dateSeen = addHeader(x)
 
           case x if RequestParsing.isLegacyConnectionField(x.lowercaseName) =>

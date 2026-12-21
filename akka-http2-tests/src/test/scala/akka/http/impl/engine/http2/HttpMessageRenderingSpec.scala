@@ -453,6 +453,12 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       builder.result().filter(_._1 == "date") shouldEqual Seq("date" -> DateTime(1981, 3, 6, 20, 30, 24).toRfc1123DateTimeString)
     }
 
+    "render one date field in a request" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(Date(DateTime(1981, 3, 6, 20, 30, 24)), Date(DateTime(1982, 3, 6, 20, 30, 24))), builder)
+      builder.result().filter(_._1 == "date") shouldEqual Seq("date" -> DateTime(1981, 3, 6, 20, 30, 24).toRfc1123DateTimeString)
+    }
+
     "render the first server field" in {
       val builder = new VectorBuilder[(String, String)]
       renderServerHeaders(Seq(Server("one"), Server("two")), builder, Some("server" -> "engine"))
