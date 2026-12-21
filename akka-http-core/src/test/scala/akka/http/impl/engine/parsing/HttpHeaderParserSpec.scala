@@ -290,6 +290,19 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       parseLine(s"X-A: \u00E9 \u20AC \uD83D\uDE00! \u00BF \u07FF \u00FF \u0080 \u00A0${newLine}x")._2 shouldEqual RawHeader("X-A", "\u00E9 \u20AC \uD83D\uDE00! \u00BF \u07FF \u00FF \u0080 \u00A0")
     }
 
+    "reject a NUL byte in a header name in all modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderNameProcessingMode.Error, IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore)
+        line <- Seq("\u0000:", "\u0000: v", "a\u0000b: v", "X-A\u0000: v", "X-Fancy\u0000:", "Content-Type\u0000: text/plain")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderNameProcessingMode = mode)) {
+        withClue(s"mode $mode line ${line.replace("\u0000", "<NUL>")}: ") {
+          the[ParsingException] thrownBy parseLine(s"$line${newLine}x") should have message "Illegal character '\\u0000' in header name"
+          // the parser still works afterwards
+          parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
+        }
+      }
+    }
+
     "ignore illegal headers when configured to ignore them" in new TestSetup(
       parserSettings = createParserSettings(
         actorSystem = system,

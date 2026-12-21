@@ -673,6 +673,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
       }
 
+      "a NUL byte in a header name in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("\u0000:", "\u0000: v", "X-\u0000A: v"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\u0000", "<NUL>")} split=$split: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}$h${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(_, ErrorInfo(summary, _)) if summary.contains("Illegal character") =>
+              }
+            }
+          }
+      }
+
       "a bare CR in the reason phrase" in new Test {
         for (reason <- Seq("Foo\rBar", "\rFoo", "Foo\r") if newLine == "\r\n" || !reason.endsWith("\r"); split <- Seq(false, true))
           withClue(s"reason ${reason.map(_.toInt)} split=$split: ") {

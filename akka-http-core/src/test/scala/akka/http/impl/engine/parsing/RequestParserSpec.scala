@@ -1075,6 +1075,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
+      "with a NUL byte in a header name in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("\u0000:", "\u0000: v", "X-\u0000A: v"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\u0000", "<NUL>")} split=$split: ") {
+              firstOutput(s"GET / HTTP/1.1${newLine}$h${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.contains("Illegal character") =>
+              }
+            }
+          }
+      }
+
       "with a request line without a version" in new Test {
         for (split <- Seq(false, true))
           withClue(s"split=$split: ") {
