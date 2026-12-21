@@ -156,7 +156,7 @@ private[engine] final class HttpHeaderParser private (
 
   private def parseRawHeader(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int): Int = {
     // Scan the header name from the line start, not just after the trie-matched prefix. A line starting with
-    // a bare CR matches the CRLF trie node, so scanning from the start rejects it instead of folding it in.
+    // a bare CR matches the CRLF trie node, so the scan checks that CR against the header name rules.
     val colonIx = scanHeaderNameAndReturnIndexOfColon(input, lineStart, lineStart + 1 + maxHeaderNameLength)(lineStart)
     val headerName = asciiString(input, lineStart, colonIx)
     try {
