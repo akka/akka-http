@@ -294,6 +294,15 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       log.warnings shouldBe empty
     }
 
+    "log a forwarded te header that is not trailers at debug level" in {
+      val log = new RecordingLog
+      val builder = new VectorBuilder[(String, String)]
+      HttpMessageRendering.renderHeaders(Seq(new NamedCustomHeader("te", "gzip")), builder, None, log, isServer = false, shouldRenderAutoHeaders = false, dateHeaderRendering = DateHeaderRendering.Unavailable)
+      builder.result() shouldBe empty
+      log.debugs should have size 1
+      log.warnings shouldBe empty
+    }
+
     "keep logging an explicit Content-Length header at warning level" in {
       val log = new RecordingLog
       val builder = new VectorBuilder[(String, String)]
@@ -469,6 +478,15 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       val builder = new VectorBuilder[(String, String)]
       renderClientHeaders(Seq(`User-Agent`("one"), `User-Agent`("two")), builder, Some("user-agent" -> "engine"))
       builder.result().filter(_._1 == "user-agent") shouldEqual Seq("user-agent" -> "one")
+    }
+
+    "render no user-agent field on a server and no server field on a client" in {
+      val serverSide = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(`User-Agent`("one"), `User-Agent`("two")), serverSide)
+      serverSide.result().filter(_._1 == "user-agent") shouldBe empty
+      val clientSide = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(Server("one"), Server("two")), clientSide)
+      clientSide.result().filter(_._1 == "server") shouldBe empty
     }
 
     "keep a later valid field when the first is invalid" in {
