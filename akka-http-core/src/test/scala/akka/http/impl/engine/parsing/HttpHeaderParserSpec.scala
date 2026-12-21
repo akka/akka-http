@@ -264,14 +264,17 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       for {
         mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
         name <- Seq("X-Fancy", "Content-Type")
+        warm <- Seq(false, true)
       } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderValueProcessingMode = mode)) {
-        withClue(s"mode $mode header $name: ") {
+        withClue(s"mode $mode header $name warm=$warm: ") {
+          if (warm) parseLine(s"$name: ab${newLine}x")
           for (value <- Seq("a\u0000b", "a\u0000", "\u0000a")) {
             val (_, first) = parseLine(s"$name: $value${newLine}x")
             first.lowercaseName shouldEqual name.toLowerCase
             for (_ <- 1 to 3) {
               parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
-              parseLine(s"$name: ab${newLine}x")._2.value shouldEqual "ab"
+              for (v <- Seq("ab", "aa", "ac", "a", "b", "a b", "\u0001a"))
+                parseLine(s"$name: $v${newLine}x")._2.value shouldEqual v.filter(_ >= ' ')
             }
           }
         }
