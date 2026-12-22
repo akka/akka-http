@@ -168,7 +168,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     Closed
   }
 
-  // The route still holds the request, so the stream keeps its slot until the route answers. The entity is failed by the caller.
+  // The route still holds the request, so the stream keeps its slot until the route answers.
+  // If the entity is still streaming, the caller must fail it.
   private def resetKeepingSlot(streamId: Int, errorCode: ErrorCode): StreamState = {
     sendReset(streamId, errorCode)
     ResetWaitingForOutgoingStream
@@ -886,7 +887,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    * answered the request yet. The stream counts as active until the response arrives, which is dropped. Frames of the peer are ignored.
    */
   case object ResetWaitingForOutgoingStream extends StreamState {
-    // No pull, cancel or outgoing end/failure can reach this state: the entity was already failed and no OutStream exists.
+    // No pull, cancel or outgoing end/failure can reach this state: the entity stream has ended or the
+    // entity is strict, and no OutStream exists.
     def handle(event: StreamFrameEvent): StreamState = {
       event match {
         case d: DataFrame => creditIgnoredData(d)

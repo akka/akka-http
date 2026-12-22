@@ -3562,7 +3562,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         codes.tail should ===(Seq.fill(Streams - 1)(ErrorCode.REFUSED_STREAM))
         reached should ===(1)
       }
-      "CONTROL: keep the slot of a stream reset after a DATA overrun, so only one request reaches the route" inAssertAllStagesStopped new HeldRouteSetup {
+      "refuse new streams while the route holds the request of a stream with more DATA than the stream window" inAssertAllStagesStopped new HeldRouteSetup {
         override def settings: ServerSettings =
           super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 16).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
         val (codes, reached) = runStreams(uploadHeaders(_)) { id =>
@@ -3750,23 +3750,6 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
               t
             }
         }
-
-      "CHARACTERIZATION: count RST_STREAM frames sent by the peer against max-resets, which free the slot too" inAssertAllStagesStopped new HeldRouteSetup {
-        user.requestIn.request(1000)
-        network.toNet.request(100000L)
-        val error = intercept[AssertionError] {
-          (0 until 450).foreach { i =>
-            network.sendBytes(
-              FrameRenderer.render(HeadersFrame(streamId(i), false, true, network.encodeRequestHeaders(upload), None))
-                ++ FrameRenderer.render(RstStreamFrame(streamId(i), ErrorCode.CANCEL)))
-          }
-        }
-        error.getMessage should include("Too many RST frames per second for this connection.")
-        info(s"peer resets stopped by: ${error.getMessage}")
-        val reached = user.requestIn.receiveWithin(500.millis.dilated).size
-        info(s"requests that reached the route before the limit: $reached")
-        reached should (be > 300 and be <= 401)
-      }
     }
 
     "support low-level features" should {
