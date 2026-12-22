@@ -104,8 +104,8 @@ private[http] object Http2FrameParsing {
       case FrameType.WINDOW_UPDATE =>
         // TODO: check flags
         Http2Compliance.requireFrameSize(payload.remainingSize, 4)
-        val increment = payload.readIntBE()
-        Http2Compliance.requirePositiveWindowUpdateIncrement(streamId, increment)
+        val increment = payload.readIntBE() & 0x7fffffff // the reserved bit is ignored
+        if (streamId == 0) Http2Compliance.requirePositiveConnectionWindowUpdateIncrement(increment)
 
         WindowUpdateFrame(streamId, increment)
 

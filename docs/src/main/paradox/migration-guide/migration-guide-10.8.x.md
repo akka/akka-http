@@ -161,6 +161,7 @@ The host connection pool does not use the HTTP/2 client. The client sends `GOAWA
 A reset after the response headers still fails the response entity only.
 
 The same applies when the server sends a `WINDOW_UPDATE` that overflows the stream window before the response headers while the client still sends the request entity. The client resets the stream with `FLOW_CONTROL_ERROR`, fails the request and fails the connection stream like above. The exception names `FLOW_CONTROL_ERROR`, and its message says that the client reset the stream.
+A `WINDOW_UPDATE` with an increment of 0 on a stream before the response headers has the same effect, also when the request entity was sent completely. The error code is then `PROTOCOL_ERROR`.
 
 A managed persistent connection (`managedPersistentHttp2`) does not retry. It answers every request in flight with
 the `502 Bad Gateway` response and reconnects on the next request. The response of the request whose stream was reset by the server, or by the client as described above,
@@ -284,10 +285,12 @@ A request that was still being collected for a strict entity is not dispatched t
 If the route already received the request and has not answered yet, the stream keeps counting against `max-concurrent-streams` until the route answers. This applies when the server reset the stream because the peer:
 
 * sent more DATA than the stream-level window allows,
-* sent `WINDOW_UPDATE` frames that overflow the stream-level window, or
+* sent `WINDOW_UPDATE` frames that overflow the stream-level window,
+* sent a `WINDOW_UPDATE` frame with an increment of 0,
+* sent DATA or HEADERS after it ended the stream, or
 * sent DATA that does not match the declared `content-length`.
 
-The response is then dropped without sending anything. A request entity that is still streaming fails with an exception that names the reason. If the route already received the whole body before a `WINDOW_UPDATE` overflow, the entity is not affected and completes normally.
+The response is then dropped without sending anything. A request entity that is still streaming fails with an exception that names the reason. If the route already received the whole body before the reset, the entity is not affected and completes normally.
 
 The peer sees the stream as closed once it receives the `RST_STREAM`, but the server still counts it. A new stream that the peer opens while the route holds the reset request can therefore be refused with `REFUSED_STREAM`.
 
@@ -295,7 +298,7 @@ On a stream that the server reset this way, the peer's `RST_STREAM` is ignored a
 
 On the client, the request entity that is still being sent on that stream is cancelled, the response entity fails, and the stream is free for the next request at once. Before, the client kept sending the request entity.
 
-When a server sends a `WINDOW_UPDATE` that overflows the stream window after the client received a complete response, and the client still sends the request entity, the client cancels the request entity and resets the stream with `FLOW_CONTROL_ERROR`. The buffered response entity stays readable, where it failed before. The stream counts as active until that entity is read or cancelled.
+When a server sends a `WINDOW_UPDATE` that overflows the stream window after the client received a complete response, and the client still sends the request entity, the client cancels the request entity and resets the stream with `FLOW_CONTROL_ERROR`. A `WINDOW_UPDATE` with an increment of 0 does the same with `PROTOCOL_ERROR`. The buffered response entity stays readable, where it failed before. The stream counts as active until that entity is read or cancelled.
 
 ## WebSocket `toStrict` limit
 

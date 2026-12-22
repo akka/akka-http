@@ -66,10 +66,9 @@ private[http2] object Http2Compliance {
   final def requireNonZeroStreamId(id: Int): Unit =
     if (id == 0) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "Stream ID MUST be > 0") // cause GOAWAY
 
-  final def requirePositiveWindowUpdateIncrement(streamId: Int, increment: Int): Unit =
-    if (increment <= 0)
-      if (streamId == 0) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause GOAWAY
-      else throw new Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause RST_STREAM
+  // a zero increment on a stream is a stream error, which the stream state machine answers
+  final def requirePositiveConnectionWindowUpdateIncrement(increment: Int): Unit =
+    if (increment <= 0) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause GOAWAY
 
   /** checks if the stream id was client initiated, by checking if the stream id was odd-numbered */
   final def isClientInitiatedStreamId(id: Int): Boolean = id % 2 != 0

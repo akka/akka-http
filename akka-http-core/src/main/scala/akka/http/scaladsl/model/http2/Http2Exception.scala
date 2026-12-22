@@ -19,7 +19,7 @@ class Http2Exception(msg: String) extends RuntimeException(msg)
  * Exception that will be reported on the request entity stream when the peer closed the stream.
  *
  * The HTTP/2 client also fails a request with it when the client reset the stream because a `WINDOW_UPDATE` of the
- * server overflowed the stream window before the response headers. The message then says that the client reset the stream.
+ * server overflowed the stream window or had an increment of 0 before the response headers. The message then says that the client reset the stream.
  */
 @ApiMayChange
 class PeerClosedStreamException private[http] (val streamId: Int, val errorCode: String, val numericErrorCode: Int, private[http] val resetByClient: Boolean)
