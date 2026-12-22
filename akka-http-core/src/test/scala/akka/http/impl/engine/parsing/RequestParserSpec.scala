@@ -1262,6 +1262,13 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
       }
 
+      "a header line without a colon followed by another header line when illegal header names are ignored" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withIllegalResponseHeaderNameProcessingMode(ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
+        Seq("POST /hdr HTTP/1.1\r\nHost: x\r\nfoo\r\nContent-Length: 5\r\n\r\nhello") should generalRawMultiParseTo(
+          Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
+      }
+
       "a chunked request with a content length" in new Test {
         """PATCH /data HTTP/1.1
           |Transfer-Encoding: chunked
