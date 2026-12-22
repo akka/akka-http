@@ -191,7 +191,7 @@ A kept entity holds its stream slot until it is read or cancelled. A `RST_STREAM
 ## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
 
 When the server sends a GOAWAY, it did not process the requests on streams above the last stream id in that frame (RFC 9113 section 6.8).
-The HTTP/2 client now fails these requests with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream, instead of waiting until the server closes the connection.
+The HTTP/2 client now fails those of these requests that still wait for the response headers with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream, instead of waiting until the server closes the connection.
 This includes requests that the application sends after the GOAWAY: the client does not send them.
 
 The failure comes after the responses on streams up to and including the last stream id have ended, response entities included.
@@ -202,6 +202,15 @@ A request that the application sends after the connection has ended its response
 The managed persistent client answers it with a 502 that has no `AttributeKeys.peerClosedStream` attribute.
 
 In the managed persistent client, every refused request gets the `AttributeKeys.peerClosedStream` attribute on its 502 response, so it can be retried.
+
+A response that already started on a stream above the last stream id is cut off. If its headers have arrived but its entity is incomplete, the response entity now fails at once.
+Before, it waited for data until the connection closed.
+The failure is a `PeerClosedStreamException` with the error code of the GOAWAY, which is often `NO_ERROR`, and not `REFUSED_STREAM`.
+Its message names the GOAWAY, the error code and the last stream id.
+The server may have processed such a request, so do not assume that it is safe to retry.
+
+If the response on such a stream was completely received, its entity stays readable and completes.
+In all these cases the client stops sending the request and cancels the request entity.
 
 The client also no longer answers a RST_STREAM frame from the server with a RST_STREAM frame after a GOAWAY (RFC 9113 section 5.4.2), and closes a stream above the last stream id when the server resets it.
 

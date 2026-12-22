@@ -1828,7 +1828,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.toNet.expectComplete()
       }
 
-      "free a streaming stream above the last stream id when the server resets it" inAssertAllStagesStopped new TestSetup {
+      "ignore RST_STREAM for a stream above the last stream id whose response entity failed at the GOAWAY" inAssertAllStagesStopped new TestSetup {
         user.emitRequest(Get("/first"))
         val firstStreamId = network.expect[HeadersFrame]().streamId
         user.emitRequest(Get("/second"))
@@ -1838,12 +1838,178 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entity.ensureSubscription()
 
         network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        entity.expectError()
         network.sendRST_STREAM(secondStreamId, ErrorCode.REFUSED_STREAM)
         expectPingRoundTrip(network)
-        entity.expectError()
 
         network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
         user.expectResponse()
+        expectGracefulCompletion()
+      }
+
+      "fail the response entity of a stream above the last stream id of the GOAWAY and close the connection" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+        network.sendDATA(streamId, endStream = false, ByteString("partial"))
+        entity.expectBytes(ByteString("partial"))
+        network.expect[WindowUpdateFrame]() // credit for the consumed data, connection and stream
+        network.expect[WindowUpdateFrame]()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.ENHANCE_YOUR_CALM))
+
+        val error = entity.expectError()
+        error shouldBe a[PeerClosedStreamException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe streamId
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.ENHANCE_YOUR_CALM.id
+        error.getMessage should include("GOAWAY with code ENHANCE_YOUR_CALM(0x0b) and last stream id [0]")
+        expectGracefulCompletion()
+      }
+
+      "fail the response entity above the last stream id and complete the one at the last stream id" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(firstStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val firstEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        firstEntity.ensureSubscription()
+        network.sendHEADERS(secondStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val secondEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        secondEntity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+
+        secondEntity.expectError().asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        network.sendDATA(firstStreamId, endStream = true, ByteString("done"))
+        firstEntity.expectBytes(ByteString("done"))
+        firstEntity.expectComplete()
+        network.expect[WindowUpdateFrame]() // connection credit for the first DATA frame
+        expectGracefulCompletion()
+      }
+
+      abstract class TwoOpenResponses extends TestSetup {
+        override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        val firstRequestData = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/first", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(firstRequestData))))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(firstStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val firstEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        firstEntity.ensureSubscription()
+        network.sendHEADERS(secondStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val secondEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        secondEntity.ensureSubscription()
+
+        def completeFirstStream(): Unit = {
+          firstRequestData.sendComplete()
+          network.expectDATA(firstStreamId, endStream = true, ByteString.empty)
+          network.sendDATA(firstStreamId, endStream = true, ByteString("done"))
+          firstEntity.expectBytes(ByteString("done"))
+          firstEntity.expectComplete()
+          expectGracefulCompletion()
+        }
+      }
+
+      "reset a stream with INTERNAL_ERROR when its entity is a response entity cut off by GOAWAY(NO_ERROR)" inAssertAllStagesStopped new TwoOpenResponses {
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        val error = secondEntity.expectError()
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.NO_ERROR.id
+
+        EventFilter.warning(pattern = s"HTTP/2 Request stream for \\[stream $firstStreamId\\] failed with '.*GOAWAY.*'. Resetting stream\\.", occurrences = 1).intercept {
+          firstRequestData.sendError(error)
+          network.expectRST_STREAM(firstStreamId, ErrorCode.INTERNAL_ERROR)
+        }
+      }
+
+      "credit the connection window for unread data of a response entity above the last stream id" inAssertAllStagesStopped new TwoOpenResponses {
+        network.sendDATAInFrames(secondStreamId, 60000)
+        network.expectNoFramesExceptWindowUpdates()
+        network.remainingWindowForIncomingDataOnConnection should be < 10000
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        secondEntity.expectError()
+        network.expectNoFramesExceptWindowUpdates()
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+
+        completeFirstStream()
+      }
+
+      "credit late DATA and ignore other late frames on a failed stream above the last stream id" inAssertAllStagesStopped new TwoOpenResponses {
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        secondEntity.expectError()
+
+        network.sendDATAInFrames(secondStreamId, 40000)
+        network.sendWINDOW_UPDATE(secondStreamId, 1000)
+        network.sendHEADERS(secondStreamId, endStream = true, Seq(RawHeader("trailer", "value")))
+        network.expectNoFramesExceptWindowUpdates()
+        network.connectionWindowUpdates.sum should be > 0
+        network.streamWindowUpdates should be(empty)
+
+        completeFirstStream()
+      }
+
+      "ignore a late response for a request above the last stream id" inAssertAllStagesStopped new TestSetup {
+        user.emitRequest(Get("/first"))
+        val firstStreamId = network.expect[HeadersFrame]().streamId
+        user.emitRequest(Get("/second"))
+        val secondStreamId = network.expect[HeadersFrame]().streamId
+
+        network.sendFrame(GoAwayFrame(firstStreamId, ErrorCode.NO_ERROR))
+        network.sendHEADERS(secondStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        expectPingRoundTrip(network)
+
+        network.sendHEADERS(firstStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        user.responseIn.expectError().asInstanceOf[PeerClosedStreamException].streamId shouldBe secondStreamId
+        network.toNet.expectComplete()
+      }
+
+      abstract class SendingRequest extends TestSetup {
+        val requestData = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(requestData))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        requestData.expectRequest()
+      }
+
+      "cancel the request entity and fail the response entity of a stream above the last stream id" inAssertAllStagesStopped new SendingRequest {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.ensureSubscription()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+        requestData.expectCancellation()
+        entity.expectError() shouldBe a[PeerClosedStreamException]
+        expectGracefulCompletion()
+      }
+
+      "cancel the request entity and keep a completely received response entity above the last stream id readable" inAssertAllStagesStopped new SendingRequest {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val response = user.expectResponse()
+        network.sendDATA(streamId, endStream = true, ByteString("complete"))
+        network.expectNoFramesExceptWindowUpdates()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+        requestData.expectCancellation()
+        network.sendWINDOW_UPDATE(streamId, 1000)
+        expectPingRoundTrip(network)
+
+        val entity = ByteStringSinkProbe(response.entity.dataBytes)
+        entity.expectBytes(ByteString("complete"))
+        entity.expectComplete()
+        expectGracefulCompletion()
+      }
+
+      "cancel the request entity of a stream above the last stream id when the response has ended" inAssertAllStagesStopped new SendingRequest {
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+        requestData.expectCancellation()
         expectGracefulCompletion()
       }
 
