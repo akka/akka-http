@@ -3238,6 +3238,12 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         val (_, error) = network.expectGOAWAY()
         error should ===(ErrorCode.FRAME_SIZE_ERROR)
       }
+      "received DATA frame on stream 0 (invalid 6.1)" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        network.sendFrame(FrameType.DATA, ByteFlag.Zero, 0, ByteString("a"))
+
+        val (_, error) = network.expectGOAWAY()
+        error should ===(ErrorCode.PROTOCOL_ERROR)
+      }
       "received WINDOW_UPDATE frame with a payload shorter than 4 octets (invalid 6_9)" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 0, ByteString.empty)
 

@@ -457,6 +457,58 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "keep the connection when interim responses precede the response and a 204 does not end the stream in its HEADERS" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "103")))
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "103")))
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "204")))
+          val response1 = client.expectResponse()
+          response1.status shouldBe StatusCodes.NoContent
+          response1.attribute(requestIdAttr).get.id shouldBe "req1"
+          conn1.sendDATA(streamId1, endStream = true, ByteString.empty)
+
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.OK
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
+
+          sendGet("req3")
+          conn1.sendHEADERS(conn1.expectHeadersStreamId(), endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req3"
+          connections should have size 1
+        }
+      }
+
+      "answer the requests in flight with a 502 and use a new connection when a 1xx response ends the stream" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "103")))
+          expect502WithoutCause(client.expectResponse(), "req1")
+          expect502WithoutCause(client.expectResponse(), "req2")
+
+          sendGet("req3")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          conn2.sendHEADERS(conn2.expectHeadersStreamId(), endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().status shouldBe StatusCodes.OK
+        }
+      }
+
       "answer the request in flight with a 502 and use a new connection when the server sends HEADERS on a stream the client never opened" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {

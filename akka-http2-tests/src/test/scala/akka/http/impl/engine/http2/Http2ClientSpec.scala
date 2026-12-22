@@ -196,7 +196,10 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         ("CRLF in name", Seq(":status" -> "200", "x\r\ny" -> "x"), "Illegal character '\\r' in header name 'x\\r\\ny'"),
         ("control character in cookie", Seq(":status" -> "200", "cookie" -> "a=b\u0001"), "Illegal character"),
         ("request pseudo-header", Seq(":status" -> "200", ":path" -> "/"), "':path'"),
-        ("missing :status", Seq("x-foo" -> "x"), "Mandatory pseudo-header ':status'")
+        ("missing :status", Seq("x-foo" -> "x"), "Mandatory pseudo-header ':status'"),
+        ("100 that ends the stream", Seq(":status" -> "100"), "1xx"),
+        ("101 that ends the stream", Seq(":status" -> "101"), "1xx"),
+        ("103 that ends the stream", Seq(":status" -> "103"), "1xx")
       ).foreach {
           case (name, headerPairs, expectedMessage) =>
             s"fail the connection with PROTOCOL_ERROR for malformed response ($name)" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -225,6 +228,26 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           network.sendDATA(1, endStream = true, ByteString("hello"))
           ByteStringSinkProbe(response.entity.dataBytes).expectBytes(5)
         }
+      }
+
+      Seq(204, 304).foreach { code =>
+        s"accept response with :status $code and END_STREAM" inAssertAllStagesStopped new TestSetup with NetProbes {
+          user.responseIn.request(1)
+          user.emitRequest(Get("/"))
+          network.expectDecodedHEADERS(1, endStream = true)
+          network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq(":status" -> code.toString)))
+          user.expectResponse().status.intValue should ===(code)
+          network.expectNoBytes()
+        }
+      }
+
+      "GOAWAY(PROTOCOL_ERROR) when DATA arrives on stream 0" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.responseIn.request(1)
+        user.emitRequest(Get("/"))
+        network.expectDecodedHEADERS(1, endStream = true)
+        network.sendFrame(FrameType.DATA, ByteFlag.Zero, 0, ByteString("a"))
+        val (_, errorCode) = network.expectGOAWAY()
+        errorCode should ===(ErrorCode.PROTOCOL_ERROR)
       }
 
       "use custom status codes from the parser settings for unregistered codes" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -477,6 +500,166 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
         val dynamicTableUpdateTo8192 = ByteString(63, 225, 63)
         headerPayload.take(3) shouldBe dynamicTableUpdateTo8192
+      }
+    }
+
+    "handle interim responses" should {
+      Seq(HttpMethods.GET, HttpMethods.HEAD).foreach { method =>
+        Seq(100, 101, 103, 199).foreach { code =>
+          s"skip a $code response to a $method request and deliver the response that follows" inAssertAllStagesStopped new TwoRequestsInFlight(HttpRequest(method, "/")) {
+            sendStatus(1, code, endStream = false)
+            expectNothingSent()
+            sendStatus(1, 200, endStream = true)
+            user.expectResponse().status should ===(StatusCodes.OK)
+            secondStreamShouldWork()
+          }
+        }
+      }
+      "skip several interim responses in a row and deliver the entity of the response that follows" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        Seq(100, 103, 103, 102).foreach(sendStatus(1, _, endStream = false))
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "5"), RawHeader("x-final", "yes")))
+        val response = user.expectResponse()
+        response.status should ===(StatusCodes.OK)
+        response.headers should ===(Seq(RawHeader("x-final", "yes")))
+        network.sendDATA(1, endStream = true, ByteString("hello"))
+        ByteStringSinkProbe(response.entity.dataBytes).expectUtf8EncodedString("hello")
+        secondStreamShouldWork()
+      }
+      "keep sending the request entity after an interim response" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 100, endStream = false)
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(1, endStream = false, ByteString("abc"))
+        sendStatus(1, 103, endStream = false)
+        entityDataOut.sendNext(ByteString("def"))
+        entityDataOut.sendComplete()
+        network.expectDATA(1, endStream = true, ByteString("def"))
+        sendStatus(1, 103, endStream = false)
+        sendStatus(1, 200, endStream = true)
+        user.expectResponse().status should ===(StatusCodes.OK)
+        secondStreamShouldWork()
+      }
+      "keep sending the request entity when the response after an interim response is complete" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 103, endStream = false)
+        sendStatus(1, 200, endStream = true)
+        user.expectResponse().status should ===(StatusCodes.OK)
+        entityDataOut.sendNext(ByteString("abc"))
+        entityDataOut.sendComplete()
+        network.expectDATA(1, endStream = true, ByteString("abc"))
+        secondStreamShouldWork()
+      }
+      "fail the connection stream when the peer resets a stream after an interim response" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 103, endStream = false)
+        network.sendRST_STREAM(1, ErrorCode.REFUSED_STREAM)
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage shouldBe "Stream with ID [1] was closed by peer with code REFUSED_STREAM(0x07)"
+        entityDataOut.expectCancellation()
+        network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+      }
+      "GOAWAY with PROTOCOL_ERROR when DATA follows an interim response" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        sendStatus(1, 103, endStream = false)
+        network.sendDATA(1, endStream = true, ByteString("a"))
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
+      }
+      "deliver the response up to the GOAWAY last stream id and refuse the other request after interim responses" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        sendStatus(1, 103, endStream = false)
+        sendStatus(3, 103, endStream = false)
+        network.sendFrame(GoAwayFrame(1, ErrorCode.NO_ERROR))
+        sendStatus(1, 103, endStream = false)
+        sendStatus(1, 200, endStream = true)
+        user.expectResponse().status should ===(StatusCodes.OK)
+        user.responseIn.expectError().getMessage should include("REFUSED_STREAM")
+      }
+    }
+    "handle 204 and 304 responses that do not end the stream" should {
+      val responses = for { method <- Seq(HttpMethods.GET, HttpMethods.HEAD); code <- Seq(204, 304) } yield (method, code)
+
+      responses.foreach {
+        case (method, code) =>
+          def expectNoContentResponse(setup: TwoRequestsInFlight): Unit = {
+            setup.network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", code.toString), RawHeader("content-length", "5")))
+            val response = setup.user.expectResponse()
+            response.status.intValue should ===(code)
+            response.entity.isKnownEmpty should ===(true)
+          }
+
+          s"end the stream without a reset on an empty DATA frame ($method, $code)" inAssertAllStagesStopped new TwoRequestsInFlight(HttpRequest(method, "/")) {
+            expectNoContentResponse(this)
+            network.sendDATA(1, endStream = false, ByteString.empty)
+            network.sendDATA(1, endStream = true, ByteString.empty)
+            expectNothingSent()
+            streamShouldBeReleased()
+            secondStreamShouldWork()
+          }
+          s"end the stream without a reset on trailers ($method, $code)" inAssertAllStagesStopped new TwoRequestsInFlight(HttpRequest(method, "/")) {
+            expectNoContentResponse(this)
+            network.sendHEADERS(1, endStream = true, Seq(RawHeader("x-trailer", "a")))
+            expectNothingSent()
+            streamShouldBeReleased()
+            secondStreamShouldWork()
+          }
+          s"reset the stream on DATA with content and credit it once ($method, $code)" inAssertAllStagesStopped new TwoRequestsInFlight(HttpRequest(method, "/")) {
+            expectNoContentResponse(this)
+            (1 to 10).foreach(_ => network.sendPaddedDATA(1, ByteString.empty, 255))
+            network.sendPaddedDATA(1, ByteString("abcde"), 255)
+            network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, ErrorCode.PROTOCOL_ERROR))
+            network.sendDATAInFrames(1, 2 * Http2Protocol.InitialMaxFrameSize) // sent before the peer saw the reset
+            network.expectNoFramesExceptWindowUpdates()
+            network.streamWindowUpdates should be(empty)
+            network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+            streamShouldBeReleased()
+            secondStreamShouldWork()
+          }
+      }
+      "keep sending the request entity when the server ends the stream first" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 204, endStream = false)
+        user.expectResponse().status should ===(StatusCodes.NoContent)
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        entityDataOut.sendNext(ByteString("abc"))
+        entityDataOut.sendComplete()
+        network.expectDATA(1, endStream = true, ByteString("abc"))
+        streamShouldBeReleased()
+        secondStreamShouldWork()
+      }
+      "not reset the stream when the request entity ends first" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 204, endStream = false)
+        user.expectResponse().status should ===(StatusCodes.NoContent)
+        entityDataOut.sendNext(ByteString("abc"))
+        entityDataOut.sendComplete()
+        network.expectDATA(1, endStream = true, ByteString("abc"))
+        expectNothingSent()
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        expectNothingSent()
+        streamShouldBeReleased()
+        secondStreamShouldWork()
+      }
+      "cancel the request entity when DATA with content arrives" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 204, endStream = false)
+        user.expectResponse().status should ===(StatusCodes.NoContent)
+        network.sendDATA(1, endStream = false, ByteString("a"))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, ErrorCode.PROTOCOL_ERROR))
+        entityDataOut.expectCancellation()
+        streamShouldBeReleased()
+        secondStreamShouldWork()
+      }
+      "keep the stream open until the server resets it when the server does not end it" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        sendStatus(1, 204, endStream = false)
+        user.expectResponse().status should ===(StatusCodes.NoContent)
+        user.emitRequest(Get("/third"))
+        network.expectNoBytes(100.millis) // both streams are in use
+        network.sendRST_STREAM(1, ErrorCode.NO_ERROR)
+        network.expect[HeadersFrame]().streamId should ===(5)
+        sendStatus(5, 200, endStream = true)
+        user.expectResponse().status should ===(StatusCodes.OK)
+        secondStreamShouldWork()
+      }
+      "complete the connection after the completion timeout when the server does not end the stream" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        sendStatus(1, 204, endStream = false)
+        user.expectResponse().status should ===(StatusCodes.NoContent)
+        secondStreamShouldWork()
+        user.requestOut.sendComplete()
+        user.responseIn.expectComplete()
+        network.toNet.expectComplete()
       }
     }
 
@@ -2169,6 +2352,42 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       user.expectResponse().status should be(StatusCodes.ImATeapot)
     }
   }
+
+  /** Two requests on streams 1 and 3, which are all the streams that the server allows. */
+  abstract class TwoRequestsInFlight(first: HttpRequest) extends TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 2)) {
+    // no window updates for small DATA frames
+    override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+    user.emitRequest(first)
+    network.expect[HeadersFrame]().streamId should ===(1)
+    user.emitRequest(Get("/second"))
+    network.expect[HeadersFrame]().streamId should ===(3)
+
+    def sendStatus(streamId: Int, code: Int, endStream: Boolean): Unit =
+      network.sendHEADERS(streamId, endStream, Seq(RawHeader(":status", code.toString)))
+
+    def expectNothingSent(): Unit = expectPingRoundTrip(network)
+
+    /** A third request only gets a stream once stream 1 is released. */
+    def streamShouldBeReleased(): Unit = {
+      user.emitRequest(Get("/third"))
+      network.expect[HeadersFrame]().streamId should ===(5)
+      sendStatus(5, 200, endStream = true)
+      user.expectResponse().status should ===(StatusCodes.OK)
+    }
+
+    def secondStreamShouldWork(): Unit = {
+      sendStatus(3, 200, endStream = false)
+      val response = user.expectResponse()
+      response.status should ===(StatusCodes.OK)
+      network.sendDATA(3, endStream = true, ByteString("second"))
+      ByteStringSinkProbe(response.entity.dataBytes).expectUtf8EncodedString("second")
+    }
+  }
+
+  /** The entity of the request on stream 1 is still being sent. */
+  abstract class StreamedRequestAndSecondInFlight(val entityDataOut: TestPublisher.Probe[ByteString] = TestPublisher.probe[ByteString]())
+    extends TwoRequestsInFlight(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
 
   /** Provides the net flow as `toNet` and `fromNet` probes for manual stream interaction */
   trait NetProbes extends TestSetupWithoutHandshake {

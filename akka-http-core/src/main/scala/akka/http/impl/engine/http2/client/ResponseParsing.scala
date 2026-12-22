@@ -55,6 +55,8 @@ private[http2] object ResponseParsing {
       if (remainingHeaders.isEmpty) {
         // https://httpwg.org/specs/rfc7540.html#rfc.section.8.1.2.4: these pseudo header fields are mandatory for a response
         if (status eq null) malformedResponse("Mandatory pseudo-header ':status' missing")
+        // other 1xx responses are skipped before (RFC 9113 section 8.1)
+        if (status.intValue < 200) malformedResponse(s"A 1xx response must not end the stream, but status was ${status.intValue}")
 
         val entity = subStream.createEntity(
           contentLength, contentType,
