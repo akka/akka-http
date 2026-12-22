@@ -278,8 +278,15 @@ The directives `formFieldMap`, `formFieldSeq` and `formFieldMultiMap` now also p
 
 ## JWT algorithm of HMAC secrets
 
-Since Akka HTTP 10.8.1, a JWT secret with an HMAC algorithm accepts only tokens signed with its configured `algorithm`. Before, a secret configured for `HS256` also accepted tokens signed with `HS224`, `HS384` or `HS512`. The `jwt` directive now answers such tokens with 401 Unauthorized.
+Since Akka HTTP 10.8.1, a JWT secret with an HMAC algorithm accepts only tokens signed with its configured `algorithm`. Before, a secret configured for `HS256` also accepted tokens signed with `HMD5`, `HS224`, `HS384` or `HS512`. The `jwt` directive now answers such tokens with 401 Unauthorized.
 
-If an issuer signs with another algorithm than the configured one, set `algorithm` in `akka.http.jwt.secrets` to the algorithm the issuer uses. If an issuer signs with several HMAC algorithms, add one entry for each algorithm, each with its own `key-id`. With several HMAC secrets, the key id of a token must name the entry for its algorithm, or be absent.
+If an issuer signs with another algorithm than the configured one, set `algorithm` in `akka.http.jwt.secrets` to the algorithm the issuer uses. If an issuer signs with several HMAC algorithms, add one entry for each algorithm. With several HMAC secrets, a key id in a token must be equal to the `key-id` of the entry for its algorithm. A token without a key id is also accepted. If the issuer uses the same key id for all algorithms, give the entries that same `key-id`:
+
+```
+akka.http.jwt.secrets = [
+  { key-id: issuer-key, algorithm: HS256, secret: ${ISSUER_SECRET} }
+  { key-id: issuer-key, algorithm: HS512, secret: ${ISSUER_SECRET} }
+]
+```
 
 Public keys are not affected.

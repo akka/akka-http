@@ -168,8 +168,8 @@ private[jwt] object JwtSupport {
                       // No keyId, just use the first one
                       validateToken(token, validForAlgorithm.head)
                     case Some(keyId) =>
-                      // Matching against all validators for this issuer since key ids should be unique.
-                      issuerBasedValidators.find(_.keyId == keyId) match {
+                      // Secrets for different HMAC algorithms can share a key id, so prefer one for the token's algorithm.
+                      validForAlgorithm.find(_.keyId == keyId).orElse(issuerBasedValidators.find(_.keyId == keyId)) match {
                         case Some(matching) => validateToken(token, matching)
                         case None =>
                           Left(JwtValidationException("Failed to verify JWT token due to unknown key id"))

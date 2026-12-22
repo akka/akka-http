@@ -226,6 +226,41 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       }
     }
 
+    "accept tokens of each HMAC algorithm when their secrets share a key id" when {
+      def entry(keyId: String, algorithm: String, key: String) =
+        s"""{
+             key-id: $keyId
+             algorithm: $algorithm
+             secret: "${Base64.getEncoder.encodeToString(key.getBytes)}"
+           }"""
+
+      def routeFor(entries: String*) = {
+        val config = ConfigFactory.parseString(configTemplate(entries.mkString(",\n")))
+        jwt(settings = JwtSettings.apply(config.withFallback(ConfigFactory.load()))) { _ => complete("ok") }
+      }
+
+      "there is one secret for each algorithm" in {
+        val route = routeFor(entry("shared", "HS256", secret), entry("shared", "HS512", secret))
+        for (alg <- Seq("HS256", "HS512"); kid <- Seq(Some("shared"), None))
+          Get() ~> addHeader(tokenWith(alg, kid, secret)) ~> route ~> check {
+            responseAs[String] shouldBe "ok"
+          }
+        Get() ~> addHeader(tokenWith("HS512", Some("nope"), secret)) ~> route ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+      "there are several secrets for one algorithm" in {
+        val route = routeFor(
+          entry("shared", "HS256", secret),
+          entry("other", "HS512", "another secret"),
+          entry("shared", "HS512", secret))
+        for (alg <- Seq("HS256", "HS512"))
+          Get() ~> addHeader(tokenWith(alg, Some("shared"), secret)) ~> route ~> check {
+            responseAs[String] shouldBe "ok"
+          }
+      }
+    }
+
     "ignore the key id of an HMAC token when only one HMAC secret is configured" when {
       val hmacSecret =
         s"""{
