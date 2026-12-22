@@ -513,6 +513,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
    *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
    *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
+   *
+   * Client states when the server closes the connection:
+   *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
+   *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
+   *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
+   *   * IncomingCompleteAfterReset -> Closed: the response entity was read or cancelled, or no entity was read within the idle-timeout
    */
   sealed abstract class StreamState { self: Product =>
     def handle(event: StreamFrameEvent): StreamState

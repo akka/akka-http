@@ -2261,6 +2261,14 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           entity.expectUtf8EncodedString(data)
           entity.expectComplete()
         }
+        /** Reads one chunk every 500 ms until the entity completes. */
+        def expectSlowlyReadEntity(entity: ByteStringSinkProbe, data: String): Unit = {
+          data.grouped(2).foreach { chunk =>
+            Thread.sleep(500)
+            entity.expectUtf8EncodedString(chunk)
+          }
+          entity.expectComplete()
+        }
       }
 
       "keep a complete response readable that was not read yet" inAssertAllStagesStopped new TwoGetsInFlight {
@@ -2351,6 +2359,68 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.fromNet.sendComplete()
         user.responseIn.expectComplete()
         entity.expectError().getMessage shouldBe connectionClosedMessage
+      }
+      "keep an entity that is read for longer than the ping-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(500.millis))
+        sendCompleteResponse(1, "abcdefghijkl")
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), "abcdefghijkl")
+      }
+      "keep an entity that is read for longer than the completion-timeout when the request side completed before the close" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.mapHttp2Settings(_.withCompletionTimeout(1.second))
+        sendCompleteResponse(1, "abcdefgh")
+        val response = user.expectResponse()
+        user.requestOut.sendComplete()
+        expectPingRoundTrip(network) // the client handled the completion before the close
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), "abcdefgh")
+      }
+      "keep waiting responses for longer than the completion-timeout when the request side completes after the close" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        sendCompleteResponse(3, "ghijkl")
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+        user.requestOut.sendComplete()
+        Thread.sleep(1000)
+
+        val first = user.expectResponse()
+        val second = user.expectResponse()
+        user.responseIn.expectComplete()
+        expectEntity(first, "abcdef")
+        expectEntity(second, "ghijkl")
+      }
+      "keep an entity readable that is large enough for a connection window update" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(8000))
+        val data = ByteString("x" * 16000)
+        sendStatus(1, 200, endStream = false)
+        network.sendDATA(1, endStream = false, data)
+        network.sendDATA(1, endStream = false, data)
+        network.sendDATA(1, endStream = true, data)
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        network.toNet.expectComplete()
+
+        entity.expectBytes(data ++ data ++ data)
+        entity.expectComplete()
+      }
+      "refuse a request that arrives after the close while a complete response waits for the caller" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        sendStatus(3, 204, endStream = true) // frees the stream for a third request
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+        user.emitRequest(Get("/third"))
+
+        val first = user.expectResponse()
+        user.expectResponse().status shouldBe StatusCodes.NoContent
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe 5
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        expectEntity(first, "abcdef")
       }
       "refuse the request above the last stream id of a GOAWAY right before the close" inAssertAllStagesStopped new TwoGetsInFlight {
         sendCompleteResponse(1, "abcdef")

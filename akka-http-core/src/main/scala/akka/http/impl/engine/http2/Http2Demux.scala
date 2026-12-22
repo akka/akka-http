@@ -356,12 +356,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private var streamsAbortedWith: Throwable = null
       private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
 
-      private def cancelSubstreamIn(): Unit =
-        if (!isClosed(substreamIn)) {
-          cancel(substreamIn)
+      private def cancelAndIgnoreEnd[T](in: Inlet[T]): Unit =
+        if (!isClosed(in)) {
+          cancel(in)
           // With a non-zero `stream-cancellation-delay` the cancellation takes effect late. Until then, upstream failure or
-          // completion would terminate the stage and drop a queued GOAWAY or unread response entities, so ignore both.
-          setHandler(substreamIn, new InHandler {
+          // completion would terminate the stage and drop a queued GOAWAY or undelivered responses, so ignore both.
+          setHandler(in, new InHandler {
             override def onPush(): Unit = ()
             override def onUpstreamFinish(): Unit = ()
             override def onUpstreamFailure(ex: Throwable): Unit = ()
@@ -373,7 +373,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           connectionAborted = cause
           streamsAbortedWith = streamsCause
           shutdownStreamHandling()
-          if (!isClosed(frameIn)) cancel(frameIn)
+          cancelAndIgnoreEnd(frameIn)
           if (deliverBufferedResponses && !isClosed(substreamOut)) {
             // The request side stays open until the failure is delivered, so that the connection owner
             // does not fail responses that are still buffered. Requests arriving meanwhile are refused too.
@@ -382,7 +382,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               refusedStreamFailure
             }
           } else {
-            cancelSubstreamIn()
+            cancelAndIgnoreEnd(substreamIn)
             if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
           }
           completeIfDone() // completes frameOut once the GOAWAY was flushed
@@ -536,11 +536,14 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         serverClosed = true
         setKeepGoing(true) // all ports can be closed while response entities are still being read
         complete(frameOut)
+        // The server sends nothing more, so only UnreadEntitiesCheck limits how long the entities are kept.
+        cancelTimer(ConfigurablePing.Tick)
+        cancelTimer(CompletionTimeout)
         // The end is reported without waiting for the entities, so that the other requests are answered at once.
         // The request side stays open until then, so that the connection owner does not fail buffered responses.
         if (!isClosed(substreamOut) && !bufferedSubStreamOutput.completed) bufferedSubStreamOutput.endAfterBuffered {
           if (refusedRequests.nonEmpty) fail(substreamOut, refusedStreamFailure) else complete(substreamOut)
-          cancelSubstreamIn()
+          cancelAndIgnoreEnd(substreamIn)
         }
         endStreamsAfterServerClosed()
         completeIfDone()
@@ -573,7 +576,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           if (isServer)
             completeStage()
           else {
-            cancel(frameIn)
+            cancelAndIgnoreEnd(frameIn)
             complete(frameOut)
 
             // Using complete here (instead of a simpler `completeStage`) will make sure the buffer can be

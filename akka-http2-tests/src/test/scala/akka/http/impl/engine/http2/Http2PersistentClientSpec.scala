@@ -406,10 +406,17 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         connections.foreach(_.close())
       }
 
-      def sendGet(id: String): Unit = {
+      def sendGetWithoutDemand(id: String): Unit =
         client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+      def sendGet(id: String): Unit = {
+        sendGetWithoutDemand(id)
         client.responsesIn.request(1)
       }
+    }
+
+    def expectOk(response: HttpResponse, id: String): Unit = {
+      response.status shouldBe StatusCodes.OK
+      response.attribute(requestIdAttr).get.id shouldBe id
     }
 
     def expect502(response: HttpResponse, id: String, text: String = "The server closed the connection before delivering a response."): Unit = {
@@ -646,15 +653,13 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       "deliver the responses received before the GOAWAY when the caller takes them one at a time" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
-          def sendWithoutDemand(id: String): Unit =
-            client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
           sendGet("req1")
           val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
           conn1.doHandshake()
           val streamId1 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req2")
+          sendGetWithoutDemand("req2")
           val streamId2 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req3")
+          sendGetWithoutDemand("req3")
           val streamId3 = conn1.expectHeadersStreamId()
 
           conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
@@ -726,6 +731,49 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req3"
 
           Unmarshal(response1.entity).to[String].futureValue shouldBe "hello"
+        }
+      }
+
+      // The close arrives before the default stream-cancellation-delay has passed since the GOAWAY.
+      "deliver a complete response that waits for the caller when the close follows a GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          conn1.fromServer.sendComplete()
+
+          expectOk(client.expectResponse(), "req1")
+          expectOk(client.expectResponse(), "req2")
+        }
+      }
+      "deliver a complete response that waits for the caller and the REFUSED_STREAM cause when the close follows a GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req3")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          conn1.fromServer.sendComplete()
+
+          expectOk(client.expectResponse(), "req1")
+          expectOk(client.expectResponse(), "req2")
+          expect502WithCause(client.expectResponse(), "req3", ErrorCode.REFUSED_STREAM)
         }
       }
     }

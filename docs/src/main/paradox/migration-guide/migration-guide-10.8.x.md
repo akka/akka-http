@@ -391,12 +391,18 @@ If the first `RST_STREAM` has another error code, or arrives before the response
 
 When the server closes the connection, the HTTP/2 client now keeps a response readable if it was completely received.
 Before, the client dropped the data that the application had not read yet, and the response entity completed without it.
-The entity stays available as long as the application keeps reading it. If the application does not read any data for the duration of `akka.http.client.idle-timeout`, the entity fails.
+
+The setting `akka.http.client.idle-timeout` limits how long the client keeps such entities.
+The limit covers all kept entities of a connection together: an entity that is not read stays available while the application reads another one.
+If the application reads none of them, they fail between one and two times the `idle-timeout` after the last read.
+With `idle-timeout = infinite` there is no limit. The client then keeps the received data in memory until the application reads or cancels the entity.
 
 A response entity that is not complete now fails with an exception.
 Before, it completed normally, so the application could not detect that data was missing.
 
-Requests without a response fail at once, as before.
+Requests without a response fail as before.
+If complete responses still wait for the caller, these requests fail after the caller has taken the waiting responses.
+Otherwise they fail at once. They do not wait until the kept entities are read.
 
 ## HTTP/2 client responses with status 1xx, 204 and 304
 
