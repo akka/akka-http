@@ -176,6 +176,8 @@ private[engine] final class HttpHeaderParser private (
   @tailrec private def scanHeaderNameAndReturnIndexOfColon(input: ByteString, start: Int, limit: Int)(ix: Int): Int =
     if (ix < limit)
       (byteChar(input, ix), settings.illegalResponseHeaderNameProcessingMode) match {
+        // no whitespace is allowed between the name and the colon (RFC 9112, section 5.1)
+        case (':', _) if ix > start && WSP(byteChar(input, ix - 1)) => fail(s"Illegal character '${escape(byteChar(input, ix - 1))}' in header name")
         case (':', _) => ix
         case (c, _) if tchar(c) => scanHeaderNameAndReturnIndexOfColon(input, start, limit)(ix + 1)
         // CR and LF end a line, NUL would collide with the trie's end marker

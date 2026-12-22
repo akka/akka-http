@@ -357,7 +357,6 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
         illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Ignore)
     ) {
       parseLine(s" Connection: close${newLine}x")
-      parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
     }
 
@@ -367,8 +366,22 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
         illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Warn)
     ) {
       parseLine(s" Connection: close${newLine}x")
-      parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
+    }
+
+    "reject whitespace between a header name and the colon in all modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderNameProcessingMode.Error, IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore)
+        line <- Seq("Connection : close", "Content-Length\t: 5", "X-A \t: v", "X-A  : v", " : v")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderNameProcessingMode = mode)) {
+        withClue(s"mode $mode line '${line.replace("\t", "<TAB>")}': ") {
+          val error = the[ParsingException] thrownBy parseLine(s"$line${newLine}x")
+          error.info.summary should startWith("Illegal character")
+          error.info.summary should endWith("in header name")
+          // the parser still works afterwards
+          parseLine(s"X-A: v${newLine}x")._2 shouldEqual RawHeader("X-A", "v")
+        }
+      }
     }
 
     Seq(IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore).foreach { nameMode =>
