@@ -387,6 +387,17 @@ The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS`
 
 If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.
 
+## HTTP/2 client: server closes the connection
+
+When the server closes the connection, the HTTP/2 client now keeps a response readable if it was completely received.
+Before, the client dropped the data that the application had not read yet, and the response entity completed without it.
+The entity stays available as long as the application keeps reading it. If the application does not read any data for the duration of `akka.http.client.idle-timeout`, the entity fails.
+
+A response entity that is not complete now fails with an exception.
+Before, it completed normally, so the application could not detect that data was missing.
+
+Requests without a response fail at once, as before.
+
 ## HTTP/2 client responses with status 1xx, 204 and 304
 
 The HTTP/2 client now skips interim 1xx responses, such as 103 Early Hints, and returns the final response that follows.

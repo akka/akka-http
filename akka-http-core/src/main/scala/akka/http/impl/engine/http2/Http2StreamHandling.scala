@@ -435,6 +435,24 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
   private var lastStreamIdOfGoAway = Int.MaxValue // of the GOAWAY that the client received
 
+  /**
+   * Ends all client streams after the server closed the connection. A completely received response entity stays readable,
+   * its stream closes once it is read or cancelled. Everything else is shut down.
+   */
+  def endStreamsAfterServerClosed(): Unit = updateAllStates({
+    case Open(buffer, outStream) if buffer.isEndStreamReceived =>
+      outStream.cancelStream()
+      IncomingCompleteAfterReset(buffer)
+    case HalfClosedLocal(buffer) if buffer.isEndStreamReceived => IncomingCompleteAfterReset(buffer)
+    case complete: IncomingCompleteAfterReset                  => complete
+    case other =>
+      other.shutdown()
+      Closed
+  }, "endStreamsAfterServerClosed")
+
+  /** The amount of received data that is not read yet */
+  protected def unreadData: Int = totalBufferedData
+
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
@@ -998,10 +1016,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * The peer sent all of its data before the stream was reset or refused by a GOAWAY. The reset was sent because the
-   * outgoing side failed, or received as RST_STREAM(NO_ERROR) after a complete response. The buffered data stays
-   * available to the entity until it is read or cancelled, then the stream is closed. The stream counts as active
-   * until then.
+   * The peer sent all of its data before the stream was reset or refused by a GOAWAY, or before the server closed the
+   * connection. The reset was sent because the outgoing side failed, or received as RST_STREAM(NO_ERROR) after a
+   * complete response. The buffered data stays available to the entity until it is read or cancelled, then the stream
+   * is closed. The stream counts as active until then.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def handle(event: StreamFrameEvent): StreamState = event match {

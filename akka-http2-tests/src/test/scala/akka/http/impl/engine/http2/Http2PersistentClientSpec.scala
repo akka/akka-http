@@ -698,6 +698,38 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    "when the server closes the connection" should {
+      "keep a complete response readable, answer the other request with a 502 and use a new connection for the next request" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          val response1 = client.expectResponse()
+          response1.attribute(requestIdAttr).get.id shouldBe "req1"
+          conn1.fromServer.sendComplete()
+
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.BadGateway
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
+
+          sendGet("req3")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          conn2.sendHEADERS(conn2.expectHeadersStreamId(), endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req3"
+
+          Unmarshal(response1.entity).to[String].futureValue shouldBe "hello"
+        }
+      }
+    }
+
     "when a request entity fails before the response headers" should {
       val entityFailedText = "The request entity failed before the server delivered a response."
       val otherRequestText = "The connection was closed before the server delivered a response."

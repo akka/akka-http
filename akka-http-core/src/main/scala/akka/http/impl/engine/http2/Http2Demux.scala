@@ -39,7 +39,7 @@ import scala.util.control.NonFatal
  * INTERNAL API
  */
 @InternalApi
-private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser, override val idleTimeout: Duration)
   extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false) {
 
   // throws Http2ProtocolException for a malformed trailer block, which fails the response entity
@@ -74,6 +74,7 @@ private[http2] class Http2ServerDemux(http2Settings: Http2ServerSettings, initia
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
   def completionTimeout: FiniteDuration = throw new IllegalArgumentException("Completion timeout not supported for servers")
+  def idleTimeout: Duration = throw new IllegalArgumentException("Idle timeout not supported for servers")
 }
 
 /**
@@ -222,6 +223,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
   def completionTimeout: FiniteDuration
+  def idleTimeout: Duration
   def streamFailureLogOverride: Option[LoggingAdapter] = None
 
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
@@ -232,6 +234,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       import Http2Demux.CompletionTimeout
       import Http2Demux.GoAwayGracePeriod
+      import Http2Demux.UnreadEntitiesCheck
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] = stage.wrapTrailingHeaders(headers)
 
@@ -292,7 +295,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       override def pushFrameOut(event: FrameEvent): Unit = {
         pingState.onDataFrameSeen()
-        push(frameOut, event)
+        if (!serverClosed) push(frameOut, event)
       }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
@@ -352,6 +355,19 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private var connectionAborted: Throwable = null
       private var streamsAbortedWith: Throwable = null
       private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
+
+      private def cancelSubstreamIn(): Unit =
+        if (!isClosed(substreamIn)) {
+          cancel(substreamIn)
+          // With a non-zero `stream-cancellation-delay` the cancellation takes effect late. Until then, upstream failure or
+          // completion would terminate the stage and drop a queued GOAWAY or unread response entities, so ignore both.
+          setHandler(substreamIn, new InHandler {
+            override def onPush(): Unit = ()
+            override def onUpstreamFinish(): Unit = ()
+            override def onUpstreamFailure(ex: Throwable): Unit = ()
+          })
+        }
+
       private def abortConnection(cause: Throwable, streamsCause: Throwable, deliverBufferedResponses: Boolean = false): Unit =
         if (connectionAborted eq null) {
           connectionAborted = cause
@@ -366,16 +382,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               refusedStreamFailure
             }
           } else {
-            if (!isClosed(substreamIn)) {
-              cancel(substreamIn)
-              // With a non-zero `stream-cancellation-delay` the cancellation takes effect late. Until then,
-              // upstream failure or completion would terminate the stage and drop the queued GOAWAY, so ignore both.
-              setHandler(substreamIn, new InHandler {
-                override def onPush(): Unit = ()
-                override def onUpstreamFinish(): Unit = ()
-                override def onUpstreamFailure(ex: Throwable): Unit = ()
-              })
-            }
+            cancelSubstreamIn()
             if (!isClosed(substreamOut)) bufferedSubStreamOutput.fail(cause)
           }
           completeIfDone() // completes frameOut once the GOAWAY was flushed
@@ -385,7 +392,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         if (allow != allowReadingIncomingFrames)
           if (allow) {
             debug("Resume reading incoming frames")
-            if (!hasBeenPulled(frameIn)) pull(frameIn)
+            if (!hasBeenPulled(frameIn) && !isClosed(frameIn)) pull(frameIn)
           } else debug("Suspended reading incoming frames") // can't retract pending pull but that's ok
 
         allowReadingIncomingFrames = allow
@@ -477,6 +484,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           pullFrameIn()
         }
 
+        override def onUpstreamFinish(): Unit =
+          if (isServer) super.onUpstreamFinish()
+          else handleServerClosed()
+
         override def onUpstreamFailure(ex: Throwable): Unit = {
           ex match {
             // every IllegalHttp2StreamIdException will be a GOAWAY with PROTOCOL_ERROR
@@ -516,8 +527,34 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         new Http2StreamHandling.RequestStreamResetException(streamId, ErrorCode.REFUSED_STREAM, attrs, refusedRequests)
       }
 
+      // Set when the server closed the connection. The stage then only delivers what was completely received before.
+      private var serverClosed = false
+      private var unreadDataAtLastCheck = 0
+
+      private def handleServerClosed(): Unit = {
+        debug("The server closed the connection")
+        serverClosed = true
+        setKeepGoing(true) // all ports can be closed while response entities are still being read
+        complete(frameOut)
+        // The end is reported without waiting for the entities, so that the other requests are answered at once.
+        // The request side stays open until then, so that the connection owner does not fail buffered responses.
+        if (!isClosed(substreamOut) && !bufferedSubStreamOutput.completed) bufferedSubStreamOutput.endAfterBuffered {
+          if (refusedRequests.nonEmpty) fail(substreamOut, refusedStreamFailure) else complete(substreamOut)
+          cancelSubstreamIn()
+        }
+        endStreamsAfterServerClosed()
+        completeIfDone()
+        unreadDataAtLastCheck = unreadData
+        idleTimeout match {
+          case timeout: FiniteDuration if activeStreamCount() > 0 => scheduleWithFixedDelay(UnreadEntitiesCheck, timeout, timeout)
+          case _ =>
+        }
+      }
+
       private def completeIfDone(): Unit =
-        if (connectionAborted ne null) {
+        if (serverClosed) {
+          if (activeStreamCount() == 0) setKeepGoing(false)
+        } else if (connectionAborted ne null) {
           if (!isClosed(frameOut) && multiplexer.hasFlushedAllData) complete(frameOut)
         } else if (refusedRequests.nonEmpty && activeStreamCount() == 0 && !isClosed(substreamOut))
           abortConnection(refusedStreamFailure, Http2StreamHandling.ConnectionWasAbortedException, deliverBufferedResponses = true)
@@ -563,8 +600,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       setHandler(substreamIn, new InHandler {
         def onPush(): Unit = {
           val sub = grab(substreamIn)
-          if (clientReceivedGoAway) {
-            // the request must not open a stream above the last stream id (RFC 9113 section 6.8)
+          if (clientReceivedGoAway || serverClosed) {
+            // the request must not open a stream above the last stream id (RFC 9113 section 6.8) or on a closed connection
             discardOutgoing(sub)
             refusedRequests :+= (sub.streamId -> sub.correlationAttributes)
             completeIfDone()
@@ -574,7 +611,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         }
 
         override def onUpstreamFinish(): Unit =
-          if (isServer) // on the server side conservatively shut everything down if user handler completes prematurely
+          if (serverClosed) completeIfDone()
+          else if (isServer) // on the server side conservatively shut everything down if user handler completes prematurely
             super.onUpstreamFinish()
           else { // on the client side allow ongoing responses to be delivered for a while even if requests are done
             completeIfDone()
@@ -582,7 +620,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           }
 
         override def onUpstreamFailure(ex: Throwable): Unit =
-          if (!isServer && terminating) {
+          if (serverClosed) completeIfDone() // the connection owner is done, response entities may still be read
+          else if (!isServer && terminating) {
             ex match {
               case _: PersistentConnection.ConnectionBrokenException =>
                 // PersistentConnection.onDisconnected() signals graceful teardown via this exception.
@@ -666,6 +705,11 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           } else {
             pingState.clear()
           }
+        case UnreadEntitiesCheck =>
+          if (unreadData == unreadDataAtLastCheck) {
+            debug("Response entities were not read within the idle-timeout after the server closed the connection")
+            shutdownStreamHandling()
+          } else unreadDataAtLastCheck = unreadData
         case CompletionTimeout =>
           info("Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting.")
 
@@ -690,4 +734,5 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 private[akka] object Http2Demux {
   case object CompletionTimeout
   case object GoAwayGracePeriod
+  case object UnreadEntitiesCheck
 }

@@ -2245,6 +2245,127 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       }
     }
 
+    "handle the server closing the connection" should {
+      val connectionClosedMessage = "The HTTP/2 connection was shut down while the request was still ongoing"
+
+      // two GET requests, chunks of 2 bytes so that a response entity can be partly read, and no window updates for small DATA frames
+      abstract class TwoGetsInFlight extends TwoRequestsInFlight(Get("/first")) {
+        override def settings = super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2))
+
+        def sendCompleteResponse(streamId: Int, data: String): Unit = {
+          sendStatus(streamId, 200, endStream = false)
+          network.sendDATA(streamId, endStream = true, ByteString(data))
+        }
+        def expectEntity(response: HttpResponse, data: String): Unit = {
+          val entity = ByteStringSinkProbe(response.entity.dataBytes)
+          entity.expectUtf8EncodedString(data)
+          entity.expectComplete()
+        }
+      }
+
+      "keep a complete response readable that was not read yet" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+
+        // the other request does not wait until the entity is read
+        user.responseIn.expectComplete()
+        network.toNet.expectComplete()
+        user.requestOut.expectCancellation()
+        expectEntity(response, "abcdef")
+      }
+      "keep the rest of a complete, partly read response readable" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.expectUtf8EncodedString("ab")
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+
+        entity.expectUtf8EncodedString("cdef")
+        entity.expectComplete()
+      }
+      "deliver the trailer of a complete response" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendStatus(1, 200, endStream = false)
+        network.sendDATA(1, endStream = false, ByteString("ab"))
+        network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+
+        val chunks = response.entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq).futureValue
+        chunks shouldEqual Seq(Chunk("ab"), LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
+      }
+      "deliver complete responses that the caller did not take yet" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        sendCompleteResponse(3, "ghijkl")
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+
+        val first = user.expectResponse()
+        val second = user.expectResponse()
+        user.responseIn.expectComplete()
+        expectEntity(second, "ghijkl")
+        expectEntity(first, "abcdef")
+      }
+      "fail a response entity that is not complete, also when it was read up to the end" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendStatus(1, 200, endStream = false)
+        val firstEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(1, endStream = false, ByteString("ab"))
+        firstEntity.expectUtf8EncodedString("ab")
+        network.expect[WindowUpdateFrame]() // stream credit for the consumed data
+        sendStatus(3, 200, endStream = false)
+        val secondEntity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        secondEntity.ensureSubscription()
+        network.fromNet.sendComplete()
+
+        firstEntity.expectError().getMessage shouldBe connectionClosedMessage
+        secondEntity.expectError().getMessage shouldBe connectionClosedMessage
+        user.responseIn.expectComplete()
+        network.toNet.expectComplete()
+      }
+      "cancel the request entity and keep the complete response readable" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 200, endStream = false)
+        network.sendDATA(1, endStream = true, ByteString("abc"))
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+
+        entityDataOut.expectCancellation()
+        user.responseIn.expectComplete()
+        val entity = ByteStringSinkProbe(response.entity.dataBytes)
+        entity.expectUtf8EncodedString("abc")
+        entity.expectComplete()
+      }
+      "stop when the caller cancels the kept response entity" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.expectUtf8EncodedString("ab")
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        entity.cancel()
+      }
+      "fail a kept response entity that is not read within the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.withIdleTimeout(1.second)
+        sendCompleteResponse(1, "abcdef")
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entity.expectUtf8EncodedString("ab")
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        entity.expectError().getMessage shouldBe connectionClosedMessage
+      }
+      "refuse the request above the last stream id of a GOAWAY right before the close" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        val response = user.expectResponse()
+        network.sendFrame(GoAwayFrame(1, ErrorCode.NO_ERROR))
+        network.fromNet.sendComplete()
+
+        val error = user.responseIn.expectError()
+        error shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        error.asInstanceOf[PeerClosedStreamException].streamId shouldBe 3
+        error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        expectEntity(response, "abcdef")
+      }
+    }
+
     "handle incoming GOAWAY from server" should {
 
       "close the connection when receiving GOAWAY with no active streams" inAssertAllStagesStopped new TestSetup {
