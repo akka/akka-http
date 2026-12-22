@@ -180,6 +180,7 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * A bare CR in the reason phrase of a response status line.
 
 In the `warn` and `ignore` modes of `akka.http.parsing.illegal-response-header-value-processing-mode`, each illegal character in a header value is now replaced with a space. Before, the parser kept an illegal character in the value, or removed it when the value also contained a tab, a folded line or a multi-byte UTF-8 character.
+A single byte from 0x80 to 0xBF or from 0xF8 to 0xFF that is not part of a UTF-8 sequence counts as an illegal character too. A value in Latin-1 can therefore lose characters: `©` (0xA9) and `°` (0xB0) become a space, while `é` (0xE9) is still kept.
 
 Unless noted above, the server answers a rejected request with `400 Bad Request`, or `431 Request Header Fields Too Large` for a `Content-Length` value that is too long. When the problem is in a chunk, it fails the request entity stream. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
 
