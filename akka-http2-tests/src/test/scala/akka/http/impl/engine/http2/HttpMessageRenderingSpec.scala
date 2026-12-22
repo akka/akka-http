@@ -377,11 +377,12 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
   "Rendered values with surrounding whitespace" should {
     "be trimmed in headers" in {
       val builder = new VectorBuilder[(String, String)]
-      renderServerHeaders(Seq(RawHeader("x-ws", " v "), RawHeader("x-tab", "\t v w\t"), RawHeader("x-empty", " \t ")), builder)
+      renderServerHeaders(Seq(RawHeader("x-ws", " v "), RawHeader("x-tab", "\t v w\t"), RawHeader("x-empty", " \t "), RawHeader("x-inner", "v\tw")), builder)
       val out = builder.result().toMap
       out("x-ws") shouldEqual "v"
       out("x-tab") shouldEqual "v w"
       out("x-empty") shouldEqual ""
+      out("x-inner") shouldEqual "v\tw"
     }
 
     "be trimmed in trailers" in {

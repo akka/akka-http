@@ -11,6 +11,7 @@ import akka.event.LoggingAdapter
 import akka.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model._
+import akka.http.scaladsl.model.headers.ModeledHeader
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.settings.ServerSettings
 import akka.util.OptionVal
@@ -108,10 +109,11 @@ private[http2] object HttpMessageRendering {
    * Returns false, without adding anything, if the content type cannot be rendered. Dropping it would let the peer guess the type.
    */
   def addContentHeaders(headerPairs: VectorBuilder[(String, String)], entity: HttpEntity): Boolean = {
-    val contentType = if (entity.contentType ne ContentTypes.NoContentType) trimFieldValue(entity.contentType.toString) else null
-    if ((contentType ne null) && !isValidRenderedFieldValue(contentType)) false
+    val hasContentType = entity.contentType ne ContentTypes.NoContentType
+    val contentType = if (hasContentType) renderedFieldValueOrNull(entity.contentType.toString) else null
+    if (hasContentType && (contentType eq null)) false
     else {
-      if (contentType ne null) headerPairs += "content-type" -> contentType
+      if (hasContentType) headerPairs += "content-type" -> contentType
       entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
       true
     }
@@ -145,28 +147,33 @@ private[http2] object HttpMessageRendering {
   }
 
   /**
-   * RFC 9113 §8.2.1: field values must not contain NUL, CR or LF. Characters above 0xFF are rejected as well,
-   * HPACK would truncate them to their low byte, which could turn them into one of those.
+   * Returns `value` without surrounding SP and HTAB, or null if HTTP/2 cannot carry it. Returns the same instance if there
+   * is nothing to trim.
+   *
+   * RFC 9113 §8.2.1: field values must not contain NUL, CR or LF, or start or end with SP or HTAB. Characters above 0xFF
+   * are rejected as well, HPACK would truncate them to their low byte, which could turn them into one of those.
    */
-  private[http2] def isValidRenderedFieldValue(value: String): Boolean = {
+  private[http2] def renderedFieldValueOrNull(value: String): String = {
     val len = value.length
     var i = 0
     while (i < len) {
       val c = value.charAt(i)
-      if (c == '\r' || c == '\n' || c == '\u0000' || c > 0xFF) return false
+      // the first condition is false for nearly all characters
+      if (c <= '\r' && (c == '\r' || c == '\n' || c == '\u0000') || c > 0xFF) return null
       i += 1
     }
-    true
+    if (len > 0 && (isWhitespace(value.charAt(0)) || isWhitespace(value.charAt(len - 1)))) trimFieldValue(value)
+    else value
   }
 
-  /** RFC 9113 §8.2.1: a field value must not start or end with SP or HTAB; returns the same instance if there is nothing to trim. */
-  private[http2] def trimFieldValue(value: String): String = {
-    def ws(c: Char) = c == ' ' || c == '\t'
+  private def isWhitespace(c: Char): Boolean = c == ' ' || c == '\t'
+
+  private def trimFieldValue(value: String): String = {
     var start = 0
     var end = value.length
-    while (start < end && ws(value.charAt(start))) start += 1
-    while (end > start && ws(value.charAt(end - 1))) end -= 1
-    if (start == 0 && end == value.length) value else value.substring(start, end)
+    while (start < end && isWhitespace(value.charAt(start))) start += 1
+    while (end > start && isWhitespace(value.charAt(end - 1))) end -= 1
+    value.substring(start, end)
   }
 
   /** Fields the HTTP/2 engine renders itself or that HTTP/2 forbids; an application must not set them as a plain header. */
@@ -175,15 +182,20 @@ private[http2] object HttpMessageRendering {
 
   /** Lowercases the names and drops the fields HTTP/2 does not allow in trailers or that fail field validation. */
   def trailerPairs(trailers: immutable.Seq[(String, String)], log: LoggingAdapter): immutable.Seq[(String, String)] =
-    trailers.iterator.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> trimFieldValue(value) }.filter {
-      case (name, value) =>
+    trailers.iterator.flatMap {
+      case (rawName, rawValue) =>
+        val name = rawName.toLowerCase(Locale.ROOT)
+        val value = renderedFieldValueOrNull(rawValue)
         val reason =
           if (!isValidRenderedFieldName(name)) "it is not a valid HTTP/2 field name"
-          else if (!isValidRenderedFieldValue(value)) invalidValueReason
+          else if (value eq null) invalidValueReason
           else if (isEngineManagedField(name, value)) "it is managed by the HTTP/2 engine and must not be set explicitly"
           else null
-        if (reason ne null) logSuppressed(log, "trailer", name, value, reason, warn = false)
-        reason eq null
+        if (reason eq null) Some(name -> value)
+        else {
+          logSuppressed(log, "trailer", name, rawValue, reason, warn = false)
+          None
+        }
     }.toVector
 
   private val invalidValueReason = "its value contains a character that HTTP/2 cannot carry (CR, LF, NUL or above 0xFF)"
@@ -243,10 +255,11 @@ private[http2] object HttpMessageRendering {
     // returns whether the field was added
     def addHeader(h: HttpHeader): Boolean = {
       val name = h.lowercaseName
-      if (!HttpMessageRendering.isValidRenderedFieldName(name)) { invalidFieldDebug(h, "it is not a valid HTTP/2 field name"); false }
+      // the names of modeled headers are constants
+      if (!h.isInstanceOf[ModeledHeader] && !HttpMessageRendering.isValidRenderedFieldName(name)) { invalidFieldDebug(h, "it is not a valid HTTP/2 field name"); false }
       else {
-        val value = HttpMessageRendering.trimFieldValue(h.value)
-        if (!HttpMessageRendering.isValidRenderedFieldValue(value)) { invalidFieldDebug(h, invalidValueReason); false }
+        val value = HttpMessageRendering.renderedFieldValueOrNull(h.value)
+        if (value eq null) { invalidFieldDebug(h, invalidValueReason); false }
         else if (HttpMessageRendering.isEngineManagedField(name, value)) {
           // a proxy may forward te, so that one is only logged at debug
           if (name == "te") invalidFieldDebug(h, "its value is not 'trailers'")
@@ -314,9 +327,9 @@ private[http2] object HttpMessageRendering {
     if (shouldRenderAutoHeaders && !peerIdSeen) {
       peerIdHeader match {
         case Some((name, rawValue)) =>
-          val value = trimFieldValue(rawValue)
-          if (isValidRenderedFieldValue(value)) headerPairs += name -> value
-          else logSuppressed(log, "header", name, value, invalidValueReason, warn = false)
+          val value = renderedFieldValueOrNull(rawValue)
+          if (value ne null) headerPairs += name -> value
+          else logSuppressed(log, "header", name, rawValue, invalidValueReason, warn = false)
         case None =>
       }
     }
