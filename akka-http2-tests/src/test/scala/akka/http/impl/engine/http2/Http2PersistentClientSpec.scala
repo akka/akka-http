@@ -419,11 +419,12 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         Unmarshal(response.entity).to[String].futureValue shouldBe "The server closed the connection before delivering a response."
       }
 
-      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode): Unit = {
+      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode, message: String = "was closed by peer with code"): Unit = {
         expect502(response, id)
         val cause = response.attribute(AttributeKeys.peerClosedStream).get
         cause.numericErrorCode shouldBe code.id
         cause.errorCode shouldBe code.toString
+        cause.getMessage should include(message)
       }
 
       def expect502WithoutCause(response: HttpResponse, id: String): Unit = {
@@ -478,6 +479,26 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           val response2 = client.expectResponse()
           response2.status shouldBe StatusCodes.OK
           response2.attribute(requestIdAttr).get.id shouldBe "req2"
+        }
+      }
+      "answer the request with a 502 that says the client reset the stream when a WINDOW_UPDATE overflows the stream window" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn.doHandshake()
+          conn.expectHeadersStreamId()
+          val entityDataOut = TestPublisher.probe[ByteString]()
+          client.sendRequest(HttpRequest(HttpMethods.POST, "/req2", entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut)))
+            .addAttribute(requestIdAttr, RequestId("req2")))
+          client.responsesIn.request(1)
+          val streamId2 = conn.expectHeadersStreamId()
+
+          conn.sendFrame(WindowUpdateFrame(streamId2, Int.MaxValue))
+
+          expect502WithoutCause(client.expectResponse(), "req1")
+          expect502WithCause(client.expectResponse(), "req2", ErrorCode.FLOW_CONTROL_ERROR, "was reset by this client with code")
+          entityDataOut.expectCancellation()
         }
       }
 

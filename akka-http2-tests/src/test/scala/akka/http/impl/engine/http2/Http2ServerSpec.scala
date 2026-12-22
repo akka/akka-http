@@ -3215,6 +3215,21 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.expectError()
         entityDataOut.sendComplete()
       }
+      "fail a complete but unread request entity and cancel the response when a WINDOW_UPDATE overflows the stream window" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)
+        network.sendRequestHEADERS(1, request, endStream = false)
+        val receivedRequest = user.expectRequest()
+        network.sendDATA(1, endStream = true, ByteString("abc"))
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitResponse(1, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+
+        network.sendFrame(WindowUpdateFrame(1, Int.MaxValue))
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR))
+        entityDataOut.expectCancellation()
+        ByteStringSinkProbe(receivedRequest.entity.dataBytes).expectError()
+      }
 
       "backpressure incoming frames when outgoing control frame buffer fills" inAssertAllStagesStopped new TestSetup with HandlerFunctionSupport {
         override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withOutgoingControlFrameBufferSize(1))

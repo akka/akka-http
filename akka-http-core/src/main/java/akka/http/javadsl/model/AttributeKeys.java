@@ -19,8 +19,11 @@ public final class AttributeKeys {
 
     /**
      * Set on the {@code 502 Bad Gateway} response of a managed persistent HTTP/2 connection when the server reset the
-     * stream of that request before it sent the response headers. The error code {@code REFUSED_STREAM} means that the
-     * server did not process this request. Other requests in flight on the same connection do not have the attribute.
+     * stream of that request before it sent the response headers. Also set when the client reset the stream with
+     * {@code FLOW_CONTROL_ERROR}, because a {@code WINDOW_UPDATE} of the server overflowed the stream window before the
+     * response headers. The exception carries the error code, and its message says which side reset the stream. The error
+     * code {@code REFUSED_STREAM} means that the server did not process this request. Other requests in flight on the
+     * same connection do not have the attribute and may have been processed.
      */
     @ApiMayChange
     public static final AttributeKey<akka.http.scaladsl.model.http2.PeerClosedStreamException> peerClosedStream =
