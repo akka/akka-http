@@ -117,6 +117,33 @@ Alternatively to marshal your types to pretty printed JSON, bring a `PrettyPrint
 
 To learn more about how spray-json works please refer to its [documentation][spray-json].
 
+## WebSocket messages
+
+`SprayJsonSupport` also provides a marshaller to a WebSocket `TextMessage` and an unmarshaller from a WebSocket
+`Message` for every type `T` that an implicit `spray.json.RootJsonWriter` and/or `spray.json.RootJsonReader` is available for,
+as well as for `JsValue` itself:
+
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message }
+
+Marshalling always produces a strict `TextMessage`, printed with the implicit `JsonPrinter` in scope (`CompactPrinter` by default,
+see @ref[Pretty printing](#pretty-printing)).
+
+When unmarshalling, both strict and streamed text messages are supported. Depending on message size, network chunking can turn any
+message into a streamed one when it arrives, so streamed messages are collected into a strict message first, which requires an implicit
+`Materializer` (an implicit `ActorSystem` is enough) and is bounded by a timeout of 5 seconds by default. To use a different timeout, either
+use `sprayJsonMessageUnmarshallerWithTimeout` / `sprayJsValueMessageUnmarshallerWithTimeout` explicitly:
+
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message-explicit-timeout }
+
+or create your own support object overriding the default timeout, and import from that instead of `SprayJsonSupport._`:
+
+@@snip [SprayJsonWebSocketExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonWebSocketExampleSpec.scala) { #websocket-message-custom-timeout }
+
+Invalid JSON fails the resulting future with a `spray.json.JsonParser.ParsingException`. A `BinaryMessage` is not unmarshalled, since
+JSON is expected to be sent as text; the binary data is drained and the future fails with an `IllegalArgumentException`.
+If you need to accept JSON in binary messages, collect the data yourself (e.g. with `BinaryMessage.toStrict`) and unmarshal the
+resulting `ByteString` with the `FromByteStringUnmarshaller` that `SprayJsonSupport` also provides.
+
 @@@
 
 [spray-json]: https://github.com/spray/spray-json
