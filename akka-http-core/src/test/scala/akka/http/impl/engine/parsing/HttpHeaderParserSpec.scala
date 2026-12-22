@@ -236,22 +236,28 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       }
     }
 
-    "replace CR and NUL with a space and drop other illegal characters in a header value in the warn and ignore modes" in {
+    "replace illegal characters in a header value with a space in the warn and ignore modes" in {
       for {
         mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
         (value, expected) <- Seq(
           "foo\rbar" -> "foo bar",
           "1\r0" -> "1 0",
           "a\u0000b" -> "a b",
-          "foo\u0001bar" -> "foobar",
-          "foo\u007Fbar" -> "foobar",
-          "a\u0001\rb" -> "a b",
+          "foo\u0001bar" -> "foo bar",
+          "foo\u007Fbar" -> "foo bar",
+          "a\u0001\rb" -> "a  b",
           "\rfoo" -> "foo",
           "foo\r" -> "foo",
           "\u0000foo" -> "foo",
           "foo\u0000" -> "foo",
           "\r\u0000 foo \u0000\r" -> "foo",
           "\r\u0000" -> "",
+          "\u0001" -> "",
+          "\u0001\u007F\r\u0000" -> "",
+          "\u0001foo\u007F" -> "foo",
+          "a\tb\u0001c" -> "a b c",
+          "a\r\n b\u007Fc" -> "a b c",
+          "a\u00E9\u0001\u20AC" -> "a\u00E9 \u20AC",
           "a\rb\rc" -> "a b c",
           "a\r\rb" -> "a  b",
           "foo\tba\rr" -> "foo ba r",
@@ -294,7 +300,7 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
             for (_ <- 1 to 3) {
               parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
               for (v <- Seq("ab", "aa", "ac", "a", "b", "a b", "\u0001a"))
-                parseLine(s"$name: $v${newLine}x")._2.value shouldEqual v.filter(_ >= ' ')
+                parseLine(s"$name: $v${newLine}x")._2.value shouldEqual v.trim
             }
           }
         }

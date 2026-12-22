@@ -1054,7 +1054,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
 
       "with illegal characters in a header value in the warn and ignore modes" in {
         import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
-        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foo bar", "a\u0000b" -> "a b", "foo\tba\rr" -> "foo ba r", "a\rb\u00E9" -> "a b\u00E9", "foo\u0001bar" -> "foobar"); split <- Seq(false, true))
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foo bar", "a\u0000b" -> "a b", "foo\tba\rr" -> "foo ba r", "a\rb\u00E9" -> "a b\u00E9", "foo\u0001bar" -> "foo bar", "foo\u007Fbar" -> "foo bar", "foo\u0080bar" -> "foo bar"); split <- Seq(false, true))
           new Test {
             override protected def parserSettings: ParserSettings =
               super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
@@ -1066,9 +1066,9 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
-      "with a CR or NUL inside a framing header value in the warn and ignore modes" in {
+      "with an illegal character inside a framing header value in the warn and ignore modes" in {
         import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
-        for (m <- Seq(Warn, Ignore); c <- Seq("\r", "\u0000"); (h, summary) <- Seq(s"Transfer-Encoding: chun${c}ked" -> "Illegal Transfer-Encoding header", s"Content-Length: 1${c}0" -> "Illegal `Content-Length` header value"); split <- Seq(false, true))
+        for (m <- Seq(Warn, Ignore); c <- Seq("\r", "\u0000", "\u0001", "\u007F"); (h, summary) <- Seq(s"Transfer-Encoding: chun${c}ked" -> "Illegal Transfer-Encoding header", s"Content-Length: 1${c}0" -> "Illegal `Content-Length` header value"); split <- Seq(false, true))
           new Test {
             override protected def parserSettings: ParserSettings =
               super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
