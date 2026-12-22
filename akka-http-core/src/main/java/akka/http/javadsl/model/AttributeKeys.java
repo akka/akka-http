@@ -28,4 +28,14 @@ public final class AttributeKeys {
     @ApiMayChange
     public static final AttributeKey<akka.http.scaladsl.model.http2.PeerClosedStreamException> peerClosedStream =
             (AttributeKey<akka.http.scaladsl.model.http2.PeerClosedStreamException>)(Object)akka.http.scaladsl.model.AttributeKeys.peerClosedStream();
+
+    /**
+     * Set on the {@code 500 Internal Server Error} response that the HTTP/2 client creates itself when it cannot render
+     * a request, for example because the content type of the entity has a character that HTTP/2 does not allow. Nothing
+     * was sent to the server for this request. The value is the reason, and the response entity fails with it.
+     * A response from the server never has this attribute.
+     */
+    @ApiMayChange
+    public static final AttributeKey<Throwable> requestRenderingFailure =
+            (AttributeKey<Throwable>)(Object)akka.http.scaladsl.model.AttributeKeys.requestRenderingFailure();
 }

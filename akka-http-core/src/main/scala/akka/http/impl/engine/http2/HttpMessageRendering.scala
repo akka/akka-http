@@ -17,6 +17,7 @@ import akka.util.OptionVal
 
 import scala.collection.immutable
 import scala.collection.immutable.VectorBuilder
+import scala.util.control.NoStackTrace
 
 /** INTERNAL API */
 @InternalApi
@@ -75,7 +76,12 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
   def apply(r: R): Http2SubStream = {
     val headerPairs = initialHeaderPairs(r)
 
-    HttpMessageRendering.addContentHeaders(headerPairs, r.entity, log)
+    if (!HttpMessageRendering.addContentHeaders(headerPairs, r.entity))
+      Http2SubStream.renderingFailed(r.entity, nextStreamId(r), r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]), HttpMessageRendering.InvalidContentTypeException)
+    else renderMessage(r, headerPairs)
+  }
+
+  private def renderMessage(r: R, headerPairs: VectorBuilder[(String, String)]): Http2SubStream = {
     HttpMessageRendering.renderHeaders(r.headers, headerPairs, peerIdHeader, log, isServer = r.isResponse, shouldRenderAutoHeaders = true, dateHeaderRendering)
 
     val streamId = nextStreamId(r)
@@ -94,17 +100,21 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
 /** INTERNAL API */
 @InternalApi
 private[http2] object HttpMessageRendering {
+  val InvalidContentTypeException: Throwable =
+    new IllegalArgumentException("The content-type of the entity cannot be rendered as an HTTP/2 field value (it contains CR, LF, NUL or a character above 0xFF)") with NoStackTrace
+
   /**
    * Mutates `headerPairs` adding headers related to content (type and length).
+   * Returns false, without adding anything, if the content type cannot be rendered. Dropping it would let the peer guess the type.
    */
-  def addContentHeaders(headerPairs: VectorBuilder[(String, String)], entity: HttpEntity, log: LoggingAdapter): Unit = {
-    if (entity.contentType ne ContentTypes.NoContentType) {
-      val value = trimFieldValue(entity.contentType.toString)
-      // an invalid content type is dropped like any other invalid field, the other streams of the connection are not affected
-      if (isValidRenderedFieldValue(value)) headerPairs += "content-type" -> value
-      else logSuppressed(log, "header", "content-type", value, invalidValueReason, warn = false)
+  def addContentHeaders(headerPairs: VectorBuilder[(String, String)], entity: HttpEntity): Boolean = {
+    val contentType = if (entity.contentType ne ContentTypes.NoContentType) trimFieldValue(entity.contentType.toString) else null
+    if ((contentType ne null) && !isValidRenderedFieldValue(contentType)) false
+    else {
+      if (contentType ne null) headerPairs += "content-type" -> contentType
+      entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
+      true
     }
-    entity.contentLengthOption.foreach(headerPairs += "content-length" -> _.toString)
   }
 
   /** Connection-specific fields, which HTTP/2 forbids in trailers; `te` is only allowed with the value `trailers`. */

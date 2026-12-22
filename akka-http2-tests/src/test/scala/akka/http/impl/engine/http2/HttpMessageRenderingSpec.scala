@@ -391,47 +391,40 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
   }
 
   "The rendered entity content type" should {
-    def contentTypeFields(entity: HttpEntity, log: LoggingAdapter = NoLogging): Seq[(String, String)] = {
+    // None if the content type cannot be rendered
+    def contentTypeFields(entity: HttpEntity): Option[Seq[(String, String)]] = {
       val builder = new VectorBuilder[(String, String)]
-      HttpMessageRendering.addContentHeaders(builder, entity, log)
-      builder.result()
+      if (HttpMessageRendering.addContentHeaders(builder, entity)) Some(builder.result()) else None
     }
     def withParam(value: String) =
       ContentType(MediaType.customWithOpenCharset("text", "x", params = Map("a" -> value)), HttpCharsets.`UTF-8`)
 
     "be unchanged when valid" in {
       contentTypeFields(HttpEntity(ContentTypes.`application/json`, "{}")) shouldEqual
-        Seq("content-type" -> "application/json", "content-length" -> "2")
-      contentTypeFields(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "a")).head shouldEqual ("content-type" -> "text/plain; charset=UTF-8")
+        Some(Seq("content-type" -> "application/json", "content-length" -> "2"))
+      contentTypeFields(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "a")).get.head shouldEqual ("content-type" -> "text/plain; charset=UTF-8")
     }
 
-    "be dropped when a parameter value contains CR or LF" in {
-      val out = contentTypeFields(HttpEntity(withParam("x\r\ny: z"), "a"))
-      out.map(_._1) shouldEqual Seq("content-length")
+    "be rejected when a parameter value contains CR or LF" in {
+      contentTypeFields(HttpEntity(withParam("x\r\ny: z"), "a")) shouldEqual None
     }
 
-    "be dropped when a parameter value contains characters above 0xFF" in {
-      val out = contentTypeFields(HttpEntity(withParam("x\u010D\u010Ay: z"), "a"))
-      out.map(_._1) shouldEqual Seq("content-length")
-      noControlBytesIn(out)
+    "be rejected when a parameter value contains characters above 0xFF" in {
+      contentTypeFields(HttpEntity(withParam("x\u010D\u010Ay: z"), "a")) shouldEqual None
     }
 
-    "be dropped when the media type contains CR or LF" in {
+    "be rejected when the media type contains CR or LF" in {
       val ct = MediaType.customWithOpenCharset("text", "x\r\ny").toContentType(HttpCharsets.`UTF-8`)
-      contentTypeFields(HttpEntity(ct, "a")).map(_._1) shouldEqual Seq("content-length")
+      contentTypeFields(HttpEntity(ct, "a")) shouldEqual None
     }
 
     "be trimmed when the media type has trailing whitespace" in {
       val ct = ContentType(MediaType.customBinary("application", "x \t", MediaType.Compressible))
-      contentTypeFields(HttpEntity(ct, ByteString("a"))).find(_._1 == "content-type").get._2 shouldEqual "application/x"
+      contentTypeFields(HttpEntity(ct, ByteString("a"))).get.find(_._1 == "content-type").get._2 shouldEqual "application/x"
     }
 
-    "be logged escaped at debug level when dropped" in {
-      val log = new RecordingLog
-      contentTypeFields(HttpEntity(withParam("x\r\ny: z"), "a"), log)
-      log.debugs should have size 1
-      log.warnings shouldBe empty
-      log.debugs.head should (include("content-type") and not include "\r" and not include "\n")
+    "not be rendered when the entity has no content type" in {
+      contentTypeFields(HttpEntity.Empty) shouldEqual Some(Seq("content-length" -> "0"))
     }
   }
 

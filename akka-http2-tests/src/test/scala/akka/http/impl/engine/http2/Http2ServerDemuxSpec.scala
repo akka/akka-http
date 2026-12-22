@@ -50,7 +50,8 @@ class Http2ServerDemuxSpec extends AkkaSpecWithMaterializer("""
         response,
         OptionVal.None,
         Left(ByteString.empty),
-        Map.empty
+        Map.empty,
+        OptionVal.None
       ))
 
       frameConsumer.expectNext() shouldBe an[SettingsFrame]

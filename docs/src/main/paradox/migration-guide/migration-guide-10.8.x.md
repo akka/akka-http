@@ -117,7 +117,27 @@ The server and client no longer send `keep-alive`, `proxy-connection` or `upgrad
 
 A server still answers a request that carries one of these fields with `400 Bad Request`, because RFC 9113 requires it.
 
-The server and client drop a header or trailer field that the application sets and that has an illegal name, or a value with NUL, CR, LF or a character above `U+00FF`. They remove leading and trailing spaces and tabs from the value of every field they send. A field set explicitly with a `Date`, `Server` or `User-Agent` header replaces the engine's field, but a `CustomHeader` with one of these names is dropped, as a `RawHeader` is. The same checks apply to the content type of the entity and to the `Server` and `User-Agent` values from the settings: an invalid content type or value is not sent. If several `Date` headers are set, only the first is sent. The same holds for several `Server` headers in a response and several `User-Agent` headers in a request. A `Server` header in a request and a `User-Agent` header in a response are not sent.
+The server and client drop a header or trailer field that the application sets and that has an illegal name, or a value with NUL, CR, LF or a character above `U+00FF`. They remove leading and trailing spaces and tabs from the value of every field they send. A field set explicitly with a `Date`, `Server` or `User-Agent` header replaces the engine's field, but a `CustomHeader` with one of these names is dropped, as a `RawHeader` is. The same checks apply to the `Server` and `User-Agent` values from the settings: an invalid value is not sent. If several `Date` headers are set, only the first is sent. The same holds for several `Server` headers in a response and several `User-Agent` headers in a request. A `Server` header in a request and a `User-Agent` header in a response are not sent.
+
+A request or response whose entity content type has NUL, CR, LF or a character above `U+00FF` is not sent. Other streams of the connection are not affected.
+
+* The server logs a warning and resets the stream of that response with `INTERNAL_ERROR`.
+* The client logs a warning and answers the request itself, with a `500 Internal Server Error` response whose entity fails. This response has the `AttributeKeys.requestRenderingFailure` attribute with the reason as a `Throwable`. A response from the server does not have the attribute. This applies to managed persistent connections as well.
+
+Scala
+:   ```scala
+    response.attribute(AttributeKeys.requestRenderingFailure) match {
+      case Some(reason) => // the client could not render the request and did not send it
+      case None         => // any other response
+    }
+    ```
+
+Java
+:   ```java
+    response.getAttribute(AttributeKeys.requestRenderingFailure).ifPresent(reason -> {
+      // the client could not render the request and did not send it
+    });
+    ```
 
 The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR and LF in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
 
