@@ -275,3 +275,11 @@ The form field directives read the limit from the request's parser settings, so 
 `entity(as[FormData])` with the default unmarshaller, and the client side, use `akka.http.parsing.max-form-field-count`. To apply other parser settings there, use `Unmarshaller.urlEncodedFormDataUnmarshaller(parserSettings, ranges)`. In the Java API, use `Unmarshaller.entityToWwwUrlEncodedFormData(parserSettings)`.
 
 The directives `formFieldMap`, `formFieldSeq` and `formFieldMultiMap` now also parse `multipart/form-data` entities with the request's parser settings and log. Before, they used the settings from the actor system's configuration.
+
+## JWT algorithm of HMAC secrets
+
+Since Akka HTTP 10.8.1, a JWT secret with an HMAC algorithm accepts only tokens signed with its configured `algorithm`. Before, a secret configured for `HS256` also accepted tokens signed with `HS224`, `HS384` or `HS512`. The `jwt` directive now answers such tokens with 401 Unauthorized.
+
+If an issuer signs with another algorithm than the configured one, set `algorithm` in `akka.http.jwt.secrets` to the algorithm the issuer uses. If an issuer signs with several HMAC algorithms, add one entry for each algorithm, each with its own `key-id`. With several HMAC secrets, the key id of a token must name the entry for its algorithm, or be absent.
+
+Public keys are not affected.
