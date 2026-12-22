@@ -432,6 +432,94 @@ class PathDirectivesSpec extends RoutingSpec with Inside {
     }
   }
 
+  "PathMatcher.repeat with a large number of repetitions" should {
+    // A number of repetitions far beyond any reasonable JVM stack depth.
+    val n = 100000
+
+    "match many segments without overflowing the stack" in {
+      val route = path(Segments(min = 0, max = Int.MaxValue)) { segments => complete(segments.size.toString) }
+      val uri = "/" + Seq.fill(n)("a").mkString("/")
+      Get(uri) ~> route ~> check { responseAs[String] shouldEqual n.toString }
+    }
+
+    "match many separators without overflowing the stack" in {
+      val route = rawPathPrefix(Slash.repeat(min = 0, max = Int.MaxValue) ~ "x") { completeOk }
+      Get("/" + "/".repeat(n) + "x") ~> route ~> check { status shouldEqual StatusCodes.OK }
+    }
+  }
+
+  "PathMatcher.repeat with a matcher that matches without consuming input" should {
+    import PathMatcher._
+    import akka.http.scaladsl.model.Uri.Path
+    // Fails the test when a repetition does not stop.
+    def limitCalls[L](matcher: PathMatcher[L], maxCalls: Int = 100): PathMatcher[L] =
+      new PathMatcher[L]()(matcher.ev) {
+        private var calls = 0
+        def apply(path: Path) = {
+          calls += 1
+          if (calls > maxCalls) fail(s"matcher was called more than $maxCalls times")
+          matcher(path)
+        }
+      }
+
+    def optionalSegment = limitCalls(Segment.?.map(_.getOrElse("")))
+
+    "terminate for max = Int.MaxValue with a neutral matcher" in {
+      limitCalls(PathMatchers.Neutral).repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
+    }
+
+    "terminate for max = Int.MaxValue with an optional segment" in {
+      optionalSegment.repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), Tuple1(List("", "")))
+    }
+
+    "terminate for max = Int.MaxValue with an optional slash-segment" in {
+      limitCalls((Slash ~ Segment).?.map(_.getOrElse(""))).repeat(0, Int.MaxValue)
+        .apply(Path("/a/b")) shouldEqual Matched(Path(""), Tuple1(List("a", "b", "")))
+    }
+
+    "terminate for max = Int.MaxValue with a regex that matches an empty prefix of a segment" in {
+      limitCalls(PathMatcher("[0-9]*".r)).repeat(0, Int.MaxValue)
+        .apply(Path("abc")) shouldEqual Matched(Path("abc"), Tuple1(List("", "")))
+      limitCalls(PathMatcher("([0-9]*)".r)).repeat(0, Int.MaxValue)
+        .apply(Path("12abc/d")) shouldEqual Matched(Path("abc/d"), Tuple1(List("12", "")))
+    }
+
+    "terminate for max = Int.MaxValue with a separator that matches an empty prefix of a segment" in {
+      limitCalls(PathMatchers.Neutral).repeat(0, Int.MaxValue, separator = PathMatcher("[0-9]*".r).tmap(_ => ()))
+        .apply(Path("abc")) shouldEqual Matched(Path("abc"), ())
+    }
+
+    "continue for max = Int.MaxValue when only the separator consumes input" in {
+      optionalSegment.repeat(0, Int.MaxValue, separator = Slash)
+        .apply(Path("/a/b")) shouldEqual Matched(Path(""), Tuple1(List("", "a", "b")))
+    }
+
+    "continue for max = Int.MaxValue when the next segment equals the consumed one" in {
+      (Segment ~ Slash).repeat(0, Int.MaxValue)
+        .apply(Path("a/a/a/")) shouldEqual Matched(Path(""), Tuple1(List("a", "a", "a")))
+    }
+
+    "continue for max = Int.MaxValue within a segment" in {
+      PathMatcher("[0-9]".r).repeat(0, Int.MaxValue)
+        .apply(Path("123/a")) shouldEqual Matched(Path("/a"), Tuple1(List("1", "2", "3")))
+    }
+
+    "still match min repetitions before stopping" in {
+      optionalSegment.repeat(3, Int.MaxValue).apply(Path("/a/b")) shouldEqual
+        Matched(Path("/a/b"), Tuple1(List("", "", "")))
+    }
+
+    "match max times for a finite max" in {
+      optionalSegment.repeat(2, 5).apply(Path("/a/b")) shouldEqual
+        Matched(Path("/a/b"), Tuple1(List("", "", "", "", "")))
+    }
+
+    "terminate for a large finite max" in {
+      limitCalls(PathMatchers.Neutral, maxCalls = 100000).repeat(0, 100000)
+        .apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
+    }
+  }
+
   implicit class WithIn(str: String) {
     def inThe(f: String => Unit) = convertToWordSpecStringWrapper(str) in f(str)
     def inThe(body: => Unit) = convertToWordSpecStringWrapper(str) in body
