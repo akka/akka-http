@@ -143,6 +143,7 @@ private[http2] object PersistentConnection {
         })(ExecutionContext.parasitic)
 
         var requestOutPulled = false
+        var responseFailure: Option[Throwable] = None
         requestOut.setHandler(new OutHandler {
           override def onPull(): Unit =
             requestOutPulled = true
@@ -151,7 +152,7 @@ private[http2] object PersistentConnection {
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = throw new IllegalStateException("no response push expected while connecting")
           override def onUpstreamFinish(): Unit = ()
-          override def onUpstreamFailure(ex: Throwable): Unit = ()
+          override def onUpstreamFailure(ex: Throwable): Unit = responseFailure = Some(ex)
         })
 
         override def onPush(): Unit = () // Pull might have happened before the connection failed. Element is kept in slot.
@@ -162,6 +163,14 @@ private[http2] object PersistentConnection {
         }
 
         val onConnected = getAsyncCallback[Unit] { _ =>
+          // the stream may already be closed when the success of the connection future arrives
+          if (responseIn.isClosed || requestOut.isClosed)
+            connectionFailed(responseFailure.getOrElse(new StreamTcpException("connection closed before it was established")))
+          else connectionEstablished()
+        }
+        val onFailed = getAsyncCallback[Throwable](connectionFailed)
+
+        def connectionEstablished(): Unit = {
           log.debug("HTTP/2 persistent connection established")
           if (maxConnectionAge > Duration.Zero) scheduleOnce(ConnectionMaxAgeReached, maxConnectionAge)
           val newState = new Connected(requestOut, responseIn)
@@ -171,7 +180,7 @@ private[http2] object PersistentConnection {
             else if (!hasBeenPulled(requestIn)) pull(requestIn)
           }
         }
-        val onFailed = getAsyncCallback[Throwable] { cause =>
+        def connectionFailed(cause: Throwable): Unit = {
           // If the materialized value is failed, then the stream should be broken by design.
           // Nevertheless also kick our ends of the stream.
           responseIn.cancel()

@@ -658,6 +658,35 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    "reconnect when the connection is closed before it is reported as established" inAssertAllStagesStopped new TestSetup(tls) {
+      val tcpConnected = TestProbe()
+      val reportEstablished = Promise[Unit]()
+      override def clientSettings: ClientConnectionSettings = {
+        val settings = super.clientSettings
+        settings.withTransport(new ClientTransport {
+          override def connectTo(host: String, port: Int, s: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+            settings.transport.connectTo(host, port, s).mapMaterializedValue { connected =>
+              connected.foreach(tcpConnected.ref ! _)(system.dispatcher)
+              reportEstablished.future.flatMap(_ => connected)(system.dispatcher)
+            }
+        })
+      }
+
+      client.sendRequest(HttpRequest(uri = "/ping").addAttribute(requestIdAttr, RequestId("request-1")))
+      client.responsesIn.request(1)
+      tcpConnected.expectMsgType[Http.OutgoingConnection]
+
+      killConnection()
+      Thread.sleep(100) // let the connection stream fail first
+      reportEstablished.success(())
+
+      val serverRequest = server.expectRequest()
+      server.sendResponseFor(serverRequest, HttpResponse(entity = "pong"))
+      val response = client.expectResponse()
+      Unmarshal(response.entity).to[String].futureValue shouldBe "pong"
+      response.attribute(requestIdAttr).get.id shouldBe "request-1"
+    }
+
     "not hammer the service with reconnects when backoff is enabled" in new TestSetup(tls) {
       val probe = TestProbe()
       override def clientSettings: ClientConnectionSettings =

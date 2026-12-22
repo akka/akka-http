@@ -9,9 +9,10 @@ import akka.http.impl.engine.http2.client.PersistentConnection
 import akka.http.impl.util.AkkaSpecWithMaterializer
 import akka.http.scaladsl.Http
 import akka.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpRequest, HttpResponse, StatusCodes }
-import akka.http.scaladsl.settings.ClientConnectionSettings
-import akka.stream.scaladsl.{ Flow, Sink, Source }
-import akka.stream.testkit.scaladsl.StreamTestKit
+import akka.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
+import akka.stream.{ KillSwitches, UniqueKillSwitch }
+import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import akka.stream.testkit.scaladsl.{ StreamTestKit, TestSource }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
 import akka.testkit.{ EventFilter, TestProbe }
 import akka.util.ByteString
@@ -25,17 +26,99 @@ import scala.concurrent.duration._
 class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with ScalaFutures {
   override def failOnSevereMessages: Boolean = true
 
+  private val established = Http.OutgoingConnection(
+    InetSocketAddress.createUnresolved("localhost", 0),
+    InetSocketAddress.createUnresolved("localhost", 0))
+
   "The persistent connection" when {
+    "the connection is closed before it is reported as established" should {
+      class Setup(settings: Http2ClientSettings = ClientConnectionSettings(system).http2Settings) {
+        val connections = TestProbe()
+        val connectionRequests = TestProbe()
+        val connectionFlow = Flow.fromSinkAndSourceMat(
+          Flow[HttpRequest].viaMat(KillSwitches.single)(Keep.right).to(Sink.foreach(connectionRequests.ref ! _)),
+          TestSource[HttpResponse]()) { (requests, responses) =>
+            val connected = Promise[Http.OutgoingConnection]()
+            connections.ref ! ((requests, responses, connected))
+            connected.future
+          }
+        val requestsOut = TestPublisher.probe[HttpRequest]()
+        val responsesIn = TestSubscriber.probe[HttpResponse]()
+        Source.fromPublisher(requestsOut)
+          .via(PersistentConnection.managedConnection(connectionFlow, settings))
+          .runWith(Sink.fromSubscriber(responsesIn))
+
+        responsesIn.request(1)
+        requestsOut.sendNext(HttpRequest())
+
+        def expectConnection(): (UniqueKillSwitch, TestPublisher.Probe[HttpResponse], Promise[Http.OutgoingConnection]) =
+          connections.expectMsgType[(UniqueKillSwitch, TestPublisher.Probe[HttpResponse], Promise[Http.OutgoingConnection])]
+
+        def closeThenEstablish(close: (UniqueKillSwitch, TestPublisher.Probe[HttpResponse]) => Unit): Unit = {
+          val (requests, responses, connected) = expectConnection()
+          responses.expectRequest() // make sure the stream is running
+          close(requests, responses)
+          connectionRequests.expectNoMessage(100.millis) // let the stage see the close first
+          connected.success(established)
+        }
+
+        def expectDeliveredOnNewConnection(): Unit = {
+          val (_, responses, connected) = expectConnection()
+          connected.success(established)
+          val request = connectionRequests.expectMsgType[HttpRequest]
+          responses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(request.attributes))
+          responsesIn.expectNext().status shouldBe StatusCodes.Accepted
+
+          requestsOut.sendComplete()
+          responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "reconnect when the connection failed" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          closeThenEstablish((_, responses) => responses.sendError(new RuntimeException("boom")))
+          expectDeliveredOnNewConnection()
+        }
+      }
+
+      "reconnect when the connection completed" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          closeThenEstablish((_, responses) => responses.sendComplete())
+          expectDeliveredOnNewConnection()
+        }
+      }
+
+      "reconnect when the connection cancelled the requests" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          closeThenEstablish((requests, _) => requests.shutdown())
+          expectDeliveredOnNewConnection()
+        }
+      }
+
+      "fail the pending request and then the stream when all attempts are used" in StreamTestKit.assertAllStagesStopped {
+        new Setup(ClientConnectionSettings(system).http2Settings.withMaxPersistentAttempts(2)) {
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            closeThenEstablish((_, responses) => responses.sendComplete())
+            val cause = new RuntimeException("boom")
+            closeThenEstablish((_, responses) => responses.sendError(cause))
+            responsesIn.expectNext().status shouldBe StatusCodes.ServiceUnavailable
+            val failure = responsesIn.expectError()
+            failure.getMessage should startWith("Connection failed after")
+            failure.getCause shouldBe cause
+          }
+          connections.expectNoMessage(100.millis)
+        }
+      }
+    }
+
     "the connection emits a response that matches no pending request" should {
       class Setup {
         val connectionRequests = TestProbe()
         val connectionResponses = TestPublisher.probe[HttpResponse]()
         val connectionFlow = Flow.fromSinkAndSourceMat(
           Sink.foreach[HttpRequest](connectionRequests.ref ! _),
-          Source.fromPublisher(connectionResponses))((_, _) =>
-            Future.successful(Http.OutgoingConnection(
-              InetSocketAddress.createUnresolved("localhost", 0),
-              InetSocketAddress.createUnresolved("localhost", 0))))
+          Source.fromPublisher(connectionResponses))((_, _) => Future.successful(established))
         val requestsOut = TestPublisher.probe[HttpRequest]()
         val responsesIn = TestSubscriber.probe[HttpResponse]()
         Source.fromPublisher(requestsOut)
