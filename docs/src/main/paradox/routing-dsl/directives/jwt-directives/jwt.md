@@ -14,6 +14,8 @@ This directive provides a way to validate a JSON Web Token (JWT) from a request 
 
 JWTs are validated against a predefined secret or public key, depending on the used algorithm, and provided by configuration. The directive uses config defined under `akka.http.jwt`, or an explicitly provided `JwtSettings` instance.
 
+A token is rejected if the JSON of its header or claims is nested more than 64 levels deep, where the innermost value counts as one level.
+
 ## Dependency
 
 @@@note

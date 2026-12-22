@@ -14,7 +14,7 @@ import akka.http.scaladsl.testkit.ScalatestRouteTest
 import com.typesafe.config.ConfigFactory
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
-import spray.json.{ JsArray, JsBoolean, JsNumber, JsObject, JsString, JsValue }
+import spray.json.{ JsArray, JsBoolean, JsNumber, JsObject, JsString, JsValue, enrichString }
 
 import java.io.File
 import java.util.Base64
@@ -293,6 +293,74 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
         Get() ~> addHeader(tokenWith("HS256", Some("nope"), secret)) ~> route ~> check {
           responseAs[String] shouldBe "ok"
         }
+      }
+    }
+
+    // JSON nested the given number of levels, the innermost value counts as one level
+    def nested(levels: Int): JsValue = if (levels == 1) JsNumber(1) else JsObject("x" -> nested(levels - 1))
+
+    // the claims object itself is the first level
+    def nestedClaims(levels: Int): Map[String, JsValue] = basicClaims + ("data" -> nested(levels - 1))
+
+    def devModeRoute: Route = {
+      val config = ConfigFactory.parseString("akka.http.jwt.dev = on").withFallback(ConfigFactory.load())
+      jwt(settings = JwtSettings(config)) { _ => complete("ok") }
+    }
+
+    val devModeCredentialsRejected =
+      AuthenticationFailedRejection(CredentialsRejected, HttpChallenges.oAuth2("akka-http-jwt"))
+
+    def unsignedJwtHeader(claims: Map[String, JsValue]): Authorization =
+      Authorization(OAuth2BearerToken(JwtSprayJson.encode(JsObject("alg" -> JsString("none")), JsObject(claims))))
+
+    "accept a signed token with claims nested 64 levels and reject deeper ones" in {
+      Get() ~> addHeader(jwtHeader(nestedClaims(64))) ~> route() ~> check {
+        responseAs[String].parseJson shouldBe JsObject(nestedClaims(64))
+      }
+      Seq(65, 200).foreach { levels =>
+        Get() ~> addHeader(jwtHeader(nestedClaims(levels))) ~> route() ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+    }
+
+    "accept an unsigned token with claims nested 64 levels and reject deeper ones in dev mode" in {
+      Get() ~> addHeader(unsignedJwtHeader(nestedClaims(64))) ~> devModeRoute ~> check {
+        responseAs[String] shouldBe "ok"
+      }
+      Seq(65, 200).foreach { levels =>
+        Get() ~> addHeader(unsignedJwtHeader(nestedClaims(levels))) ~> devModeRoute ~> check {
+          rejection shouldEqual devModeCredentialsRejected
+        }
+      }
+    }
+
+    "accept a token with a header nested 64 levels and reject deeper ones" in {
+      def nestedHeader(levels: Int): Authorization = {
+        val header = JsObject("alg" -> JsString("HS256"), "x" -> nested(levels - 1))
+        Authorization(OAuth2BearerToken(JwtSprayJson.encode(header, JsObject(basicClaims), secret)))
+      }
+
+      Get() ~> addHeader(nestedHeader(64)) ~> route() ~> check {
+        handled shouldBe true
+      }
+      Get() ~> addHeader(nestedHeader(64)) ~> devModeRoute ~> check {
+        handled shouldBe true
+      }
+      Seq(65, 200).foreach { levels =>
+        Get() ~> addHeader(nestedHeader(levels)) ~> route() ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+        Get() ~> addHeader(nestedHeader(levels)) ~> devModeRoute ~> check {
+          rejection shouldEqual devModeCredentialsRejected
+        }
+      }
+    }
+
+    "not count braces and brackets inside string values as nesting" in {
+      val claims = basicClaims + ("data" -> JsString("\"" + "{[".repeat(100)))
+      Get() ~> addHeader(jwtHeader(claims)) ~> route() ~> check {
+        responseAs[String].parseJson shouldBe JsObject(claims)
       }
     }
 
