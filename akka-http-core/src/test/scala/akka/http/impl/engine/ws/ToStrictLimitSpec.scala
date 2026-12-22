@@ -11,7 +11,8 @@ import scala.util.Random
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
-import akka.stream.StreamLimitReachedException
+import akka.http.scaladsl.model.EntityStreamException
+import akka.util.ByteString
 
 class ToStrictLimitSpec extends AnyWordSpec with Matchers {
   private def bytes(text: String): Long = text.getBytes(StandardCharsets.UTF_8).length.toLong
@@ -31,24 +32,23 @@ class ToStrictLimitSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  "ToStrictLimit.textWeight" should {
-    "be the UTF-8 length for a bounded part within the bound" in {
-      ToStrictLimit.textWeight(100)("a\u20ac") should be(4)
+  "ToStrictLimit.TextCollector" should {
+    "count the UTF-8 length over all parts" in {
+      new ToStrictLimit.TextCollector(7).add("a\u20ac").add("\u20ac").result() should be("a\u20ac\u20ac")
+      an[EntityStreamException] should be thrownBy new ToStrictLimit.TextCollector(6).add("a\u20ac").add("\u20ac")
     }
-    "exceed the bound for a part with more chars than the bound" in {
-      ToStrictLimit.textWeight(3)("abcd") should be > 3L
+    "fail for a part with more chars than the remaining bytes" in {
+      an[EntityStreamException] should be thrownBy new ToStrictLimit.TextCollector(5).add("abc").add("def")
     }
-    "be 0 when unbounded" in {
-      ToStrictLimit.textWeight(Long.MaxValue)("\u20ac" * 10) should be(0)
+    "not count when unbounded" in {
+      new ToStrictLimit.TextCollector(Long.MaxValue).add("\u20ac" * 10).result() should be("\u20ac" * 10)
     }
   }
 
-  "ToStrictLimit.mapLimitFailure" should {
-    "rewrite only a limit failure with the same limit" in {
-      val f = ToStrictLimit.mapLimitFailure(5)
-      f.isDefinedAt(new StreamLimitReachedException(5)) should be(true)
-      f.isDefinedAt(new StreamLimitReachedException(6)) should be(false)
-      f.isDefinedAt(new RuntimeException) should be(false)
+  "ToStrictLimit.BinaryCollector" should {
+    "count the bytes over all parts" in {
+      new ToStrictLimit.BinaryCollector(6).add(ByteString("abc")).add(ByteString("def")).result() should be(ByteString("abcdef"))
+      an[EntityStreamException] should be thrownBy new ToStrictLimit.BinaryCollector(5).add(ByteString("abc")).add(ByteString("def"))
     }
   }
 }

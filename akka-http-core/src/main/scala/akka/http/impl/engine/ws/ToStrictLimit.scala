@@ -7,7 +7,11 @@ package akka.http.impl.engine.ws
 import akka.annotation.InternalApi
 import akka.http.impl.util.Utf8Length
 import akka.http.scaladsl.model.{ EntityStreamException, ErrorInfo }
-import akka.stream.StreamLimitReachedException
+import akka.stream.{ ActorAttributes, Supervision }
+import akka.stream.scaladsl.Sink
+import akka.util.{ ByteString, ByteStringBuilder }
+
+import scala.concurrent.Future
 
 /** INTERNAL API */
 @InternalApi private[http] object ToStrictLimit {
@@ -25,13 +29,45 @@ import akka.stream.StreamLimitReachedException
     else Utf8Length.of(text) > maxBytes
   }
 
-  /** Weight of a streamed text part for `limitWeighted(maxBytes)`: its UTF-8 length, 0 when there is no bound, or the char count when that alone exceeds the bound. */
-  def textWeight(maxBytes: Long): String => Long =
-    if (maxBytes == Long.MaxValue) _ => 0L
-    else text => if (text.length > maxBytes) text.length.toLong else Utf8Length.of(text)
+  /** Collects the parts of a streamed text, fails with [[tooLarge]] if their UTF-8 encoding is longer than `maxBytes`. */
+  def collectText(maxBytes: Long): Sink[String, Future[TextCollector]] =
+    Sink.fold[TextCollector, String](new TextCollector(maxBytes))(_ add _).addAttributes(stopOnFailure)
 
-  /** Rewrites only the limit failure of the `limitWeighted(maxBytes)` stage, not one from a user's own stream. */
-  def mapLimitFailure(maxBytes: Long): PartialFunction[Throwable, Throwable] = {
-    case e: StreamLimitReachedException if e.n == maxBytes => tooLarge(maxBytes)
+  /** Collects the parts of a streamed binary message, fails with [[tooLarge]] if they are longer than `maxBytes`. */
+  def collectBinary(maxBytes: Long): Sink[ByteString, Future[BinaryCollector]] =
+    Sink.fold[BinaryCollector, ByteString](new BinaryCollector(maxBytes))(_ add _).addAttributes(stopOnFailure)
+
+  // a resuming strategy of the materializer would drop the part that exceeds the limit
+  private val stopOnFailure = ActorAttributes.supervisionStrategy(Supervision.stoppingDecider)
+
+  final class TextCollector(maxBytes: Long) {
+    private val builder = new java.lang.StringBuilder
+    private var remaining = maxBytes
+
+    def add(part: String): this.type = {
+      if (maxBytes != Long.MaxValue) {
+        // at least one byte per char, so a part with more chars than remaining bytes is not scanned
+        remaining -= (if (part.length > remaining) part.length.toLong else Utf8Length.of(part))
+        if (remaining < 0) throw tooLarge(maxBytes)
+      }
+      builder.append(part)
+      this
+    }
+
+    def result(): String = builder.toString
+  }
+
+  final class BinaryCollector(maxBytes: Long) {
+    private val builder = new ByteStringBuilder
+    private var remaining = maxBytes
+
+    def add(part: ByteString): this.type = {
+      remaining -= part.length
+      if (remaining < 0) throw tooLarge(maxBytes)
+      builder.append(part)
+      this
+    }
+
+    def result(): ByteString = builder.result()
   }
 }
