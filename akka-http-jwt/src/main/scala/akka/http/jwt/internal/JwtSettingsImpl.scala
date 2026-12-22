@@ -153,12 +153,12 @@ private[jwt] object JwtSupport {
               }
               validForAlgorithm match {
                 case Nil =>
-                  Left(JwtValidationException("Failed to verify JWT token due to unsupported algorithm"))
+                  Left(JwtValidationException("Failed to verify JWT token because no configured secret matches its issuer and algorithm"))
                 case single :: Nil =>
                   // Among several HMAC secrets, a key id must name the selected one.
                   header.keyId match {
                     case Some(keyId) if keyId != single.keyId && isHmac(single) && issuerBasedValidators.count(isHmac) > 1 =>
-                      Left(JwtValidationException("Failed to verify JWT token due to unknown key id"))
+                      Left(JwtValidationException("Failed to verify JWT token because its key id does not name the secret for its algorithm"))
                     case _ => validateToken(token, single)
                   }
                 case _ =>
