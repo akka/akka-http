@@ -29,17 +29,15 @@ public class CorsDirectivesExamplesTest extends JUnitRouteTest {
                         .addHeader(Origin.create(exampleOrigin))
                         .addHeader(AccessControlRequestMethod.create(HttpMethods.GET)))
                 .assertStatusCode(StatusCodes.OK)
-                .assertHeaderExists(AccessControlAllowOrigin.create(HttpOriginRange.create(exampleOrigin)))
+                .assertHeaderExists(AccessControlAllowOrigin.create(HttpOriginRanges.ALL))
                 .assertHeaderExists(AccessControlAllowMethods.create(HttpMethods.GET, HttpMethods.POST, HttpMethods.HEAD, HttpMethods.OPTIONS))
-                .assertHeaderExists(AccessControlMaxAge.create(1800))
-                .assertHeaderExists(AccessControlAllowCredentials.create(true));
+                .assertHeaderExists(AccessControlMaxAge.create(1800));
 
         // regular call
         runRouteUnSealed(route, HttpRequest.GET("/")
                 .addHeader(Origin.create(exampleOrigin)))
                 .assertStatusCode(StatusCodes.OK)
-                .assertHeaderExists(AccessControlAllowOrigin.create(HttpOriginRange.create(exampleOrigin)))
-                .assertHeaderExists(AccessControlAllowCredentials.create(true));
+                .assertHeaderExists(AccessControlAllowOrigin.create(HttpOriginRanges.ALL));
         //#cors
     }
 

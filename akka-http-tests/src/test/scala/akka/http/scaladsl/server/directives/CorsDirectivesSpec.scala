@@ -71,7 +71,7 @@ class CorsDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "accept actual requests with a single Origin" in {
+    "answer `*` without credentials to an actual request when allowed-origins = `*`" in {
       val settings = referenceSettings
       Get() ~> Origin(exampleOrigin) ~> {
         route(settings)
@@ -79,21 +79,21 @@ class CorsDirectivesSpec extends RoutingSpec {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin),
-          `Access-Control-Allow-Credentials`(true)
+          `Access-Control-Allow-Origin`.*
         )
       }
     }
 
-    "flag credentials allowed when they are" in {
-      val settings = referenceSettings.withAllowCredentials(true)
+    "flag credentials allowed, and emit Vary: Origin, when origins are listed explicitly" in {
+      val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString)).withAllowCredentials(true)
       Get() ~> Origin(exampleOrigin) ~> {
         route(settings)
       } ~> check {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin.toString),
+          `Access-Control-Allow-Origin`(exampleOrigin),
+          RawHeader("Vary", "Origin"),
           `Access-Control-Allow-Credentials`(true)
         )
       }
@@ -106,10 +106,9 @@ class CorsDirectivesSpec extends RoutingSpec {
       } ~> check {
         status shouldBe StatusCodes.OK
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`.`null`,
+          `Access-Control-Allow-Origin`.*,
           `Access-Control-Allow-Methods`(settings.allowedMethods.toArray),
-          `Access-Control-Max-Age`(1800),
-          `Access-Control-Allow-Credentials`(true)
+          `Access-Control-Max-Age`(1800)
         )
       }
     }
@@ -123,7 +122,7 @@ class CorsDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "accept actual requests with a null Origin" in {
+    "answer `*` without credentials to an actual request with a null Origin when allowed-origins = `*`" in {
       val settings = referenceSettings
       Get() ~> Origin(Seq.empty) ~> {
         route(settings)
@@ -131,8 +130,7 @@ class CorsDirectivesSpec extends RoutingSpec {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`.`null`,
-          `Access-Control-Allow-Credentials`(true)
+          `Access-Control-Allow-Origin`.*
         )
       }
     }
@@ -148,8 +146,30 @@ class CorsDirectivesSpec extends RoutingSpec {
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
           `Access-Control-Allow-Origin`(subdomainOrigin),
+          RawHeader("Vary", "Origin"),
           `Access-Control-Allow-Credentials`(true)
         )
+      }
+    }
+
+    "pass an actual request with multiple origins to the inner route without CORS headers when not strict" in {
+      val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString))
+      val responseHeaders = Seq(Host("my-host"))
+      Get() ~> Origin(exampleOrigin, HttpOrigin("http://other.example")) ~> {
+        route(settings, responseHeaders)
+      } ~> check {
+        responseAs[String] shouldBe actual
+        response.status shouldBe exampleStatus
+        response.headers shouldBe responseHeaders
+      }
+    }
+
+    "reject an actual request with multiple origins when strict" in {
+      val settings = referenceSettings.withAllowGenericHttpRequests(false)
+      Get() ~> Origin(exampleOrigin, HttpOrigin("http://other.example")) ~> {
+        route(settings)
+      } ~> check {
+        rejection shouldBe CorsRejection("malformed request")
       }
     }
 
@@ -174,10 +194,9 @@ class CorsDirectivesSpec extends RoutingSpec {
       } ~> check {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
-        response.headers shouldBe Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin),
-          `Access-Control-Expose-Headers`(exposedHeaders.toArray),
-          `Access-Control-Allow-Credentials`(true)
+        response.headers should contain theSameElementsAs Seq(
+          `Access-Control-Allow-Origin`.*,
+          `Access-Control-Expose-Headers`(exposedHeaders.toArray)
         )
       }
     }
@@ -199,9 +218,8 @@ class CorsDirectivesSpec extends RoutingSpec {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin),
+          `Access-Control-Allow-Origin`.*,
           `Access-Control-Expose-Headers`("X-good"),
-          `Access-Control-Allow-Credentials`(true),
           Host("my-host")
         )
       }
@@ -215,10 +233,26 @@ class CorsDirectivesSpec extends RoutingSpec {
         response.entity shouldBe HttpEntity.Empty
         status shouldBe StatusCodes.OK
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin),
+          `Access-Control-Allow-Origin`.*,
           `Access-Control-Allow-Methods`(settings.allowedMethods.toArray),
-          `Access-Control-Max-Age`(1800),
-          `Access-Control-Allow-Credentials`(true)
+          `Access-Control-Max-Age`(1800)
+        )
+      }
+    }
+
+    "echo the origin with credentials and Vary: Origin in a pre-flight response when origins are listed explicitly" in {
+      val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString, "http://other.example"))
+      Options() ~> Origin(exampleOrigin) ~> `Access-Control-Request-Method`(GET) ~> {
+        route(settings)
+      } ~> check {
+        response.entity shouldBe HttpEntity.Empty
+        status shouldBe StatusCodes.OK
+        response.headers should contain theSameElementsAs Seq(
+          `Access-Control-Allow-Origin`(exampleOrigin),
+          RawHeader("Vary", "Origin"),
+          `Access-Control-Allow-Credentials`(true),
+          `Access-Control-Allow-Methods`(settings.allowedMethods.toArray),
+          `Access-Control-Max-Age`(1800)
         )
       }
     }
@@ -231,8 +265,7 @@ class CorsDirectivesSpec extends RoutingSpec {
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`(exampleOrigin),
-          `Access-Control-Allow-Credentials`(true)
+          `Access-Control-Allow-Origin`.*
         )
       }
     }
@@ -332,11 +365,12 @@ class CorsDirectivesSpec extends RoutingSpec {
         }
       }
       "there are two origins" in {
+        // A request with several origins does not conform to the CORS protocol and is malformed.
         Get() ~> Origin(HttpOrigin("http://invalid1.com"), HttpOrigin("http://invalid2.com")) ~> {
           sealedRoute
         } ~> check {
           status shouldBe StatusCodes.BadRequest
-          entityAs[String] shouldBe s"CORS: invalid origin 'http://invalid1.com http://invalid2.com'"
+          entityAs[String] shouldBe s"CORS: malformed request"
         }
       }
     }

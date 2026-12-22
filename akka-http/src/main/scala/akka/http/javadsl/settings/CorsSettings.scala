@@ -37,6 +37,9 @@ abstract class CorsSettings private[akka] { self: CorsSettingsImpl =>
    * If enabled, the header `Access-Control-Allow-Credentials`
    * is included in the response, indicating that the actual request can include user credentials. Examples of user
    * credentials are: cookies, HTTP authentication or client-side certificates.
+   *
+   * This has no effect when the allowed origins are set to `*`, because the CORS specification does not allow credentials
+   * together with a wildcard origin. To allow credentials, list the origins explicitly with `withAllowedOrigins`.
    */
   def allowCredentials: Boolean
 
@@ -45,13 +48,14 @@ abstract class CorsSettings private[akka] { self: CorsSettingsImpl =>
    *
    * Can also be set to a single `*` to allow access to the resource from any origin.
    *
-   * Controls the content of the `Access-Control-Allow-Origin` response header: if parameter is `*` and
-   * credentials are not allowed, a `*` is returned in `Access-Control-Allow-Origin`. Otherwise, the origins given in the
-   * `Origin` request header are echoed.
+   * Controls the content of the `Access-Control-Allow-Origin` response header: if parameter is `*`,
+   * a `*` is returned in `Access-Control-Allow-Origin` and credentials are not allowed. Otherwise the matching origin
+   * from the `Origin` request header is echoed, together with a `Vary: Origin` response header.
    *
    * Hostname starting with `*.` will match any sub-domain. The scheme and the port are always strictly matched.
    *
-   * The actual or preflight request is rejected if any of the origins from the request is not allowed.
+   * The actual or preflight request is rejected if its origin is not allowed. A request with several origins is not
+   * treated as a CORS request, `allowGenericHttpRequests` decides if it is passed through or rejected.
    */
   def getAllowedOrigins: JSet[String] = self.allowedOrigins.asJava
 

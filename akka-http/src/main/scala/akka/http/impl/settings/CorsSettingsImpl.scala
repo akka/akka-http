@@ -7,7 +7,7 @@ package akka.http.impl.settings
 
 import akka.annotation.InternalApi
 import akka.http.impl.util.SettingsCompanionImpl
-import akka.http.scaladsl.model.headers.{ HttpOrigin, HttpOriginRange, `Access-Control-Allow-Credentials`, `Access-Control-Allow-Headers`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers`, `Access-Control-Max-Age` }
+import akka.http.scaladsl.model.headers.{ HttpOrigin, HttpOriginRange, RawHeader, `Access-Control-Allow-Credentials`, `Access-Control-Allow-Headers`, `Access-Control-Allow-Methods`, `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers`, `Access-Control-Max-Age` }
 import akka.http.scaladsl.model.{ HttpHeader, HttpMethod, HttpMethods }
 import akka.util.{ ConstantFun, OptionVal }
 import com.typesafe.config.Config
@@ -34,6 +34,11 @@ private[akka] case class CorsSettingsImpl(
 ) extends akka.http.scaladsl.settings.CorsSettings {
   import CorsSettingsImpl.allowAnySet
 
+  // The Fetch spec does not allow `Access-Control-Allow-Origin: *` together with credentials,
+  // so credentials are not allowed with a wildcard origin.
+  private val wildcardOrigins = allowedOrigins == allowAnySet
+  private val credentialsAllowed = allowCredentials && !wildcardOrigins
+
   // internals for the directive impl
   val originsMatches: Seq[HttpOrigin] => Boolean = HttpOriginMatcher(allowedOrigins)
   val headerNameAllowed: String => Boolean =
@@ -51,7 +56,7 @@ private[akka] case class CorsSettingsImpl(
       None
 
   private def accessControlAllowCredentials: Option[`Access-Control-Allow-Credentials`] =
-    if (allowCredentials)
+    if (credentialsAllowed)
       Some(`Access-Control-Allow-Credentials`(true))
     else
       None
@@ -69,25 +74,27 @@ private[akka] case class CorsSettingsImpl(
       else baseHeaders
     } else `Access-Control-Allow-Headers`(requestHeaders) :: baseHeaders
 
-  // single instance if possible
-  private val sameAccessControlAllowHeaderForAll =
-    if (allowedOrigins == allowAnySet && !allowCredentials) Some(`Access-Control-Allow-Origin`.*)
-    else None
+  // With a wildcard origin the Allow-Origin header is the constant `*` and can be cached.
+  private val wildcardAllowOrigin: Option[`Access-Control-Allow-Origin`] =
+    if (wildcardOrigins) Some(`Access-Control-Allow-Origin`.*) else None
+
+  // When the origin is reflected from the request, the response depends on the request `Origin`.
+  private val varyOrigin: HttpHeader = RawHeader("Vary", "Origin")
 
   // Cache headers that are always included in a preflight response
   private val basePreflightResponseHeaders: List[HttpHeader] =
-    List(accessControlAllowMethods) ++ accessControlMaxAge ++ accessControlAllowCredentials ++ sameAccessControlAllowHeaderForAll
+    List(accessControlAllowMethods) ++ accessControlMaxAge ++ accessControlAllowCredentials ++ wildcardAllowOrigin
 
   // Cache headers that are always included in an actual response
   private val baseActualResponseHeaders: List[HttpHeader] =
-    accessControlExposeHeaders.toList ++ accessControlAllowCredentials ++ sameAccessControlAllowHeaderForAll
+    accessControlExposeHeaders.toList ++ accessControlAllowCredentials ++ wildcardAllowOrigin
 
   private def accessControlAllowOrigin(origins: Seq[HttpOrigin], baseHeaders: List[HttpHeader]): List[HttpHeader] =
-    if (sameAccessControlAllowHeaderForAll.isDefined)
-      // we already included it in the base headers
+    if (wildcardAllowOrigin.isDefined)
+      // the constant `*` is already included in the base headers
       baseHeaders
     else
-      `Access-Control-Allow-Origin`.forRange(HttpOriginRange.Default(origins)) :: baseHeaders
+      `Access-Control-Allow-Origin`.forRange(HttpOriginRange.Default(origins)) :: varyOrigin :: baseHeaders
 
   def actualResponseHeaders(origins: Seq[HttpOrigin]): List[HttpHeader] =
     accessControlAllowOrigin(origins, baseActualResponseHeaders)
