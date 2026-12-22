@@ -119,7 +119,7 @@ A server still answers a request that carries one of these fields with `400 Bad 
 
 The server and client drop a header or trailer field that the application sets and that has an illegal name, or a value with NUL, CR, LF or a character above `U+00FF`. They remove leading and trailing spaces and tabs from the value of every field they send. A field set explicitly with a `Date`, `Server` or `User-Agent` header replaces the engine's field, but a `CustomHeader` with one of these names is dropped, as a `RawHeader` is. The same checks apply to the content type of the entity and to the `Server` and `User-Agent` values from the settings: an invalid content type or value is not sent. If several `Date` headers are set, only the first is sent. The same holds for several `Server` headers in a response and several `User-Agent` headers in a request. A `Server` header in a request and a `User-Agent` header in a response are not sent.
 
-The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. HTTP/1 is not affected.
+The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR and LF in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
 
 The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
 
@@ -173,6 +173,7 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
 * Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
 * A `Content-Length` header value longer than `akka.http.parsing.max-header-value-length`, which includes leading zeros. The message fails with `431 Request Header Fields Too Large`, the same as other over-long header values.
+* A CR or LF in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps these characters in the name.
 * A chunk size line longer than `akka.http.parsing.max-chunk-ext-length` (256 characters by default, but at least 16), including leading zeros and whitespace after the size. The limit applies to the size and whitespace before any extension. The extension has its own limit of the same length.
 
 The server answers a rejected request with `400 Bad Request`, or `431 Request Header Fields Too Large` for a `Content-Length` value that is too long. When the problem is in a chunk, it fails the request entity stream. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.

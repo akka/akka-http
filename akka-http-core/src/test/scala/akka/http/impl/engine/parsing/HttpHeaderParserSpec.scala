@@ -268,6 +268,26 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       parseLine(s"Connec/tion: close${newLine}x")
     }
 
+    Seq(IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore).foreach { nameMode =>
+      s"reject a CR or LF in a header name when illegal header names are $nameMode" in new TestSetup(
+        parserSettings = createParserSettings(actorSystem = system, illegalResponseHeaderNameProcessingMode = nameMode)
+      ) {
+        val sizes = parser.formatSizes
+        for (
+          line <- Seq(
+            "\rContent-Length: 34\r\nx", // bare CR at the line start
+            "Foo\rBar: 1\r\nx", // bare CR inside the name
+            "foo\r\nContent-Length: 5\r\nx", // line without a colon followed by another header line
+            "foo\nContent-Length: 5\nx")
+        ) withClue(s"line '${line.replace("\r", "\\r").replace("\n", "\\n")}': ") {
+          val ex = the[ParsingException] thrownBy parseLine(line)
+          ex.info.summary should startWith("Illegal character")
+          ex.info.summary should endWith("in header name")
+        }
+        parser.formatSizes shouldEqual sizes
+      }
+    }
+
     "produce an error message for lines with a too-long header name" in new TestSetup() {
       noException should be thrownBy parseLine(s"123456789012345678901234567890123456789012345678901234567890: foo${newLine}x")
       the[ParsingException] thrownBy parseLine(s"1234567890123456789012345678901234567890123456789012345678901: foo${newLine}x") should have message
