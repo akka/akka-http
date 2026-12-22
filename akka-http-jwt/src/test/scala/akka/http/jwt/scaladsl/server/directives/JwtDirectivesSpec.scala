@@ -61,6 +61,11 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
     Authorization(OAuth2BearerToken(token))
   }
 
+  def tokenWith(alg: String, kid: Option[String], key: String) = {
+    val header = JsObject(Map("alg" -> JsString(alg)) ++ kid.map(k => "kid" -> JsString(k)))
+    Authorization(OAuth2BearerToken(JwtSprayJson.encode(header, JsObject(basicClaims), key)))
+  }
+
   def configTemplate(secret: String) = s"""
           akka.loglevel = DEBUG
           akka.http.jwt {
@@ -138,6 +143,156 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
       val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS256"), "kid" -> JsString("other-key")), JsObject(basicClaims), secret)
       Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
         rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "reject the request if the bearer token is signed with a different HMAC algorithm than the secret configured" in {
+      // the secret is configured for HS256, the token is signed with HS512 using the same secret bytes
+      val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS512")), JsObject(basicClaims), secret)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route() ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "reject a token signed with a different HMAC algorithm when a single secret is configured" in {
+      // With a single configured secret the algorithm check during secret selection is skipped,
+      // so the per-secret validation itself must reject a token signed with another HMAC algorithm.
+      val singleSecret =
+        s"""{
+             key-id: only-key
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           }"""
+      val config = ConfigFactory.parseString(configTemplate(singleSecret)).withFallback(ConfigFactory.load())
+      val route = jwt(settings = JwtSettings.apply(config)) { _ => complete("ok") }
+      val token = JwtSprayJson.encode(JsObject("alg" -> JsString("HS512")), JsObject(basicClaims), secret)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(token))) ~> route ~> check {
+        rejection shouldEqual credentialsRejected
+      }
+    }
+
+    "select by algorithm and enforce the key id when secrets use different HMAC algorithms" when {
+      val otherSecret = "another secret"
+      val mixed = configTemplate(s"""{
+             key-id: key-256
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           },
+           {
+             key-id: key-512
+             algorithm: HS512
+             secret: "${Base64.getEncoder.encodeToString(otherSecret.getBytes)}"
+           }""")
+      val mixedSettings = JwtSettings.apply(ConfigFactory.parseString(mixed).withFallback(ConfigFactory.load()))
+      val mixedRoute = jwt(settings = mixedSettings) { _ => complete("ok") }
+
+      "the token has no key id" in {
+        Get() ~> addHeader(tokenWith("HS256", None, secret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+        Get() ~> addHeader(tokenWith("HS512", None, otherSecret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+      }
+      "the key id names the secret for the algorithm" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("key-256"), secret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+        Get() ~> addHeader(tokenWith("HS512", Some("key-512"), otherSecret)) ~> mixedRoute ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+      }
+      "the key id is unknown" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("nope"), secret)) ~> mixedRoute ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+      "the key id names a secret for another algorithm" in {
+        Get() ~> addHeader(tokenWith("HS256", Some("key-512"), secret)) ~> mixedRoute ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+        Get() ~> addHeader(tokenWith("HS512", Some("key-256"), otherSecret)) ~> mixedRoute ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+      "describing why the token is rejected" in {
+        def failure(token: Authorization) =
+          mixedSettings.jwtSupport.validate(token.credentials.token()).left.map(_.getMessage)
+
+        failure(tokenWith("HS256", Some("key-512"), secret)) shouldBe
+          Left("Failed to verify JWT token because its key id does not name the secret for its algorithm")
+        failure(tokenWith("HS384", None, secret)) shouldBe
+          Left("Failed to verify JWT token because no configured secret matches its issuer and algorithm")
+      }
+    }
+
+    "accept tokens of each HMAC algorithm when their secrets share a key id" when {
+      def entry(keyId: String, algorithm: String, key: String) =
+        s"""{
+             key-id: $keyId
+             algorithm: $algorithm
+             secret: "${Base64.getEncoder.encodeToString(key.getBytes)}"
+           }"""
+
+      def routeFor(entries: String*) = {
+        val config = ConfigFactory.parseString(configTemplate(entries.mkString(",\n")))
+        jwt(settings = JwtSettings.apply(config.withFallback(ConfigFactory.load()))) { _ => complete("ok") }
+      }
+
+      "there is one secret for each algorithm" in {
+        val route = routeFor(entry("shared", "HS256", secret), entry("shared", "HS512", secret))
+        for (alg <- Seq("HS256", "HS512"); kid <- Seq(Some("shared"), None))
+          Get() ~> addHeader(tokenWith(alg, kid, secret)) ~> route ~> check {
+            responseAs[String] shouldBe "ok"
+          }
+        Get() ~> addHeader(tokenWith("HS512", Some("nope"), secret)) ~> route ~> check {
+          rejection shouldEqual credentialsRejected
+        }
+      }
+      "there are several secrets for one algorithm" in {
+        val route = routeFor(
+          entry("shared", "HS256", secret),
+          entry("other", "HS512", "another secret"),
+          entry("shared", "HS512", secret))
+        for (alg <- Seq("HS256", "HS512"))
+          Get() ~> addHeader(tokenWith(alg, Some("shared"), secret)) ~> route ~> check {
+            responseAs[String] shouldBe "ok"
+          }
+      }
+    }
+
+    "ignore the key id of an HMAC token when only one HMAC secret is configured" when {
+      val hmacSecret =
+        s"""{
+             key-id: key-256
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           }"""
+
+      def routeFor(config: String) = {
+        val settings = JwtSettings.apply(ConfigFactory.parseString(config).withFallback(ConfigFactory.load()))
+        jwt(settings = settings) { _ => complete("ok") }
+      }
+
+      "a public key is also configured" in {
+        val route = routeFor(configTemplate(s"""$hmacSecret,
+           {
+             key-id: asymmetric-key
+             algorithm: RS256
+             public-key: "${getClass.getClassLoader.getResource("my-public.key").getPath}"
+           }"""))
+        Get() ~> addHeader(tokenWith("HS256", Some("nope"), secret)) ~> route ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+        Get() ~> addHeader(tokenWith("HS256", Some("asymmetric-key"), secret)) ~> route ~> check {
+          responseAs[String] shouldBe "ok"
+        }
+      }
+      "dev mode is on" in {
+        val route = routeFor(configTemplate(hmacSecret) + "\nakka.http.jwt.dev = on")
+        Get() ~> addHeader(tokenWith("HS256", Some("nope"), secret)) ~> route ~> check {
+          responseAs[String] shouldBe "ok"
+        }
       }
     }
 
@@ -320,6 +475,28 @@ class JwtDirectivesSpec extends AnyWordSpec with ScalatestRouteTest with JwtDire
         intercept[IllegalArgumentException] {
           Get() ~> jwt(settings = JwtSettings.apply(wrongConfig)) { _ => complete("ok") }
         }.getMessage should include("Depending on the used algorithm, a secret or a public key must be configured.")
+      }
+    }
+
+    "ignore the key id of an unsigned token if using dev mode" in {
+      val twoSecrets = configTemplate(s"""{
+             key-id: key-a
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString(secret.getBytes)}"
+           },
+           {
+             key-id: key-b
+             algorithm: HS256
+             secret: "${Base64.getEncoder.encodeToString("other".getBytes)}"
+           }""")
+      val config = ConfigFactory.parseString("akka.http.jwt.dev = on")
+        .withFallback(ConfigFactory.parseString(twoSecrets))
+        .withFallback(ConfigFactory.load())
+      val route = jwt(settings = JwtSettings.apply(config)) { _ => complete("ok") }
+      val header = Base64.getUrlEncoder.withoutPadding.encodeToString("""{"alg":"none","kid":"nope"}""".getBytes)
+      val claims = Base64.getUrlEncoder.withoutPadding.encodeToString(JsObject(basicClaims).compactPrint.getBytes)
+      Get() ~> addHeader(Authorization(OAuth2BearerToken(s"$header.$claims."))) ~> route ~> check {
+        responseAs[String] shouldBe "ok"
       }
     }
 

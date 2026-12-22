@@ -142,6 +142,7 @@ private[jwt] object JwtSupport {
               // We have a single validating secret, just use that and hope for the best.
               validateToken(token, single)
             case _ =>
+              def isHmac(secret: JwtSecret) = secret.secret.isInstanceOf[JwtSymmetricAlgorithmSecret]
               // Filter out the secrets that can't be used for this tokens algorithm
               val validForAlgorithm = header.algorithm match {
                 case Some(alg) =>
@@ -152,10 +153,14 @@ private[jwt] object JwtSupport {
               }
               validForAlgorithm match {
                 case Nil =>
-                  Left(JwtValidationException("Failed to verify JWT token due to unsupported algorithm"))
+                  Left(JwtValidationException("Failed to verify JWT token because no configured secret matches its issuer and algorithm"))
                 case single :: Nil =>
-                  // Now we have a single secret, use that and hope for the best.
-                  validateToken(token, single)
+                  // Among several HMAC secrets, a key id must name the selected one.
+                  header.keyId match {
+                    case Some(keyId) if keyId != single.keyId && isHmac(single) && issuerBasedValidators.count(isHmac) > 1 =>
+                      Left(JwtValidationException("Failed to verify JWT token because its key id does not name the secret for its algorithm"))
+                    case _ => validateToken(token, single)
+                  }
                 case _ =>
                   // Let's match by keyid
                   header.keyId match {
@@ -163,8 +168,8 @@ private[jwt] object JwtSupport {
                       // No keyId, just use the first one
                       validateToken(token, validForAlgorithm.head)
                     case Some(keyId) =>
-                      // Matching against all validators for this issuer since key ids should be unique.
-                      issuerBasedValidators.find(_.keyId == keyId) match {
+                      // Secrets for different HMAC algorithms can share a key id, so prefer one for the token's algorithm.
+                      validForAlgorithm.find(_.keyId == keyId).orElse(issuerBasedValidators.find(_.keyId == keyId)) match {
                         case Some(matching) => validateToken(token, matching)
                         case None =>
                           Left(JwtValidationException("Failed to verify JWT token due to unknown key id"))
@@ -221,9 +226,9 @@ private[jwt] object JwtSupport {
 
   case class JwtSymmetricAlgorithmSecret(algorithm: algorithms.JwtHmacAlgorithm, key: SecretKey)
     extends JwtAlgorithmSecret {
-    override def canValidateAlgorithm(alg: JwtAlgorithm): Boolean = alg.isInstanceOf[algorithms.JwtHmacAlgorithm]
+    override def canValidateAlgorithm(alg: JwtAlgorithm): Boolean = alg == algorithm
     override def canValidate: Boolean = true
-    override def validate(token: String): Try[JsObject] = JwtSprayJson.decodeJson(token, key)
+    override def validate(token: String): Try[JsObject] = JwtSprayJson.decodeJson(token, key, Seq(algorithm))
     override def algorithmName: String = algorithm.name
   }
 
