@@ -3584,6 +3584,243 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
     }
 
+    "limit the requests that the route holds when the server resets the stream" should {
+      // max-concurrent-streams = 1 and a route that never answers: each stream that frees its slot lets one more request in
+      val Streams = 5
+      abstract class HeldRouteSetup extends TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1))
+        val upload = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload", protocol = HttpProtocols.`HTTP/2.0`)
+        def streamId(i: Int): Int = 1 + i * 2
+        def uploadHeaders(streamId: Int, contentLength: Option[Long] = None): Unit =
+          network.sendHEADERS(streamId, endStream = false, network.headersForRequest(upload) ++ contentLength.map(l => RawHeader("content-length", l.toString)))
+
+        /** Runs `violate` on `Streams` streams one after the other and returns the error code of each server RST_STREAM and how many requests the route got. */
+        def runStreams(open: Int => Unit)(violate: Int => Unit): (Seq[ErrorCode], Int) = {
+          user.requestIn.request(1000)
+          val codes = (0 until Streams).map { i =>
+            open(streamId(i))
+            violate(streamId(i))
+            network.collectFramesUntilRstStream().last match {
+              case RstStreamFrame(id, code) =>
+                id should ===(streamId(i))
+                code
+              case other => fail(s"unexpected $other")
+            }
+          }
+          (codes, user.requestIn.receiveWithin(200.millis.dilated).size)
+        }
+        def overflowWindow(id: Int): Unit = {
+          network.sendFrame(WindowUpdateFrame(id, Int.MaxValue))
+          network.sendFrame(WindowUpdateFrame(id, 1))
+        }
+      }
+
+      "refuse new streams while the route holds the request of a stream that WINDOW_UPDATE overflowed" inAssertAllStagesStopped new HeldRouteSetup {
+        val (codes, reached) = runStreams(uploadHeaders(_))(overflowWindow)
+        codes.head should ===(ErrorCode.FLOW_CONTROL_ERROR)
+        codes.tail should ===(Seq.fill(Streams - 1)(ErrorCode.REFUSED_STREAM))
+        reached should ===(1)
+      }
+      "refuse new streams while the route holds a complete request of a stream that WINDOW_UPDATE overflowed" inAssertAllStagesStopped new HeldRouteSetup {
+        val (codes, reached) = runStreams(id => network.sendRequestHEADERS(id, upload, endStream = true))(overflowWindow)
+        codes.tail should ===(Seq.fill(Streams - 1)(ErrorCode.REFUSED_STREAM))
+        reached should ===(1)
+      }
+      "refuse new streams while the route holds the request of a stream with more DATA than the content-length" inAssertAllStagesStopped new HeldRouteSetup {
+        val (codes, reached) = runStreams(uploadHeaders(_, Some(3)))(id => network.sendDATA(id, endStream = false, ByteString("abcd")))
+        codes.tail should ===(Seq.fill(Streams - 1)(ErrorCode.REFUSED_STREAM))
+        reached should ===(1)
+      }
+      "refuse new streams while the route holds the request of a stream with more DATA than the stream window" inAssertAllStagesStopped new HeldRouteSetup {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize * 16).withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+        val (codes, reached) = runStreams(uploadHeaders(_)) { id =>
+          ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)).grouped(Http2Protocol.InitialMaxFrameSize).foreach(c => network.sendFrame(DataFrame(id, endStream = false, c)))
+        }
+        codes should ===(ErrorCode.FLOW_CONTROL_ERROR +: Seq.fill(Streams - 1)(ErrorCode.REFUSED_STREAM))
+        reached should ===(1)
+      }
+
+      // One stream whose request the route holds without answering, reset by the server for the given reason.
+      abstract class ResetHeldRequest(val errorCode: ErrorCode, val bufferedBytes: Int = 0) extends HeldRouteSetup {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+        val Id = 1
+        user.requestIn.request(1000)
+        open()
+        val heldRequest = user.expectRequest()
+        violate()
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(Id, errorCode))
+        network.pollForWindowUpdates(100.millis.dilated)
+
+        def open(): Unit
+        def violate(): Unit
+        def expectEntityCause(): Unit
+
+        def expectSlotHeld(streamId: Int): Unit = {
+          network.sendRequestHEADERS(streamId, upload, endStream = true)
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.REFUSED_STREAM))
+          user.requestIn.expectNoMessage(100.millis.dilated)
+        }
+        def expectSlotReleased(streamId: Int): Unit = {
+          network.sendRequestHEADERS(streamId, upload, endStream = true)
+          user.expectRequest()
+          user.emitResponse(streamId, HttpResponse(StatusCodes.OK))
+          network.expectDecodedResponseHEADERSPairs(streamId)
+        }
+        def failedEntityCause(): Throwable = {
+          val entityIn = ByteStringSinkProbe()
+          heldRequest.entity.dataBytes.runWith(entityIn.sink)
+          entityIn.request(1)
+          entityIn.expectError()
+        }
+      }
+      class OverflowWithOpenBody extends ResetHeldRequest(ErrorCode.FLOW_CONTROL_ERROR, bufferedBytes = 60000) {
+        def open(): Unit = { uploadHeaders(Id); network.sendDATAInFrames(Id, bufferedBytes) }
+        def violate(): Unit = overflowWindow(Id)
+        def expectEntityCause(): Unit = failedEntityCause() should be theSameInstanceAs Http2StreamHandling.WindowOverflowException
+      }
+      class LengthMismatch extends ResetHeldRequest(ErrorCode.PROTOCOL_ERROR, bufferedBytes = 60000) {
+        def open(): Unit = { uploadHeaders(Id, Some(bufferedBytes.toLong)); network.sendDATAInFrames(Id, bufferedBytes) }
+        def violate(): Unit = network.sendDATA(Id, endStream = false, ByteString("x"))
+        def expectEntityCause(): Unit = {
+          val error = failedEntityCause()
+          error.getMessage should include(s"more than the content-length of $bufferedBytes bytes")
+          error shouldBe a[Http2Compliance.Http2ProtocolStreamException]
+        }
+      }
+      class ShortLength extends ResetHeldRequest(ErrorCode.PROTOCOL_ERROR, bufferedBytes = 60000) {
+        def open(): Unit = { uploadHeaders(Id, Some(bufferedBytes + 10L)); network.sendDATAInFrames(Id, bufferedBytes) }
+        def violate(): Unit = network.sendDATA(Id, endStream = true, ByteString("x"))
+        def expectEntityCause(): Unit = {
+          val error = failedEntityCause()
+          error.getMessage should include(s"fewer than the content-length of ${bufferedBytes + 10} bytes")
+          error shouldBe a[Http2Compliance.Http2ProtocolStreamException]
+        }
+      }
+      class OverflowWithCompleteRequest extends ResetHeldRequest(ErrorCode.FLOW_CONTROL_ERROR) {
+        def open(): Unit = network.sendRequestHEADERS(Id, upload, endStream = true)
+        def violate(): Unit = overflowWindow(Id)
+        def expectEntityCause(): Unit = ()
+      }
+      val resetCases: Seq[(String, () => ResetHeldRequest)] = Seq(
+        "WINDOW_UPDATE overflowed a stream with an open request body" -> (() => new OverflowWithOpenBody),
+        "the DATA exceeded the content-length" -> (() => new LengthMismatch),
+        "the request ended with less DATA than the content-length" -> (() => new ShortLength),
+        "WINDOW_UPDATE overflowed a stream with a complete request" -> (() => new OverflowWithCompleteRequest))
+      resetCases.foreach {
+        case (reason, setup) =>
+          s"drop the response and free the slot when the route answers after $reason" inAssertAllStagesStopped {
+            val t = setup()
+            import t._
+            expectSlotHeld(3)
+            user.emitResponse(Id, HttpResponse(StatusCodes.OK))
+            network.expectNoFramesExceptWindowUpdates()
+            expectSlotReleased(5)
+            t
+          }
+          s"cancel a streamed response and free the slot when the route answers after $reason" inAssertAllStagesStopped {
+            val t = setup()
+            import t._
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            user.emitResponse(Id, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+            entityDataOut.expectCancellation()
+            network.expectNoFramesExceptWindowUpdates()
+            expectSlotReleased(5)
+            t
+          }
+          s"complete a graceful shutdown only after the route answers following $reason" inAssertAllStagesStopped {
+            val t = setup()
+            import t._
+            val terminated = serverTerminator.terminate(1.minute)
+            network.expectGOAWAY(Int.MaxValue)
+            network.expectGOAWAY(1)
+            network.expectNoFramesExceptWindowUpdates()
+            terminated.isCompleted should ===(false)
+            user.emitResponse(Id, HttpResponse(StatusCodes.OK))
+            network.expectComplete()
+            terminated.futureValue
+            t
+          }
+          s"ignore DATA, WINDOW_UPDATE, HEADERS and RST_STREAM and keep the slot after $reason" inAssertAllStagesStopped {
+            val t = setup()
+            import t._
+            network.sendDataInFlight(Id, 3 * Http2Protocol.InitialWindowSize) // needs the connection window to be credited
+            network.sendWINDOW_UPDATE(Id, 1000)
+            network.sendHEADERS(Id, endStream = false, Seq(RawHeader("grpc-status", "0")))
+            network.sendHEADERS(Id, endStream = true, Seq(RawHeader("grpc-status", "0")))
+            network.sendRST_STREAM(Id, ErrorCode.CANCEL)
+            network.expectNoFramesExceptWindowUpdates()
+            expectSlotHeld(3)
+            t
+          }
+      }
+      "fail the request entity with the window overflow cause" inAssertAllStagesStopped new OverflowWithOpenBody {
+        expectEntityCause()
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotHeld(3)
+      }
+      "fail the request entity with the content-length cause" inAssertAllStagesStopped new LengthMismatch {
+        expectEntityCause()
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotHeld(3)
+      }
+      "fail the request entity with the short content-length cause" inAssertAllStagesStopped new ShortLength {
+        expectEntityCause()
+        network.expectNoFramesExceptWindowUpdates()
+        expectSlotHeld(3)
+      }
+      Seq[(String, Throwable => Boolean, ErrorCode)](
+        ("WINDOW_UPDATE overflow", _ eq Http2StreamHandling.WindowOverflowException, ErrorCode.FLOW_CONTROL_ERROR),
+        ("content-length mismatch", _.isInstanceOf[Http2Compliance.Http2ProtocolStreamException], ErrorCode.PROTOCOL_ERROR)).foreach {
+          case (reason, isExpected, code) =>
+            s"fail the entity of a reader that already subscribed on a $reason" inAssertAllStagesStopped new HeldRouteSetup {
+              user.requestIn.request(1000)
+              uploadHeaders(1, if (code == ErrorCode.PROTOCOL_ERROR) Some(3L) else None)
+              val req = user.expectRequest()
+              val entityIn = ByteStringSinkProbe(req.entity.dataBytes)
+              network.sendDATA(1, endStream = false, ByteString("abc"))
+              entityIn.expectUtf8EncodedString("abc")
+              entityIn.request(1)
+              if (code == ErrorCode.PROTOCOL_ERROR) network.sendDATA(1, endStream = false, ByteString("d")) else overflowWindow(1)
+              network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, code))
+              isExpected(entityIn.expectError()) should ===(true)
+              user.emitResponse(1, HttpResponse(StatusCodes.OK))
+              network.expectNoFramesExceptWindowUpdates()
+            }
+        }
+      "answer DATA that overruns the connection window after the reset with GOAWAY" inAssertAllStagesStopped new HeldRouteSetup {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(2).withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+        user.requestIn.request(1000)
+        network.sendRequestHEADERS(1, upload, endStream = true)
+        user.expectRequest()
+        // stream 3 keeps data buffered, so the connection window of the server is not credited back
+        uploadHeaders(3)
+        user.expectRequest()
+        network.sendDATAInFrames(3, 40000)
+        overflowWindow(1)
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR))
+        (1 to 2).foreach(_ => network.sendFrame(DataFrame(1, endStream = false, ByteString(new Array[Byte](Http2Protocol.InitialMaxFrameSize)))))
+        network.expectGOAWAY()._2 should ===(ErrorCode.FLOW_CONTROL_ERROR)
+      }
+      Seq[(String, () => ResetHeldRequest)](
+        "WINDOW_UPDATE overflowed the stream window" -> (() => new OverflowWithOpenBody),
+        "the DATA exceeded the content-length" -> (() => new LengthMismatch)).foreach {
+          case (reason, setup) =>
+            s"return the credit of the buffered request data once when $reason" inAssertAllStagesStopped {
+              val t = setup()
+              import t._
+              network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+              user.emitResponse(Id, HttpResponse(StatusCodes.OK))
+              network.expectNoFramesExceptWindowUpdates()
+              network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+              expectSlotReleased(3)
+              t
+            }
+        }
+    }
+
     "support low-level features" should {
       "respond to PING frames (spec 6_7)" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         network.sendFrame(FrameType.PING, new ByteFlag(0x0), 0, ByteString("data1234")) // ping frame data must be of size 8

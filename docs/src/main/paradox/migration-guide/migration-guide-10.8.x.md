@@ -225,7 +225,19 @@ A `SETTINGS_MAX_CONCURRENT_STREAMS` value of 2^31 or more, for example 2^32-1, a
 When a peer sends more DATA on a stream than its flow-control window allows, Akka HTTP resets the stream with `RST_STREAM` (`FLOW_CONTROL_ERROR`) as before. It now also stops using the stream, as RFC 9113 section 5.1 expects.
 
 On the server, no response is sent on that stream. The buffered request data is released and the request entity fails with an `IllegalStateException` that names the exceeded window. DATA that the peer sent before it saw the reset is added back to the connection window and ignored.
-A request that was still being collected for a strict entity is not dispatched to the route. If the route already received the request and has not answered yet, the stream keeps counting against `max-concurrent-streams` until the route answers, after the server reset the stream because the peer exceeded the stream-level window. The response is then dropped without sending anything. On other streams, a `RST_STREAM` from the peer frees the stream as before. On a stream that the server reset after the exceeded window, the peer's `RST_STREAM` is ignored and the stream keeps its slot until the route answers.
+A request that was still being collected for a strict entity is not dispatched to the route.
+
+If the route already received the request and has not answered yet, the stream keeps counting against `max-concurrent-streams` until the route answers. This applies when the server reset the stream because the peer:
+
+* sent more DATA than the stream-level window allows,
+* sent `WINDOW_UPDATE` frames that overflow the stream-level window, or
+* sent DATA that does not match the declared `content-length`.
+
+The response is then dropped without sending anything. A request entity that is still streaming fails with an exception that names the reason. If the route already received the whole body before a `WINDOW_UPDATE` overflow, the entity is not affected and completes normally.
+
+The peer sees the stream as closed once it receives the `RST_STREAM`, but the server still counts it. A new stream that the peer opens while the route holds the reset request can therefore be refused with `REFUSED_STREAM`.
+
+On a stream that the server reset this way, the peer's `RST_STREAM` is ignored and the stream keeps its slot until the route answers. On other streams, a `RST_STREAM` from the peer frees the stream as before.
 
 On the client, the request entity that is still being sent on that stream is cancelled, the response entity fails, and the stream is free for the next request at once. Before, the client kept sending the request entity.
 
