@@ -366,10 +366,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    */
   def refuseStreamsAbove(lastStreamId: Int, errorCode: ErrorCode)(onRefused: (Int, Map[AttributeKey[_], _]) => Unit): Unit = {
     lastStreamIdOfGoAway = lastStreamId
-    def failResponse(buffer: IncomingStreamBuffer): Unit = {
-      buffer.onClosedByPeer(new Http2StreamHandling.ResponseCutOffByGoAwayException(buffer.streamId, errorCode, lastStreamId))
-      updateState(buffer.streamId, _ => Closed, "refuseStream")
-    }
+    def endResponse(buffer: IncomingStreamBuffer): Unit =
+      if (buffer.isEndStreamReceived) updateState(buffer.streamId, _ => IncomingCompleteAfterReset(buffer), "refuseStream")
+      else {
+        buffer.onClosedByPeer(new Http2StreamHandling.ResponseCutOffByGoAwayException(buffer.streamId, errorCode, lastStreamId))
+        updateState(buffer.streamId, _ => Closed, "refuseStream")
+      }
 
     // onAllStreamsClosed may abort the connection within this loop on the last id, refusedRequests already holds the id then
     streamStates.keys.toSeq.sorted.foreach { id =>
@@ -380,11 +382,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           case HalfClosedLocalWaitingForPeerStream(attrs, _) => Some(attrs)
           case Open(buffer, outStream) =>
             outStream.cancelStream()
-            if (buffer.isEndStreamReceived) updateState(id.toInt, _ => IncomingCompleteAfterReset(buffer), "refuseStream")
-            else failResponse(buffer)
+            endResponse(buffer)
             None
-          case HalfClosedLocal(buffer) if !buffer.isEndStreamReceived =>
-            failResponse(buffer); None
+          case HalfClosedLocal(buffer) =>
+            endResponse(buffer); None
           case HalfClosedRemoteSendingData(outStream) =>
             outStream.cancelStream()
             updateState(id.toInt, _ => Closed, "refuseStream")
@@ -457,6 +458,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open -> IncomingCompleteAfterReset: our request failed after the peer sent endStream, or the peer sent RST_STREAM(NO_ERROR) after endStream
    *   * HalfClosedLocal -> IncomingCompleteAfterReset: the peer sent RST_STREAM(NO_ERROR) after endStream
    *   * IncomingCompleteAfterReset -> Closed: the response entity was read or cancelled
+   *
+   * Client states on receiving a GOAWAY with a last stream id below the stream:
+   *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
+   *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
+   *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
    */
   sealed abstract class StreamState { self: Product =>
     def handle(event: StreamFrameEvent): StreamState
@@ -871,10 +877,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * The stream was reset, or a GOAWAY cancelled our side, but the peer already sent all of its data. The reset came
-   * from us because our side failed, or from a server that sent RST_STREAM(NO_ERROR) after its response. The buffered
-   * data stays available to the entity until it is read or cancelled, then the stream is closed. The stream counts as
-   * active until then.
+   * The peer sent all of its data before the stream was reset or refused by a GOAWAY. The reset was sent because the
+   * outgoing side failed, or received as RST_STREAM(NO_ERROR) after a complete response. The buffered data stays
+   * available to the entity until it is read or cancelled, then the stream is closed. The stream counts as active
+   * until then.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def handle(event: StreamFrameEvent): StreamState = event match {

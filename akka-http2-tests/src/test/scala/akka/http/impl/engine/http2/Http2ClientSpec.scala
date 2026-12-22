@@ -1947,7 +1947,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendWINDOW_UPDATE(secondStreamId, 1000)
         network.sendHEADERS(secondStreamId, endStream = true, Seq(RawHeader("trailer", "value")))
         network.expectNoFramesExceptWindowUpdates()
-        network.connectionWindowUpdates.sum should be > 0
+        network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
         network.streamWindowUpdates should be(empty)
 
         completeFirstStream()
@@ -2002,6 +2002,31 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entity.expectBytes(ByteString("complete"))
         entity.expectComplete()
         expectGracefulCompletion()
+      }
+
+      abstract class CompleteUnreadResponseAboveLastStreamId extends TestSetup {
+        override def settings = super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2)) // keeps most of the data buffered
+
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("abcdefgh"))
+        entity.expectBytes(ByteString("ab"))
+        network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+        network.expectNoFramesExceptWindowUpdates()
+      }
+      "keep a completely received response entity readable when the server resets its stream after the GOAWAY" inAssertAllStagesStopped new CompleteUnreadResponseAboveLastStreamId {
+        network.sendRST_STREAM(streamId, ErrorCode.REFUSED_STREAM)
+        network.expectNoFramesExceptWindowUpdates()
+        entity.expectBytes(ByteString("cdefgh"))
+        entity.expectComplete()
+        user.responseIn.expectComplete()
+      }
+      "send no RST_STREAM when a completely received response entity is cancelled after the GOAWAY" inAssertAllStagesStopped new CompleteUnreadResponseAboveLastStreamId {
+        entity.cancel()
+        user.responseIn.expectComplete()
+        network.toNet.expectComplete()
       }
 
       "cancel the request entity of a stream above the last stream id when the response has ended" inAssertAllStagesStopped new SendingRequest {

@@ -188,7 +188,7 @@ If the incoming entity was not complete, it now fails with an exception whose ca
 
 A kept entity holds its stream slot until it is read or cancelled. A `RST_STREAM` from the peer on that stream is ignored. It does not fail the entity or free the stream.
 
-## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
+## HTTP/2 client requests above the GOAWAY last stream id
 
 When the server sends a GOAWAY, it did not process the requests on streams above the last stream id in that frame (RFC 9113 section 6.8).
 The HTTP/2 client now fails those of these requests that still wait for the response headers with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream, instead of waiting until the server closes the connection.
