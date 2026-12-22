@@ -18,7 +18,8 @@ import akka.http.scaladsl.model.headers._
 import akka.http.impl.model.parser.CharacterClasses
 import akka.http.impl.util._
 import akka.http.scaladsl.settings.ParserSettings.{ IllegalResponseHeaderNameProcessingMode, IllegalResponseHeaderValueProcessingMode }
-import akka.testkit.EventFilter
+import akka.event.Logging
+import akka.testkit.{ EventFilter, TestProbe }
 
 abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaSpecWithMaterializer(
   """
@@ -382,6 +383,18 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
           parseLine(s"X-A: v${newLine}x")._2 shouldEqual RawHeader("X-A", "v")
         }
       }
+    }
+
+    "not warn about whitespace before the colon when the header line is rejected" in new TestSetup(
+      parserSettings = createParserSettings(actorSystem = system, illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Warn)
+    ) {
+      val probe = TestProbe()(system)
+      system.eventStream.subscribe(probe.ref, classOf[Logging.Warning])
+      a[ParsingException] should be thrownBy parseLine(s"X-A\t: v${newLine}x")
+      parseLine(s"X A: v${newLine}x")._2 shouldEqual RawHeader("X A", "v")
+      // the first warning is the one for the accepted line
+      probe.expectMsgType[Logging.Warning].message shouldEqual "Header key contains illegal character ' '"
+      system.eventStream.unsubscribe(probe.ref)
     }
 
     Seq(IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore).foreach { nameMode =>

@@ -1386,6 +1386,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
       }
 
+      "a request with whitespace before the colon of a header, without parsing its body as a request, when illegal header names are ignored" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withIllegalResponseHeaderNameProcessingMode(ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
+        val body = "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
+        Seq(s"POST /hdr HTTP/1.1\r\nHost: x\r\nContent-Length : ${body.length}\r\n\r\n$body") should generalRawMultiParseTo(
+          Left(MessageStartError(BadRequest, ErrorInfo("Illegal character ' ' in header name"))))
+      }
+
       "a header line without a colon followed by another header line when illegal header names are ignored" in new Test {
         override protected def parserSettings: ParserSettings =
           super.parserSettings.withIllegalResponseHeaderNameProcessingMode(ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
