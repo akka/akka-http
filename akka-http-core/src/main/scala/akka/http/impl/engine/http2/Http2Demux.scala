@@ -419,10 +419,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
                 handleStreamEvent(s)
               else if (s.streamId <= lastIdBeforeTermination)
                 handleStreamEvent(s)
-              else if (s.isInstanceOf[RstStreamFrame]) {
-                // never answer RST_STREAM with RST_STREAM (RFC 9113 section 5.4.2), but free a stream that is still open
-                if (isActiveStream(s.streamId)) handleStreamEvent(s)
-              } else
+              else if (!isServer && s.streamId <= lastStreamId())
+                // the client opened this stream, late DATA must still be credited to the connection window
+                handleStreamEvent(s)
+              else if (!s.isInstanceOf[RstStreamFrame]) // never answer RST_STREAM with RST_STREAM (RFC 9113 section 5.4.2)
                 // make clear that we are not accepting any more data on other streams
                 multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
 
@@ -459,7 +459,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
             case PingFrame(false, data) =>
               multiplexer.pushControlFrame(PingFrame(ack = true, data))
 
-            case GoAwayFrame(lastStreamId, _, _) if !isServer =>
+            case GoAwayFrame(lastStreamId, errorCode, _) if !isServer =>
               // Server-initiated graceful shutdown: stop creating new streams and close
               // this connection once all in-progress streams (id <= lastStreamId) complete.
               debug(s"Received GOAWAY from server with lastStreamId=$lastStreamId. Will close connection after in-progress streams complete.")
@@ -467,7 +467,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               lastIdBeforeTermination = lastStreamId
               goAwayGracePeriodElapsed = true
               clientReceivedGoAway = true
-              refuseStreamsAbove(lastStreamId)((id, attrs) => refusedRequests :+= (id -> attrs))
+              refuseStreamsAbove(lastStreamId, errorCode)((id, attrs) => refusedRequests :+= (id -> attrs))
               completeIfDone()
 
             case e =>

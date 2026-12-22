@@ -591,6 +591,30 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "fail a response entity above the GOAWAY last stream id and use a new connection for the next request" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val response1 = client.expectResponse()
+          response1.status shouldBe StatusCodes.OK
+
+          conn1.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          response1.entity.dataBytes.runWith(Sink.ignore).failed.futureValue shouldBe a[PeerClosedStreamException]
+          conn1.fromServer.expectCancellation()
+
+          sendGet("req2")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId2 = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req2"
+        }
+      }
+
       "answer every request above the GOAWAY last stream id with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {

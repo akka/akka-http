@@ -106,7 +106,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
   def activeStreamCount(): Int = streamStates.size
-  def isActiveStream(streamId: Int): Boolean = streamStates.contains(streamId)
 
   /** Called by Http2ServerDemux to let the state machine handle StreamFrameEvents */
   def handleStreamEvent(e: StreamFrameEvent): Unit =
@@ -389,11 +388,20 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * Closes the client streams above the last stream id of a received GOAWAY that still wait for response headers.
-   * The server did not process them (RFC 9113 section 6.8). `onRefused` gets the stream id and correlation attributes
-   * of each of them, in ascending order of the stream id.
+   * Ends the client streams above the last stream id of a received GOAWAY (RFC 9113 section 6.8). Request entities are
+   * cancelled and incomplete response entities fail. A completely received response entity stays readable, its stream
+   * closes once it is read or cancelled. `onRefused` gets the stream id and correlation attributes of each stream that
+   * still waits for response headers, in ascending order of the stream id.
    */
-  def refuseStreamsAbove(lastStreamId: Int)(onRefused: (Int, Map[AttributeKey[_], _]) => Unit): Unit =
+  def refuseStreamsAbove(lastStreamId: Int, errorCode: ErrorCode)(onRefused: (Int, Map[AttributeKey[_], _]) => Unit): Unit = {
+    lastStreamIdOfGoAway = lastStreamId
+    def endResponse(buffer: IncomingStreamBuffer): Unit =
+      if (buffer.isEndStreamReceived) updateState(buffer.streamId, _ => IncomingCompleteAfterReset(buffer), "refuseStream")
+      else {
+        buffer.onClosedByPeer(new Http2StreamHandling.ResponseCutOffByGoAwayException(buffer.streamId, errorCode, lastStreamId))
+        updateState(buffer.streamId, _ => Closed, "refuseStream")
+      }
+
     // onAllStreamsClosed may abort the connection within this loop on the last id, refusedRequests already holds the id then
     streamStates.keys.toSeq.sorted.foreach { id =>
       if (id > lastStreamId) {
@@ -401,6 +409,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           case OpenSendingData(outStream, attrs, _) =>
             outStream.cancelStream(); Some(attrs)
           case HalfClosedLocalWaitingForPeerStream(attrs, _) => Some(attrs)
+          case Open(buffer, outStream) =>
+            outStream.cancelStream()
+            endResponse(buffer)
+            None
+          case HalfClosedLocal(buffer) =>
+            endResponse(buffer); None
+          case HalfClosedRemoteSendingData(outStream) =>
+            outStream.cancelStream()
+            updateState(id.toInt, _ => Closed, "refuseStream")
+            None
           case _ => None
         }
         correlationAttributes.foreach { attrs =>
@@ -409,6 +427,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         }
       }
     }
+  }
+  private var lastStreamIdOfGoAway = Int.MaxValue // of the GOAWAY that the client received
 
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
@@ -470,6 +490,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open -> IncomingCompleteAfterReset: our request failed after the peer sent endStream, or the peer sent RST_STREAM(NO_ERROR) after endStream
    *   * HalfClosedLocal -> IncomingCompleteAfterReset: the peer sent RST_STREAM(NO_ERROR) after endStream
    *   * IncomingCompleteAfterReset -> Closed: the response entity was read or cancelled
+   *
+   * Client states on receiving a GOAWAY with a last stream id below the stream:
+   *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
+   *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
+   *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
    */
   sealed abstract class StreamState { self: Product =>
     def handle(event: StreamFrameEvent): StreamState
@@ -919,9 +944,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * The stream was reset, but the peer already sent all of its data: our side failed, or a server sent
-   * RST_STREAM(NO_ERROR) after its response. The buffered data stays available to the entity until it is read or
-   * cancelled, then the stream is closed. The stream counts as active until then.
+   * The peer sent all of its data before the stream was reset or refused by a GOAWAY. The reset was sent because the
+   * outgoing side failed, or received as RST_STREAM(NO_ERROR) after a complete response. The buffered data stays
+   * available to the entity until it is read or cancelled, then the stream is closed. The stream counts as active
+   * until then.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def handle(event: StreamFrameEvent): StreamState = event match {
@@ -931,7 +957,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override def incrementWindow(delta: Int): StreamState = this
 
-    // the stream was reset already
+    // the peer does not expect more frames on this stream
     override def incomingStreamCancelled(): StreamState = {
       buffer.discard()
       Closed
@@ -1020,7 +1046,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case h: ParsedHeadersFrame if discardedStreams.contains(h.streamId) =>
         if (h.endStream) discardedStreams.remove(h.streamId) else receivedUnexpectedFrame(event)
         this
-      case _ if wasReset(event.streamId) => this
+      case _ if wasReset(event.streamId) || event.streamId > lastStreamIdOfGoAway => this
       case _ =>
         receivedUnexpectedFrame(event)
     }
@@ -1155,8 +1181,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
-    def onRstStreamFrame(rst: RstStreamFrame): Unit = {
-      if (!outlet.isClosed) outlet.fail(new PeerClosedStreamException(rst.streamId, rst.errorCode))
+    def onRstStreamFrame(rst: RstStreamFrame): Unit =
+      onClosedByPeer(new PeerClosedStreamException(rst.streamId, rst.errorCode))
+
+    /** Fails the entity, drops the buffered data and credits the connection window for it. */
+    def onClosedByPeer(cause: Throwable): Unit = {
+      if (!outlet.isClosed) outlet.fail(cause)
       trailingHeaders = None
       wasClosed = true
       releaseBuffer()
@@ -1383,7 +1413,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def onUpstreamFailure(ex: Throwable): Unit = {
       val streamKind = if (isServer) "HTTP/2 Response" else "HTTP/2 Request"
       ex match {
-        case pcse: PeerClosedStreamException if pcse.numericErrorCode == Http2Protocol.ErrorCode.NO_ERROR.id =>
+        case pcse: PeerClosedStreamException if pcse.numericErrorCode == Http2Protocol.ErrorCode.NO_ERROR.id &&
+          !pcse.isInstanceOf[Http2StreamHandling.ResponseCutOffByGoAwayException] =>
           // peer aborted transmission gracefully (NO_ERROR), cancel the stream rather than treating it as an error
           streamFailureLog.debug(s"$streamKind stream for [stream $streamId] was cancelled with NO_ERROR. Cancelling stream.")
           sendReset(streamId, Http2Protocol.ErrorCode.CANCEL)
@@ -1421,6 +1452,16 @@ private[http2] object Http2StreamHandling {
    */
   final class RequestEntityFailedException(streamId: Int, val correlationAttributes: Map[AttributeKey[_], _], cause: Throwable)
     extends IllegalStateException(s"The request entity of HTTP/2 stream [$streamId] failed before the response headers were received", cause) with NoStackTrace
+
+  /**
+   * Fails a response entity that a GOAWAY cut off after the response headers. The server may have processed the request,
+   * so this has the error code of the GOAWAY and not REFUSED_STREAM.
+   */
+  final class ResponseCutOffByGoAwayException(streamId: Int, errorCode: ErrorCode, lastStreamId: Int)
+    extends PeerClosedStreamException(streamId, errorCode) {
+    override def getMessage: String =
+      f"Response on stream with ID [$streamId%d] was cut off by a GOAWAY with code $errorCode%s(0x${errorCode.id}%02x) and last stream id [$lastStreamId%d]. The server may have processed the request."
+  }
 
   /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */
   final class OutgoingFailedException(cause: Throwable)
