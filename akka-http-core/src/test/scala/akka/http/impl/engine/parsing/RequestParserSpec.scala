@@ -1054,14 +1054,37 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
 
       "with illegal characters in a header value in the warn and ignore modes" in {
         import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
-        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foobar", "foo\tba\rr" -> "foo bar", "a\rb\u00E9" -> "ab\u00E9"); split <- Seq(false, true))
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foo bar", "a\u0000b" -> "a b", "foo\tba\rr" -> "foo ba r", "a\rb\u00E9" -> "a b\u00E9", "foo\u0001bar" -> "foobar"); split <- Seq(false, true))
           new Test {
             override protected def parserSettings: ParserSettings =
               super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
             withClue(s"mode $m split=$split value $v: ") {
-              firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
-                case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(_.name) == List("X-A", "X-B", "Host") && hs.head.value == expected && hs(1).value == "b" =>
+              firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-A: $v${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+                case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(h => h.name -> h.value) == List("X-A" -> expected, "X-A" -> expected, "X-B" -> "b", "Host" -> "x") =>
               }
+            }
+          }
+      }
+
+      "with a CR or NUL inside a framing header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); c <- Seq("\r", "\u0000"); (h, summary) <- Seq(s"Transfer-Encoding: chun${c}ked" -> "Illegal Transfer-Encoding header", s"Content-Length: 1${c}0" -> "Illegal `Content-Length` header value"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split char ${c.head.toInt} $summary: ") {
+              firstOutput(s"POST / HTTP/1.1${newLine}Host: x${newLine}$h${newLine}${newLine}0${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(BadRequest, ErrorInfo(`summary`, _)) =>
+              }
+            }
+          }
+      }
+
+      "with a LF instead of the space before the HTTP version" in new Test {
+        for (target <- Seq("/a", "/"); split <- Seq(false, true))
+          withClue(s"target $target split=$split: ") {
+            firstOutput(s"GET $target\nHTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(HttpVersionNotSupported, _) =>
             }
           }
       }

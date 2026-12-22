@@ -236,26 +236,45 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       }
     }
 
-    "drop illegal characters from a header value in the warn and ignore modes" in {
+    "replace CR and NUL with a space and drop other illegal characters in a header value in the warn and ignore modes" in {
       for {
         mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
         (value, expected) <- Seq(
-          "foo\rbar" -> "foobar",
+          "foo\rbar" -> "foo bar",
+          "1\r0" -> "1 0",
+          "a\u0000b" -> "a b",
           "foo\u0001bar" -> "foobar",
+          "foo\u007Fbar" -> "foobar",
+          "a\u0001\rb" -> "a b",
           "\rfoo" -> "foo",
           "foo\r" -> "foo",
-          "a\rb\rc" -> "abc",
-          "foo\u007Fbar" -> "foobar",
-          "foo\tba\rr" -> "foo bar",
-          "fo\rob\tar" -> "foob ar",
-          "a\r\u00E9b" -> "a\u00E9b",
-          "a\u00E9b\rc" -> "a\u00E9bc",
-          "a\r b\n c" -> "a b c")
+          "\u0000foo" -> "foo",
+          "foo\u0000" -> "foo",
+          "\r\u0000 foo \u0000\r" -> "foo",
+          "\r\u0000" -> "",
+          "a\rb\rc" -> "a b c",
+          "a\r\rb" -> "a  b",
+          "foo\tba\rr" -> "foo ba r",
+          "fo\rob\tar" -> "fo ob ar",
+          "a\u0000b\tc" -> "a b c",
+          "a\tb\u0000c" -> "a b c",
+          "a\r\u00E9b" -> "a \u00E9b",
+          "a\u00E9b\rc" -> "a\u00E9b c",
+          "a\rb\r\n c" -> "a b c",
+          "a\r\n b\u0000c" -> "a b c",
+          "a\r b\n c" -> "a  b c")
       } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderValueProcessingMode = mode)) {
         withClue(s"mode $mode value ${value.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
-          val (ix, header) = parseLine(s"X-Fancy: $value${newLine}X-Next: n${newLine}x")
+          val line = s"X-Fancy: $value${newLine}X-Next: n${newLine}x"
+          val (ix, header) = parseLine(line)
           header shouldEqual RawHeader("X-Fancy", expected)
           ix shouldEqual ByteString(s"X-Fancy: $value${newLine}").length
+
+          val (ix2, header2) = parseLine(line)
+          header2 shouldEqual header
+          ix2 shouldEqual ix
+          // values with a NUL are not cached
+          (header2 eq header) shouldEqual !value.contains('\u0000')
         }
       }
     }
@@ -271,6 +290,7 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
           for (value <- Seq("a\u0000b", "a\u0000", "\u0000a")) {
             val (_, first) = parseLine(s"$name: $value${newLine}x")
             first.lowercaseName shouldEqual name.toLowerCase
+            first.value shouldEqual value.replace('\u0000', ' ').trim
             for (_ <- 1 to 3) {
               parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
               for (v <- Seq("ab", "aa", "ac", "a", "b", "a b", "\u0001a"))

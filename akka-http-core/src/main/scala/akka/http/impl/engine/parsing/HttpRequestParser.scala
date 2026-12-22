@@ -157,7 +157,7 @@ private[http] final class HttpRequestParser(
           s"URI length exceeds the configured limit of $maxUriLength characters$remoteAddressStr")
 
       val uriEnd = findUriEnd()
-      // only SP separates the target from the version; CRLF or LF here is reported by the protocol check
+      // only SP separates the target from the version; CRLF or LF here is rejected by the protocol check
       if (byteChar(input, uriEnd) == '\t' || (byteChar(input, uriEnd) == '\r' && byteChar(input, uriEnd + 1) != '\n'))
         throw new ParsingException(BadRequest, ErrorInfo("Illegal character in request line", "The request target must be followed by a single space"))
       try {
@@ -167,7 +167,7 @@ private[http] final class HttpRequestParser(
       } catch {
         case IllegalUriException(info) => throw new ParsingException(BadRequest, info)
       }
-      uriEnd + 1
+      if (byteChar(input, uriEnd) == ' ') uriEnd + 1 else uriEnd
     }
 
     override def onBadProtocol(input: ByteString): Nothing = throw new ParsingException(HttpVersionNotSupported, "")

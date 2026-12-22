@@ -585,6 +585,11 @@ private[http] object HttpHeaderParser {
 
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
+    // removing a CR or NUL would join the text around it, so these become a space (RFC 9110, section 5.5)
+    def illegalReplacedOrDropped(c: Char) =
+      if (c == '\r' || c == '\u0000') appended(' ')
+      else if (sb != null) sb
+      else new JStringBuilder(asciiString(input, start, ix))
     if (ix < limit)
       byteChar(input, ix) match {
         case '\t' => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
@@ -637,12 +642,10 @@ private[http] object HttpHeaderParser {
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Error =>
                   fail(s"Illegal character '${escape(c)}' in header value")
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Warn =>
-                  // drop the illegal character and log a warning message
                   log.warning(s"Illegal character '${escape(c)}' in header value")
-                  if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))
+                  illegalReplacedOrDropped(c)
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Ignore =>
-                  // just drop the illegal character
-                  if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))
+                  illegalReplacedOrDropped(c)
               }
 
             }
