@@ -320,3 +320,13 @@ With listed origins, the directive echoes the matching origin as before, and now
 
 An actual request with several values in the `Origin` header is no longer treated as a CORS request, as was already the case for preflight requests.
 It is passed to the inner route without CORS response headers, or rejected if `akka.http.cors.allow-generic-http-requests` is `off`.
+
+## HTTP/2 client: complete response followed by `RST_STREAM(NO_ERROR)`
+
+A server can send a complete response and then reset the stream with `RST_STREAM` (`NO_ERROR`) because it does not need the rest of the request, see RFC 9113 section 8.1. The client now keeps such a response entity readable. It delivers all its data and trailers and completes normally. Before, the entity failed with a `PeerClosedStreamException` if it was not fully read yet. A request entity that is still being sent is cancelled as before.
+
+The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS` until the response entity is read or cancelled, the same as for a response without a reset. Further `RST_STREAM` frames on that stream are ignored, whatever their error code.
+
+If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.
+
+When Akka HTTP itself resets a stream because the entity that it sends fails, a completely received entity stays readable as before. Unlike on other streams, a `RST_STREAM` from the peer is now ignored there and does not free the stream. The stream is free once the entity is read or cancelled. Before, the `RST_STREAM` failed the entity and freed the stream. This applies to the client and the server.
