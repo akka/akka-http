@@ -824,6 +824,18 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendDATA(streamId, endStream = true, ByteString("a"))
         network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
       }
+      "keep the connection working after a WINDOW_UPDATE with zero increment while the response is being received" inAssertAllStagesStopped new TestSetup with NetProbes {
+        user.emitRequest(Get("/"))
+        val streamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        entityDataIn.ensureSubscription()
+        network.sendWINDOW_UPDATE(streamId, 0)
+        network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
+        entityDataIn.expectError()
+        network.sendFrame(PingFrame(ack = false, ByteString(1, 2, 3, 4, 5, 6, 7, 8)))
+        network.collectFramesUntil(_.isInstanceOf[PingFrame]).last should matchPattern { case PingFrame(true, _) => }
+      }
       "fail the response entity and reset the stream if content-length is positive but the response has no body" inAssertAllStagesStopped new TestSetup with NetProbes {
         user.emitRequest(Get("/"))
         val streamId = network.expect[HeadersFrame]().streamId
@@ -1031,6 +1043,33 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
 
         entityDataIn.expectError().getMessage should include("NO_ERROR")
+      }
+      "ignore a WINDOW_UPDATE with zero increment for a complete partly read response entity" inAssertAllStagesStopped new WaitingForResponseDataInSmallChunks {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        network.sendWINDOW_UPDATE(TheStreamId, 0)
+        network.expectNoFramesExceptWindowUpdates()
+
+        entityDataIn.expectBytes(ByteString("cdefgh"))
+        entityDataIn.expectComplete()
+        connectionShouldStillBeUsable()
+      }
+      "ignore DATA and trailing HEADERS after a complete response entity that was reset with NO_ERROR" inAssertAllStagesStopped new WaitingForResponseDataInSmallChunks {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+        network.sendDATA(TheStreamId, endStream = false, ByteString("x"))
+        network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+        network.expectNoFramesExceptWindowUpdates()
+
+        entityDataIn.expectBytes(ByteString("cdefgh"))
+        entityDataIn.expectComplete()
+        connectionShouldStillBeUsable()
+      }
+      "send GOAWAY when the peer sends WINDOW_UPDATE with zero increment for an idle stream" inAssertAllStagesStopped new TestSetup {
+        network.sendWINDOW_UPDATE(3, 0)
+
+        network.expectGOAWAY()._2 should ===(ErrorCode.PROTOCOL_ERROR)
       }
       "send GOAWAY when the peer sends RST_STREAM for an idle stream" inAssertAllStagesStopped new TestSetup {
         network.sendRST_STREAM(3, ErrorCode.CANCEL)
@@ -1554,6 +1593,30 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.expectDecodedHEADERS(streamId, endStream = false)
         requestStream.expectRequest()
       }
+      "reset the stream with STREAM_CLOSED for DATA after the server ended the response while the request is still being sent" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        network.sendDATA(streamId, endStream = false, ByteString("x"))
+        network.collectFramesUntil(_.isInstanceOf[RstStreamFrame]).last should ===(RstStreamFrame(streamId, ErrorCode.STREAM_CLOSED))
+        requestStream.expectCancellation()
+        network.sendFrame(PingFrame(ack = false, ByteString(1, 2, 3, 4, 5, 6, 7, 8)))
+        network.collectFramesUntil(_.isInstanceOf[PingFrame]).last should matchPattern { case PingFrame(true, _) => }
+      }
+      "answer PUSH_PROMISE with GOAWAY after the server ended the response while the request is still being sent" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+        user.expectResponse()
+        network.sendFrame(PushPromiseFrame(streamId, endHeaders = true, 2, ByteString.empty))
+        network.expectGOAWAY(streamId)._2 should ===(ErrorCode.PROTOCOL_ERROR)
+        requestStream.expectCancellation()
+      }
+      "reset the stream and fail the response like for RST_STREAM after a WINDOW_UPDATE with zero increment before the response" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendWINDOW_UPDATE(streamId, 0)
+        network.expectRST_STREAM(streamId, ErrorCode.PROTOCOL_ERROR)
+        requestStream.expectCancellation()
+        network.expectGOAWAY()
+        user.responseIn.ensureSubscription()
+        user.responseIn.expectError().getMessage should include("was reset by this client with code PROTOCOL_ERROR")
+      }
       "send RST_STREAM when request entity data stream fails immediately" in new StreamingRequestSent {
         EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
           requestStream.sendError(new RuntimeException("boom"))
@@ -1738,6 +1801,24 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entityDataIn.expectError()
         network.sendDATA(streamId, endStream = false, ByteString("late")) // sent before the server saw the RST_STREAM
         network.expectNoFramesExceptWindowUpdates()
+        expectSlotFree()
+      }
+      "cancel the upload and keep a complete response readable after a WINDOW_UPDATE with zero increment" inAssertAllStagesStopped new SingleSlotUpload {
+        override def settings = super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2))
+
+        sendResponseHeaders()
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+
+        network.sendWINDOW_UPDATE(streamId, 0)
+        network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+        entityDataOut.expectCancellation()
+        network.sendWINDOW_UPDATE(streamId, 0) // sent before the server saw the RST_STREAM
+        network.expectNoFramesExceptWindowUpdates()
+
+        entityDataIn.expectBytes(ByteString("cdefgh"))
+        entityDataIn.expectComplete()
         expectSlotFree()
       }
       "cancel the upload and keep a complete response readable when a WINDOW_UPDATE overflows the stream window" inAssertAllStagesStopped new SingleSlotUpload {

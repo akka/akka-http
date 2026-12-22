@@ -426,6 +426,23 @@ class Http2FramingSpec extends AkkaSpecWithMaterializer {
           xxxxxxxx=12345 # windowSizeIncrement
          """ should parseTo(WindowUpdateFrame(0x42, 0x12345))
     }
+    "WINDOW_UPDATE with the reserved bit set" in {
+      b"""xxxxxxxx
+          xxxxxxxx
+          xxxxxxxx=4   # length
+          00001000     # type = 0x8 = WINDOW_UPDATE
+          00000000     # no flags
+          xxxxxxxx
+          xxxxxxxx
+          xxxxxxxx
+          xxxxxxxx=42  # stream ID = 42
+          1            # reserved bit, ignored
+           xxxxxxx
+          xxxxxxxx
+          xxxxxxxx
+          xxxxxxxx=12345 # windowSizeIncrement
+         """ should parseTo(WindowUpdateFrame(0x42, 0x12345), checkRendering = false)
+    }
     "GOAWAY frame" should {
       "without debug data" in {
         b"""xxxxxxxx

@@ -486,9 +486,6 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
             case e: Http2Compliance.Http2ProtocolException =>
               pushGOAWAY(e.errorCode, e.getMessage)
 
-            case e: Http2Compliance.Http2ProtocolStreamException =>
-              resetStream(e.streamId, e.errorCode)
-
             // handle every unhandled exception
             case NonFatal(e) =>
               super.onUpstreamFailure(e)
