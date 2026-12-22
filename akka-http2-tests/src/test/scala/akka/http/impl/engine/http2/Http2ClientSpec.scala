@@ -1329,6 +1329,82 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         }
       }
 
+      def causes(error: Throwable): Seq[Throwable] = Iterator.iterate(error)(_.getCause).takeWhile(_ ne null).toSeq
+
+      "fail the response when the request entity fails after the first chunk before any response" inAssertAllStagesStopped new StreamingRequestSent {
+        val boom = new RuntimeException("boom")
+        requestStream.sendNext(ByteString("abc"))
+        network.expectDATA(streamId, false, ByteString("abc"))
+
+        EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          requestStream.sendError(boom)
+          network.expectRST_STREAM(streamId, ErrorCode.INTERNAL_ERROR)
+        }
+        user.responseIn.ensureSubscription()
+        causes(user.responseIn.expectError()) should contain(boom)
+        network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+      }
+
+      "fail the response when the request entity fails before the first chunk" inAssertAllStagesStopped new StreamingRequestSent {
+        val boom = new RuntimeException("boom")
+        EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          requestStream.sendError(boom)
+          network.expectRST_STREAM(streamId, ErrorCode.INTERNAL_ERROR)
+        }
+        user.responseIn.ensureSubscription()
+        causes(user.responseIn.expectError()) should contain(boom)
+        network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+      }
+
+      "fail the response and close the connection when the request entity fails while its data waits for the connection window" inAssertAllStagesStopped new StreamingRequestSent {
+        val boom = new RuntimeException("boom")
+        network.sendWINDOW_UPDATE(streamId, 10000) // enough window for the stream but not for the connection
+        requestStream.sendNext(ByteString(new Array[Byte](70000)))
+        network.expectDATA(streamId, false, Http2Protocol.InitialWindowSize)
+        network.expectNoBytes(100.millis)
+
+        EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          requestStream.sendError(boom)
+          network.expectRST_STREAM(streamId, ErrorCode.INTERNAL_ERROR)
+        }
+        user.responseIn.ensureSubscription()
+        causes(user.responseIn.expectError()) should contain(boom)
+        network.expectGOAWAY(0) should ===((0, ErrorCode.NO_ERROR))
+        network.toNet.expectComplete()
+      }
+
+      "keep a complete response readable when the request entity fails after the server answered" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityProbe = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("done"))
+
+        EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          requestStream.sendError(new RuntimeException("boom"))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+        }
+        entityProbe.expectBytes(ByteString("done"))
+        entityProbe.expectComplete()
+        user.emitRequest(Get("/"))
+        network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
+      }
+
+      "fail only the response entity when the request entity fails after the server started answering" inAssertAllStagesStopped new StreamingRequestSent {
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityProbe = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = false, ByteString("partial"))
+        entityProbe.expectBytes(ByteString("partial"))
+
+        EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          requestStream.sendError(new RuntimeException("boom"))
+          network.collectFramesUntilRstStream().last should ===(RstStreamFrame(streamId, ErrorCode.INTERNAL_ERROR))
+        }
+        entityProbe.expectError() shouldBe a[Http2StreamHandling.OutgoingFailedException]
+        user.emitRequest(Get("/"))
+        network.expect[HeadersFrame]().streamId shouldBe (streamId + 2)
+      }
+
       "keep receiving the response entity when the request entity completes first" inAssertAllStagesStopped new StreamingRequestSent {
         network.sendFrame(HeadersFrame(streamId = 1, endStream = false, endHeaders = true, HPackSpecExamples.C61FirstResponseWithHuffman, None))
         val response = user.expectResponse()

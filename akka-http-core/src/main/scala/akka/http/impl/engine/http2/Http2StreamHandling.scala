@@ -711,6 +711,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes, headRequest)
+
+    // the RST_STREAM is already sent, no response can follow, so the connection stream fails like for a reset by the peer
+    override def handleOutgoingFailed(cause: Throwable): StreamState = {
+      failConnection(new Http2StreamHandling.RequestEntityFailedException(outStream.streamId, correlationAttributes, cause))
+      Closed
+    }
   }
   case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[_], _], headRequest: Boolean) extends StreamState {
     override def handle(event: StreamFrameEvent): StreamState = event match {
@@ -1330,7 +1336,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           sendReset(streamId, Http2Protocol.ErrorCode.INTERNAL_ERROR)
       }
       handleOutgoingFailed(streamId, ex)
-      cleanupStream()
+      cancelStream() // the stream may still wait in the multiplexer queue
     }
   }
   // needed once PUSH_PROMISE support was added
@@ -1352,6 +1358,13 @@ private[http2] object Http2StreamHandling {
     streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _],
     val refusedRequests: Seq[(Int, Map[AttributeKey[_], _])] = Nil, resetByClient: Boolean = false)
     extends PeerClosedStreamException(streamId, errorCode.toString, errorCode.id, resetByClient)
+
+  /**
+   * The request entity failed before the response headers arrived, the stream was reset.
+   * Carries the correlation attributes of that request.
+   */
+  final class RequestEntityFailedException(streamId: Int, val correlationAttributes: Map[AttributeKey[_], _], cause: Throwable)
+    extends IllegalStateException(s"The request entity of HTTP/2 stream [$streamId] failed before the response headers were received", cause) with NoStackTrace
 
   /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */
   final class OutgoingFailedException(cause: Throwable)
