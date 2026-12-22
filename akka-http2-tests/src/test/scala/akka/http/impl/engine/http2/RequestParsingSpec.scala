@@ -35,8 +35,8 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       settings:       ServerSettings
     ): RequestParsing.ParseRequestResult = {
       val (serverSettings, parserSettings) = {
-        val ps = settings.parserSettings.withUriParsingMode(uriParsingMode)
-        (settings.withParserSettings(ps), ps)
+        val updated = settings.mapParserSettings(_.withUriParsingMode(uriParsingMode))
+        (updated, updated.parserSettings)
       }
       val headerParser = HttpHeaderParser(parserSettings, log)
 
@@ -762,17 +762,17 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       info.summary should ===(s"Malformed request: HTTP message contains more than the configured limit of $maxHeaderCount headers")
     }
 
-    def maxUriLength: Int = ServerSettings(system).parserSettings.maxUriLength
-
     "accept a :path of exactly max-uri-length characters" in {
-      val path = "/" + "a".repeat(maxUriLength - 1)
+      val path = "/" + "a".repeat(ServerSettings(system).parserSettings.maxUriLength - 1)
       parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path))
         .uri.path.toString should ===(path)
     }
 
     "reject a :path longer than max-uri-length" in {
+      val maxUriLength = 2048
+      val settings = ServerSettings(system).mapParserSettings(_.withMaxUriLength(maxUriLength))
       val path = "/" + "a".repeat(maxUriLength)
-      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
+      inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> path), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, settings)) {
         case bad: RequestParsing.BadRequest =>
           bad.status should ===(StatusCodes.UriTooLong)
           bad.info.summary should ===(s"URI length exceeds the configured limit of $maxUriLength characters")
@@ -783,6 +783,36 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
       val value = "a".repeat(ServerSettings(system).parserSettings.maxHeaderValueLength + 1)
       inside(parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/", "x-long" -> value), Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system))) {
         case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.RequestHeaderFieldsTooLarge)
+      }
+    }
+
+    "reject oversized values of the headers that parseRequest treats specially" should {
+
+      val settings = ServerSettings(system)
+
+      def maxLength: Int = settings.parserSettings.maxHeaderValueLength
+      def tooLong(c: String): String = c * (maxLength + 1)
+      val pseudoHeaders = Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> "/")
+      def replacing(name: String, value: String) = pseudoHeaders.map { case (n, v) => n -> (if (n == name) value else v) }
+
+      def expectStatus(headers: Seq[(String, String)]) =
+        parse(headers, Source.empty, Attributes(), Uri.ParsingMode.Relaxed, ServerSettings(system)) match {
+          case bad: RequestParsing.BadRequest => bad.status should ===(StatusCodes.RequestHeaderFieldsTooLarge)
+          // don't print the request, it contains the oversized value
+          case _: RequestParsing.OkRequest    => fail(s"Request was accepted, expected it to be rejected with ${StatusCodes.RequestHeaderFieldsTooLarge}")
+        }
+
+      ":method" in expectStatus(replacing(":method", tooLong("A")))
+      ":scheme" in expectStatus(replacing(":scheme", tooLong("a")))
+      ":path" in expectStatus(replacing(":path", "/" + "a" * maxLength))
+      ":authority" in expectStatus(replacing(":authority", tooLong("a")))
+      ":status" in expectStatus(pseudoHeaders :+ (":status" -> tooLong("2")))
+      "content-type" in expectStatus(pseudoHeaders :+ ("content-type" -> ("text/plain; x=" + tooLong("a"))))
+      "content-length" in expectStatus(pseudoHeaders :+ ("content-length" -> tooLong("1")))
+      "cookie" in expectStatus(pseudoHeaders :+ ("cookie" -> ("a=" + tooLong("b"))))
+      "cookie that is only too long once the fields are joined" in {
+        val cookie = "cookie" -> ("a=" + "b" * (maxLength / 2))
+        expectStatus(pseudoHeaders :+ cookie :+ cookie)
       }
     }
 
@@ -844,9 +874,13 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
     }
 
     "count the query towards max-uri-length of the :path" in {
+      val maxUriLength = 2048
+      val settings = ServerSettings(system).mapParserSettings(_.withMaxUriLength(maxUriLength))
       val ok = "/?" + "a".repeat(maxUriLength - 2)
-      parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> ok)).uri.rawQueryString should ===(Some("a".repeat(maxUriLength - 2)))
-      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> (ok + "a")))
+      parseExpectOk(
+        Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> ok),
+        settings = settings).uri.rawQueryString should ===(Some("a".repeat(maxUriLength - 2)))
+      val info = parseExpectError(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "localhost:8000", ":path" -> (ok + "a")), settings = settings)
       info.summary should ===(s"URI length exceeds the configured limit of $maxUriLength characters")
     }
 

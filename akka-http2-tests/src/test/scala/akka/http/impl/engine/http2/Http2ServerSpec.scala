@@ -23,7 +23,7 @@ import akka.http.scaladsl.model._
 import akka.http.scaladsl.model.headers.CacheDirectives
 import akka.http.scaladsl.model.headers.RawHeader
 import akka.http.scaladsl.settings.ServerSettings
-import akka.stream.{ Attributes, DelayOverflowStrategy, OverflowStrategy }
+import akka.stream.{ Attributes, OverflowStrategy }
 import akka.stream.Attributes.LogLevels
 import akka.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, SourceQueueWithComplete }
 import akka.stream.testkit.TestPublisher.{ ManualProbe, Probe }
@@ -31,21 +31,19 @@ import akka.stream.testkit.scaladsl.StreamTestKit
 import akka.stream.testkit.TestPublisher
 import akka.stream.testkit.TestSubscriber
 import akka.testkit._
-import akka.util.{ ByteString, ByteStringBuilder }
+import akka.util.ByteString
 
 import scala.annotation.nowarn
 import javax.net.ssl.SSLContext
 import org.scalatest.concurrent.Eventually
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 
-import java.nio.ByteOrder
 import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
-import scala.util.Success
 
 /**
  * This tests the http2 server protocol logic.
@@ -3721,6 +3719,10 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
 
       "respond with 414 to a :path longer than max-uri-length and keep the connection" in new TestSetup with RequestResponseProbes {
+        // Need to ensure max uri length is lower than max-header-value-length, otherwise the wrong error is returned
+        override def settings: ServerSettings =
+          super.settings.mapParserSettings(_.withMaxUriLength(2048))
+
         val path = "/" + "a".repeat(maxUriLength)
         network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders(path)))
 
@@ -3734,6 +3736,9 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
 
       "respond with 414 to a rejected :path again when it is referenced from the HPACK dynamic table" in new TestSetup with RequestResponseProbes {
+        // Need to lower the max URI length otherwise the header won't be added te the HPACK dynamic table.
+        override def settings: ServerSettings =
+          super.settings.mapParserSettings(_.withMaxUriLength(2048))
         val path = "/" + "a".repeat(maxUriLength + 1000)
         def expect414(streamId: Int): Unit = {
           val pairs = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap
@@ -3756,6 +3761,8 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       }
 
       "respond with 414 to a :path longer than max-uri-length split over HEADERS and CONTINUATION frames" in new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapParserSettings(_.withMaxUriLength(2048))
         val path = "/" + "a".repeat(maxUriLength + 1000)
         val block = network.encodeHeaderPairs(requestPseudoHeaders(path))
         block.length should be < settings.http2Settings.maxHeaderBlockSize
@@ -3776,6 +3783,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       "reset a rejected request stream with NO_ERROR after the response and return credit for its request data" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
           super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+            .mapParserSettings(_.withMaxUriLength(2048))
         val path = "/" + "a".repeat(maxUriLength)
 
         network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders(path)))
@@ -3791,6 +3799,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
       "free the stream slot of rejected requests that did not finish sending their body" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
           super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(2))
+            .mapParserSettings(_.withMaxUriLength(2048))
         val path = "/" + "a".repeat(maxUriLength)
         user.requestIn.request(10)
 
