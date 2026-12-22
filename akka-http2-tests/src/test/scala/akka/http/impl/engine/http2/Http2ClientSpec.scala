@@ -196,10 +196,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         ("CRLF in name", Seq(":status" -> "200", "x\r\ny" -> "x"), "Illegal character '\\r' in header name 'x\\r\\ny'"),
         ("control character in cookie", Seq(":status" -> "200", "cookie" -> "a=b\u0001"), "Illegal character"),
         ("request pseudo-header", Seq(":status" -> "200", ":path" -> "/"), "':path'"),
-        ("missing :status", Seq("x-foo" -> "x"), "Mandatory pseudo-header ':status'"),
-        ("100 that ends the stream", Seq(":status" -> "100"), "1xx"),
-        ("101 that ends the stream", Seq(":status" -> "101"), "1xx"),
-        ("103 that ends the stream", Seq(":status" -> "103"), "1xx")
+        ("missing :status", Seq("x-foo" -> "x"), "Mandatory pseudo-header ':status'")
       ).foreach {
           case (name, headerPairs, expectedMessage) =>
             s"fail the connection with PROTOCOL_ERROR for malformed response ($name)" inAssertAllStagesStopped new TestSetup with NetProbes {
@@ -514,6 +511,29 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
             secondStreamShouldWork()
           }
         }
+      }
+      Seq(
+        "1ab" -> Seq(":status" -> "1ab"),
+        "10" -> Seq(":status" -> "10"),
+        "1000" -> Seq(":status" -> "1000"),
+        "103 and 200" -> Seq(":status" -> "103", ":status" -> "200"),
+        "103 twice" -> Seq(":status" -> "103", ":status" -> "103")
+      ).foreach {
+          case (name, headerPairs) =>
+            s"not skip a response with a malformed :status ($name)" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+              user.responseIn.request(1)
+              network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+              val error = user.responseIn.expectError()
+              error shouldBe a[Http2Compliance.Http2ProtocolException]
+              error.getMessage should startWith("Malformed response: ")
+              error.getMessage should include(":status")
+            }
+        }
+      "keep other requests working when a 1xx response ends the stream" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
+        sendStatus(1, 103, endStream = true)
+        user.expectResponse()
+        streamShouldBeReleased()
+        secondStreamShouldWork()
       }
       "skip several interim responses in a row and deliver the entity of the response that follows" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {
         Seq(100, 103, 103, 102).foreach(sendStatus(1, _, endStream = false))

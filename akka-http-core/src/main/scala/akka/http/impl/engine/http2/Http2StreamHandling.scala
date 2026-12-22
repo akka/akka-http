@@ -159,11 +159,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _                           => false
     }
 
+  // a repeated :status is not skipped, so that response parsing rejects it
   private def isInterimResponse(headers: ParsedHeadersFrame): Boolean =
     headers.keyValuePairs.exists {
-      case (":status", status: String) => status.startsWith("1")
+      case (":status", status: String) => status.startsWith("1") // header decompression validated the value
       case _                           => false
-    }
+    } && headers.keyValuePairs.count(_._1 == ":status") == 1
 
   private def contentLengthException(streamId: Int, message: String): Throwable =
     new Http2Compliance.Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, message) with NoStackTrace

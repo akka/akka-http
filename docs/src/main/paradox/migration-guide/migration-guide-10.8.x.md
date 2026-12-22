@@ -331,7 +331,7 @@ If the first `RST_STREAM` has another error code, or arrives before the response
 
 ## HTTP/2 client responses with status 1xx, 204 and 304
 
-The HTTP/2 client now skips interim 1xx responses, such as 103 Early Hints, and returns the final response that follows. A 1xx response that ends the stream is malformed (RFC 9113 section 8.1). The client then fails all requests on the connection, as for other malformed response headers. Before, it returned such a 1xx response to the caller.
+The HTTP/2 client now skips interim 1xx responses, such as 103 Early Hints, and returns the final response that follows.
 
 A 204 or 304 response has no content, but the server may end the stream in a later frame. The caller receives the response with an empty entity at once. The stream counts as open until the server ends it. If the server sends content in a DATA frame, the client resets that stream with `RST_STREAM` (`PROTOCOL_ERROR`). The connection and the other streams keep working.
 
