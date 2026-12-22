@@ -639,6 +639,93 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           400: StatusCode, ErrorInfo("Illegal response status code"))))
       }
 
+      "illegal characters in a header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foo bar", "a\u0000b" -> "a b", "foo\tba\rr" -> "foo ba r", "a\rb\u00E9" -> "a b\u00E9", "foo\u0001bar" -> "foo bar", "foo\u007Fbar" -> "foo bar", "foo\u0080bar" -> "foo bar"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split value $v: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}X-A: $v${newLine}X-A: $v${newLine}X-B: b${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+                case ResponseStart(_, _, _, hs, _, _) if hs.map(h => h.name -> h.value) == List("X-A" -> expected, "X-A" -> expected, "X-B" -> "b") =>
+              }
+            }
+          }
+      }
+
+      "an illegal character inside a Transfer-Encoding value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); c <- Seq("\r", "\u0000", "\u0001", "\u007F"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split char ${c.head.toInt}: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}Transfer-Encoding: chun${c}ked${newLine}${newLine}0${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(_, ErrorInfo("Illegal Transfer-Encoding header", _)) =>
+              }
+            }
+          }
+      }
+
+      "a NUL byte in a header value in the warn and ignore modes, followed by a second message" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); name <- Seq("X-A", "Content-Type"))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            val msg = s"HTTP/1.1 200 OK${newLine}$name: a\u0000b${newLine}Server: x${newLine}Content-Length: 0${newLine}${newLine}"
+            val next = s"HTTP/1.1 200 OK${newLine}$name: ab${newLine}Server: y${newLine}Content-Length: 0${newLine}${newLine}"
+            withClue(s"mode $m header $name: ") {
+              val headerParser = HttpHeaderParser(parserSettings, system.log)
+              val out = List(msg, next, msg, next).map { m =>
+                val parser = new HttpResponseParser(parserSettings, headerParser)
+                parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+                parser.parseSessionBytes(SessionBytes(TLSPlacebo.dummySession, ByteString(m.getBytes("ISO-8859-1"))))
+              }
+              out.collect { case r: ResponseStart => r.headers.find(_.name == "Server").get.value } shouldEqual Seq("x", "y", "x", "y")
+            }
+          }
+      }
+
+      "a NUL byte in a header name in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("\u0000:", "\u0000: v", "X-\u0000A: v"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\u0000", "<NUL>")} split=$split: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}$h${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(_, ErrorInfo(summary, _)) if summary.contains("Illegal character") =>
+              }
+            }
+          }
+      }
+
+      "a bare CR in a header value in the error mode" in new Test {
+        for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
+          withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {
+            firstOutput(s"HTTP/1.1 200 OK${newLine}$name: $v${newLine}Server: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(_, _) =>
+            }
+          }
+      }
+
+      "a bare CR in the reason phrase" in new Test {
+        for (reason <- Seq("Foo\rBar", "\rFoo", "Foo\r") if newLine == "\r\n" || !reason.endsWith("\r"); split <- Seq(false, true))
+          withClue(s"reason ${reason.map(_.toInt)} split=$split: ") {
+            firstOutput(s"HTTP/1.1 299 $reason${newLine}Content-Length: 0${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(_, ErrorInfo(summary, _)) if summary.contains("reason phrase") =>
+            }
+          }
+      }
+
+      "a reason phrase ended by CRLF or LF" in new Test {
+        for (nl <- Seq("\r\n", "\n"); split <- Seq(false, true))
+          firstOutput(s"HTTP/1.1 299 Foo Bar${nl}Content-Length: 0${nl}${nl}", split) should matchPattern {
+            case ResponseStart(status, _, _, _, _, _) if status.reason == "Foo Bar" =>
+          }
+      }
+
       "a DEL character in a header value" in new Test {
         Seq("HTTP/1.1 200 OK\r\nX-Fancy: foo\u007Fbar\r\nContent-Length: 0\r\n\r\n") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode, ErrorInfo("Illegal character '\\u007f' in header value"))))

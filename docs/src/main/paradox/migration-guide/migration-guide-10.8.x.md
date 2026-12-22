@@ -25,7 +25,7 @@ akka.http.server.parsing.max-uri-length = 8k
 
 Starting with Akka HTTP 10.8.1, the HTTP/1 parser for requests and responses rejects the DEL character (0x7F) in header values, as it already did for NUL and the other control characters below 0x20 except horizontal tab.
 Such a message fails to parse like any other header value with an illegal character, which results in a `400 Bad Request` on the server side.
-With `akka.http.parsing.illegal-response-header-value-processing-mode` set to `ignore` or `warn`, a header value with DEL is accepted instead of rejected. The DEL character may remain in the value.
+With `akka.http.parsing.illegal-response-header-value-processing-mode` set to `ignore` or `warn`, a header value with DEL is accepted instead of rejected. The DEL character is replaced with a space.
 
 The HTTP/1 renderers now fail with an `IllegalArgumentException` instead of writing a CR or LF byte taken from a chunk trailer header, a chunk extension, a status code reason phrase, a `Content-Type` value or a `Raw-Request-URI` header.
 On the server, a response whose status reason phrase or `Content-Type` value fails this way is replaced by a `500 Internal Server Error` response and the failure is logged. The connection stays usable.
@@ -139,7 +139,7 @@ Java
     });
     ```
 
-The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR and LF in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
+The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR, LF and NUL in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
 
 The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
 
@@ -211,10 +211,16 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
 * Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
 * A `Content-Length` header value longer than `akka.http.parsing.max-header-value-length`, which includes leading zeros. The message fails with `431 Request Header Fields Too Large`, the same as other over-long header values.
-* A CR or LF in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps these characters in the name.
+* A CR, LF or NUL in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps a CR or LF in the name. A NUL caused an internal exception in these modes before.
 * A chunk size line longer than `akka.http.parsing.max-chunk-ext-length` (256 characters by default, but at least 16), including leading zeros and whitespace after the size. The limit applies to the size and whitespace before any extension. The extension has its own limit of the same length.
+* A bare CR or a tab instead of the space between the request target and the HTTP version in a request line.
+* A bare LF instead of the space between the request target and the HTTP version. The server answers with `505 HTTP Version Not Supported`, as for a request line without a version. A bare LF is still accepted as line end in the start line.
+* A bare CR in the reason phrase of a response status line.
 
-The server answers a rejected request with `400 Bad Request`, or `431 Request Header Fields Too Large` for a `Content-Length` value that is too long. When the problem is in a chunk, it fails the request entity stream. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
+In the `warn` and `ignore` modes of `akka.http.parsing.illegal-response-header-value-processing-mode`, each illegal character in a header value is now replaced with a space. Before, the parser kept an illegal character in the value, or removed it when the value also contained a tab, a folded line or a multi-byte UTF-8 character.
+A single byte from 0x80 to 0xBF or from 0xF8 to 0xFF that is not part of a UTF-8 sequence counts as an illegal character too. A value in Latin-1 can therefore lose characters: `©` (0xA9) and `°` (0xB0) become a space, while `é` (0xE9) is still kept.
+
+Unless noted above, the server answers a rejected request with `400 Bad Request`, or `431 Request Header Fields Too Large` for a `Content-Length` value that is too long. When the problem is in a chunk, it fails the request entity stream. The client fails a rejected response in the same way: the response future fails, or the response entity stream fails when the problem is in a chunk.
 
 There is no setting to turn the stricter parsing off. If you control the sending side, make it produce well-formed messages. If a client talks to a third-party server that sends such responses and you cannot change that server, put a proxy in between that normalizes the responses.
 

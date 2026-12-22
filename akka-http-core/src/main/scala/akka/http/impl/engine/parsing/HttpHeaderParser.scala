@@ -111,7 +111,7 @@ private[engine] final class HttpHeaderParser private (
   def parseHeaderLine(input: ByteString, lineStart: Int = 0)(cursor: Int = lineStart, nodeIx: Int = 0): Int = {
     def startValueBranch(rootValueIx: Int, valueParser: HeaderValueParser) = {
       val (header, endIx) = valueParser(this, input, cursor, onIllegalHeader)
-      if (valueParser.cachingEnabled)
+      if (valueParser.cachingEnabled && !containsNul(input, cursor, endIx))
         try {
           val valueIx = newValueIndex // compute early in order to trigger OutOfTrieSpaceExceptions before any change
           unshareIfRequired()
@@ -178,7 +178,8 @@ private[engine] final class HttpHeaderParser private (
       (byteChar(input, ix), settings.illegalResponseHeaderNameProcessingMode) match {
         case (':', _) => ix
         case (c, _) if tchar(c) => scanHeaderNameAndReturnIndexOfColon(input, start, limit)(ix + 1)
-        case (c @ ('\r' | '\n'), _) => fail(s"Illegal character '${escape(c)}' in header name")
+        // CR and LF end a line, NUL would collide with the trie's end marker
+        case (c @ ('\r' | '\n' | '\u0000'), _) => fail(s"Illegal character '${escape(c)}' in header name")
         case (c, IllegalResponseHeaderNameProcessingMode.Error) => fail(s"Illegal character '${escape(c)}' in header name")
         case (c, IllegalResponseHeaderNameProcessingMode.Warn) =>
           log.warning(s"Header key contains illegal character '${escape(c)}'")
@@ -188,11 +189,18 @@ private[engine] final class HttpHeaderParser private (
       }
     else fail(s"HTTP header name exceeds the configured limit of ${limit - start - 1} characters", StatusCodes.RequestHeaderFieldsTooLarge)
 
+  // a NUL byte in a cache key would collide with the trie's end marker
+  private def containsNul(input: ByteString, from: Int, until: Int): Boolean = {
+    var i = from
+    while (i < until && input(i) != 0) i += 1
+    i < until
+  }
+
   @tailrec
   private def parseHeaderValue(input: ByteString, valueStart: Int, branch: ValueBranch)(cursor: Int = valueStart, nodeIx: Int = branch.branchRootNodeIx): Int = {
     def parseAndInsertHeader() = {
       val (header, endIx) = branch.parser(this, input, valueStart, onIllegalHeader)
-      if (branch.spaceLeft)
+      if (branch.spaceLeft && !containsNul(input, valueStart, endIx))
         try {
           insert(input, header)(cursor, endIx, nodeIx, colonIx = 0)
           values(branch.valueIx) = branch.withValueCountIncreased
@@ -625,16 +633,15 @@ private[http] object HttpHeaderParser {
                 case cc => appended2(cc)
               }
             } else {
+              // removing an illegal character would join the text around it, so it becomes a space (RFC 9110, section 5.5)
               mode match {
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Error =>
                   fail(s"Illegal character '${escape(c)}' in header value")
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Warn =>
-                  // ignore the illegal character and log a warning message
                   log.warning(s"Illegal character '${escape(c)}' in header value")
-                  sb
+                  appended(' ')
                 case ParserSettings.IllegalResponseHeaderValueProcessingMode.Ignore =>
-                  // just ignore the illegal character
-                  sb
+                  appended(' ')
               }
 
             }

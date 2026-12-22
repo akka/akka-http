@@ -217,6 +217,96 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       parser.formatSizes shouldEqual sizes
     }
 
+    "reject a bare CR in a header value in the error mode, for raw and modeled headers, cold and warm" in {
+      for {
+        name <- Seq("X-A", "Fancy", "Content-Length", "Content-Type", "Host", "Connection", "Transfer-Encoding", "Server", "Accept")
+        value <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y", "text/plain\rX: y", "a\rb", "a \rb")
+        warm <- Seq(false, true)
+      } new TestSetup() {
+        withClue(s"header $name value ${value.replace("\r", "<CR>")} warm=$warm: ") {
+          if (warm) {
+            val ok = if (name == "Content-Length") "5" else "text/plain"
+            parseLine(s"$name: $ok${newLine}x")
+            parseLine(s"$name: $ok${newLine}x")
+          }
+          val result = scala.util.Try(parseLine(s"$name: $value${newLine}x"))
+          result.isFailure shouldEqual true
+          result.failed.get shouldBe a[ParsingException]
+        }
+      }
+    }
+
+    "replace illegal characters in a header value with a space in the warn and ignore modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
+        (value, expected) <- Seq(
+          "foo\rbar" -> "foo bar",
+          "1\r0" -> "1 0",
+          "a\u0000b" -> "a b",
+          "foo\u0001bar" -> "foo bar",
+          "foo\u007Fbar" -> "foo bar",
+          "a\u0001\rb" -> "a  b",
+          "\rfoo" -> "foo",
+          "foo\r" -> "foo",
+          "\u0000foo" -> "foo",
+          "foo\u0000" -> "foo",
+          "\r\u0000 foo \u0000\r" -> "foo",
+          "\r\u0000" -> "",
+          "\u0001" -> "",
+          "\u0001\u007F\r\u0000" -> "",
+          "\u0001foo\u007F" -> "foo",
+          "a\tb\u0001c" -> "a b c",
+          "a\r\n b\u007Fc" -> "a b c",
+          "a\u00E9\u0001\u20AC" -> "a\u00E9 \u20AC",
+          "a\rb\rc" -> "a b c",
+          "a\r\rb" -> "a  b",
+          "foo\tba\rr" -> "foo ba r",
+          "fo\rob\tar" -> "fo ob ar",
+          "a\u0000b\tc" -> "a b c",
+          "a\tb\u0000c" -> "a b c",
+          "a\r\u00E9b" -> "a \u00E9b",
+          "a\u00E9b\rc" -> "a\u00E9b c",
+          "a\rb\r\n c" -> "a b c",
+          "a\r\n b\u0000c" -> "a b c",
+          "a\r b\n c" -> "a  b c")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderValueProcessingMode = mode)) {
+        withClue(s"mode $mode value ${value.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
+          val line = s"X-Fancy: $value${newLine}X-Next: n${newLine}x"
+          val (ix, header) = parseLine(line)
+          header shouldEqual RawHeader("X-Fancy", expected)
+          ix shouldEqual ByteString(s"X-Fancy: $value${newLine}").length
+
+          val (ix2, header2) = parseLine(line)
+          header2 shouldEqual header
+          ix2 shouldEqual ix
+          // values with a NUL are not cached
+          (header2 eq header) shouldEqual !value.contains('\u0000')
+        }
+      }
+    }
+
+    "keep parsing after a NUL byte in a header value in the warn and ignore modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderValueProcessingMode.Warn, IllegalResponseHeaderValueProcessingMode.Ignore)
+        name <- Seq("X-Fancy", "Content-Type")
+        warm <- Seq(false, true)
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderValueProcessingMode = mode)) {
+        withClue(s"mode $mode header $name warm=$warm: ") {
+          if (warm) parseLine(s"$name: ab${newLine}x")
+          for (value <- Seq("a\u0000b", "a\u0000", "\u0000a")) {
+            val (_, first) = parseLine(s"$name: $value${newLine}x")
+            first.lowercaseName shouldEqual name.toLowerCase
+            first.value shouldEqual value.replace('\u0000', ' ').trim
+            for (_ <- 1 to 3) {
+              parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
+              for (v <- Seq("ab", "aa", "ac", "a", "b", "a b", "\u0001a"))
+                parseLine(s"$name: $v${newLine}x")._2.value shouldEqual v.trim
+            }
+          }
+        }
+      }
+    }
+
     "keep a UTF-8 lead byte without enough continuation bytes as one character and end the line at the terminator" in new TestSetup() {
       def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
       for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b")) {
@@ -246,6 +336,19 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
 
     "still parse valid 2, 3 and 4 byte UTF-8 sequences" in new TestSetup() {
       parseLine(s"X-A: \u00E9 \u20AC \uD83D\uDE00! \u00BF \u07FF \u00FF \u0080 \u00A0${newLine}x")._2 shouldEqual RawHeader("X-A", "\u00E9 \u20AC \uD83D\uDE00! \u00BF \u07FF \u00FF \u0080 \u00A0")
+    }
+
+    "reject a NUL byte in a header name in all modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderNameProcessingMode.Error, IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore)
+        line <- Seq("\u0000:", "\u0000: v", "a\u0000b: v", "X-A\u0000: v", "X-Fancy\u0000:", "Content-Type\u0000: text/plain")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderNameProcessingMode = mode)) {
+        withClue(s"mode $mode line ${line.replace("\u0000", "<NUL>")}: ") {
+          the[ParsingException] thrownBy parseLine(s"$line${newLine}x") should have message "Illegal character '\\u0000' in header name"
+          // the parser still works afterwards
+          parseLine(s"X-Other: o${newLine}x")._2 shouldEqual RawHeader("X-Other", "o")
+        }
+      }
     }
 
     "ignore illegal headers when configured to ignore them" in new TestSetup(

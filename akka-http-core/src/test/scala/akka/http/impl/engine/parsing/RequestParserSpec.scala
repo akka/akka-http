@@ -1052,6 +1052,116 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
       }
 
+      "with illegal characters in a header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); (v, expected) <- Seq("foo\rbar" -> "foo bar", "a\u0000b" -> "a b", "foo\tba\rr" -> "foo ba r", "a\rb\u00E9" -> "a b\u00E9", "foo\u0001bar" -> "foo bar", "foo\u007Fbar" -> "foo bar", "foo\u0080bar" -> "foo bar"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split value $v: ") {
+              firstOutput(s"GET / HTTP/1.1${newLine}X-A: $v${newLine}X-A: $v${newLine}X-B: b${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+                case RequestStart(_, _, _, _, hs, _, _, _) if hs.map(h => h.name -> h.value) == List("X-A" -> expected, "X-A" -> expected, "X-B" -> "b", "Host" -> "x") =>
+              }
+            }
+          }
+      }
+
+      "with an illegal character inside a framing header value in the warn and ignore modes" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); c <- Seq("\r", "\u0000", "\u0001", "\u007F"); (h, summary) <- Seq(s"Transfer-Encoding: chun${c}ked" -> "Illegal Transfer-Encoding header", s"Content-Length: 1${c}0" -> "Illegal `Content-Length` header value"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            withClue(s"mode $m split=$split char ${c.head.toInt} $summary: ") {
+              firstOutput(s"POST / HTTP/1.1${newLine}Host: x${newLine}$h${newLine}${newLine}0${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(BadRequest, ErrorInfo(`summary`, _)) =>
+              }
+            }
+          }
+      }
+
+      "with a LF instead of the space before the HTTP version" in new Test {
+        for (target <- Seq("/a", "/"); split <- Seq(false, true))
+          withClue(s"target $target split=$split: ") {
+            firstOutput(s"GET $target\nHTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(HttpVersionNotSupported, _) =>
+            }
+          }
+      }
+
+      "with a bare CR or a tab instead of the space before the HTTP version" in new Test {
+        for (sep <- Seq("\r", "\t"); target <- Seq("/a", "/"); split <- Seq(false, true))
+          withClue(s"sep ${sep.head.toInt} target $target split=$split: ") {
+            firstOutput(s"GET $target${sep}HTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
+      "with a NUL byte in a header name in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("\u0000:", "\u0000: v", "X-\u0000A: v"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\u0000", "<NUL>")} split=$split: ") {
+              firstOutput(s"GET / HTTP/1.1${newLine}$h${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+                case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.contains("Illegal character") =>
+              }
+            }
+          }
+      }
+
+      "with a bare CR in a header value in the error mode" in new Test {
+        for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
+          withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {
+            firstOutput(s"GET / HTTP/1.1${newLine}$name: $v${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
+      "with a request line without a version" in new Test {
+        for (split <- Seq(false, true))
+          withClue(s"split=$split: ") {
+            firstOutput(s"GET /${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(HttpVersionNotSupported, _) =>
+            }
+          }
+      }
+
+      "with a NUL byte in a header value in the warn mode, followed by a second message" in {
+        import ParserSettings.IllegalResponseHeaderValueProcessingMode.{ Ignore, Warn }
+        for (m <- Seq(Warn, Ignore); name <- Seq("X-A", "Content-Type"))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderValueProcessingMode(m)
+            val msg = s"GET / HTTP/1.1${newLine}$name: a\u0000b${newLine}Host: x${newLine}${newLine}"
+            val next = s"GET / HTTP/1.1${newLine}$name: ab${newLine}Host: y${newLine}${newLine}"
+            withClue(s"mode $m header $name: ") {
+              val out = Source(List(msg, next, msg, next).map(m => SessionBytes(TLSPlacebo.dummySession, ByteString(m.getBytes("ISO-8859-1")))))
+                .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+              out.collect { case r: RequestStart => r.headers.last.value } shouldEqual Seq("x", "y", "x", "y")
+            }
+          }
+      }
+
+      "with a bare CR or a tab in the request target" in new Test {
+        for (bad <- Seq("/a\rb", "/a\tb"); split <- Seq(false, true))
+          withClue(s"target ${bad.map(c => c.toInt)} split=$split: ") {
+            firstOutput(s"GET $bad HTTP/1.1${newLine}Host: x${newLine}${newLine}", split) should matchPattern {
+              case MessageStartError(BadRequest, _) =>
+            }
+          }
+      }
+
+      "with a request line ending in CRLF or LF after the HTTP version" in new Test {
+        for (nl <- Seq("\r\n", "\n"); split <- Seq(false, true))
+          firstOutput(s"GET /a HTTP/1.1${nl}Host: x${nl}${nl}", split) should matchPattern {
+            case RequestStart(_, _, _, _, _, _, _, _) =>
+          }
+      }
+
       "with a DEL or NUL character in a header value" in new Test {
         "GET / HTTP/1.1\r\nX-Fancy: foo\u007Fbar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
         "GET / HTTP/1.1\r\nX-Fancy: foo\u0000bar\r\n\r\n" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u0000' in header value"))
