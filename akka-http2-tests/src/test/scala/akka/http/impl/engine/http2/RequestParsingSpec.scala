@@ -53,7 +53,8 @@ class RequestParsingSpec extends AkkaSpecWithMaterializer with Inside with Inspe
               initialHeaders = headers,
               trailingHeaders = OptionVal.None,
               data = Right(data),
-              correlationAttributes = Map.empty
+              correlationAttributes = Map.empty,
+              renderingFailure = OptionVal.None
             )
           case _ => throw new IllegalStateException("Unexpected frame") // compiler completeness check pleaser
         }

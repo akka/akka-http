@@ -39,7 +39,9 @@ private[http2] case class Http2SubStream(
   // or streaming as the LastChunk of a chunked data stream
   trailingHeaders:       OptionVal[ParsedHeadersFrame],
   data:                  Either[ByteString, Source[Any /* ByteString | HttpEntity.ChunkStreamPart */ , Any]],
-  correlationAttributes: Map[AttributeKey[_], _]
+  correlationAttributes: Map[AttributeKey[_], _],
+  // set if the message cannot be rendered: nothing is sent for it and `data` is cancelled
+  renderingFailure: OptionVal[Throwable]
 ) {
   def streamId: Int = initialHeaders.streamId
   def hasEntity: Boolean = !initialHeaders.endStream
@@ -95,8 +97,13 @@ private[http2] object Http2SubStream {
         case HttpEntity.Strict(_, data)    => Left(data)
         case x                             => Right(x.dataBytes)
       }
-    Http2SubStream(headers, trailingHeaders, data, correlationAttributes)
+    Http2SubStream(headers, trailingHeaders, data, correlationAttributes, OptionVal.None)
   }
+
+  /** A message that cannot be rendered: its entity is cancelled and only its stream fails. */
+  def renderingFailed(entity: HttpEntity, streamId: Int, correlationAttributes: Map[AttributeKey[_], _], failure: Throwable): Http2SubStream =
+    apply(entity, ParsedHeadersFrame(streamId, endStream = true, Nil, None, None), OptionVal.None, correlationAttributes)
+      .copy(renderingFailure = OptionVal.Some(failure))
 }
 
 /** INTERNAL API */

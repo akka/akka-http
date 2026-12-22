@@ -98,6 +98,7 @@ Scala
     akka.http.scaladsl.model.http2.PeerClosedStreamException
     akka.http.scaladsl.model.http2.Http2Exception
     akka.http.scaladsl.model.AttributeKeys#peerClosedStream
+    akka.http.scaladsl.model.AttributeKeys#requestRenderingFailure
     akka.http.scaladsl.model.SimpleRequestResponseAttribute
     akka.http.scaladsl.model.RequestResponseAssociation
     ```
@@ -118,6 +119,7 @@ Java
     akka.http.javadsl.settings.PoolImplementation
     akka.http.javadsl.settings.PreviewServerSettings
     akka.http.javadsl.model.AttributeKeys#peerClosedStream
+    akka.http.javadsl.model.AttributeKeys#requestRenderingFailure
     ```
 
 #### akka-http-jwt

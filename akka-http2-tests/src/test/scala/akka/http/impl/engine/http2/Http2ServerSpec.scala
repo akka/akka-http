@@ -189,6 +189,35 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
       }
+      "reset only the stream of a response whose content-type cannot be rendered" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        def withParam(value: String) =
+          ContentType(MediaType.customWithOpenCharset("text", "x", params = Map("a" -> value)), HttpCharsets.`UTF-8`)
+        val invalid = Seq(
+          withParam("x\r\ny: z"),
+          withParam("x\u010D\u010Ay: z"),
+          ContentType(MediaType.customWithOpenCharset("text", "x\r\ny"), HttpCharsets.`UTF-8`))
+
+        invalid.zipWithIndex.foreach {
+          case (contentType, idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendRequest(badStream, Get("/"))
+            user.expectRequest()
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            EventFilter.warning(pattern = s"HTTP/2 Response for \\[stream $badStream\\] .*content-type.*", occurrences = 1).intercept {
+              user.emitResponse(badStream, HttpResponse(entity = HttpEntity(contentType, Source.fromPublisher(entityDataOut))))
+              // no HEADERS or DATA frame comes before the RST_STREAM
+              network.expectRST_STREAM(badStream, ErrorCode.INTERNAL_ERROR)
+            }
+            entityDataOut.expectCancellation()
+
+            network.sendRequest(goodStream, Get("/"))
+            user.expectRequest()
+            user.emitResponse(goodStream, HttpResponse(entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "ok")))
+            network.expectDecodedResponseHEADERSPairs(goodStream, endStream = false).toMap should contain("content-type" -> "text/plain; charset=UTF-8")
+            network.expectDATA(goodStream, endStream = true, ByteString("ok"))
+        }
+      }
       "Three consecutive GET requests" inAssertAllStagesStopped new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
         import headers.`Cache-Control`
@@ -1196,6 +1225,35 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           failure.getCause should ===(cause)
           network.pollForWindowUpdates(300.millis)
           network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+        }
+        "fail the request entity and return credit when the response cannot be rendered while the request is incomplete" inAssertAllStagesStopped new WaitingForRequestData {
+          // a small chunk size keeps most of the data buffered and unread after the entity was materialized
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withRequestEntityChunkSize(10000))
+
+          network.sendDATAInFrames(TheStreamId, 60000)
+          entityDataIn // materialize the request entity without demand, so the data stays buffered
+          val contentType = ContentType(MediaType.customWithOpenCharset("text", "x\r\ny"), HttpCharsets.`UTF-8`)
+          EventFilter.warning(pattern = s"HTTP/2 Response for \\[stream $TheStreamId\\] .*content-type.*", occurrences = 1).intercept {
+            user.emitResponse(TheStreamId, HttpResponse(entity = HttpEntity(contentType, ByteString("abc"))))
+            network.collectFramesUntilRstStream().filterNot(_.isInstanceOf[WindowUpdateFrame]) shouldEqual Seq(RstStreamFrame(TheStreamId, ErrorCode.INTERNAL_ERROR))
+          }
+          val failure = entityDataIn.expectError()
+          failure shouldBe a[Http2StreamHandling.OutgoingFailedException]
+          failure.getCause should ===(HttpMessageRendering.InvalidContentTypeException)
+          // the credit does not depend on further DATA from the peer
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+
+          // DATA that was in flight when the stream was reset is credited as well
+          network.sendDataInFlight(TheStreamId, 100000)
+          network.pollForWindowUpdates(300.millis)
+          network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+
+          network.sendRequestHEADERS(3, request, endStream = true)
+          user.expectRequest()
+          user.emitResponse(3, HttpResponse())
+          network.expectDecodedHEADERS(3).status should ===(StatusCodes.OK)
         }
         "keep an unread complete request entity readable when the response fails" inAssertAllStagesStopped new WaitingForRequestData {
           // requestEntityChunkSize = 10000: a small chunk size keeps most of the data buffered after the first chunk was prefetched

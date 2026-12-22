@@ -1185,6 +1185,45 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         pairs should contain("content-length" -> "5")
         pairs should contain("content-type" -> "application/octet-stream")
       }
+      "fail only the request whose content-type cannot be rendered, without sending frames for it" inAssertAllStagesStopped new TestSetup with NetProbes {
+        def withParam(value: String) =
+          ContentType(MediaType.customWithOpenCharset("text", "x", params = Map("a" -> value)), HttpCharsets.`UTF-8`)
+        val invalid = Seq(
+          withParam("x\r\ny: z"),
+          withParam("x\u010D\u010Ay: z"),
+          ContentType(MediaType.customWithOpenCharset("text", "x\r\ny"), HttpCharsets.`UTF-8`))
+
+        case class RequestId(id: Int) extends RequestResponseAssociation
+        val requestIdAttr = AttributeKey[RequestId]("requestId")
+
+        invalid.zipWithIndex.foreach {
+          case (contentType, idx) =>
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            EventFilter.warning(pattern = "HTTP/2 Request for \\[stream \\d+\\] .*content-type.*", occurrences = 1).intercept {
+              user.emitRequest(Post("/", HttpEntity(contentType, Source.fromPublisher(entityDataOut))).addAttribute(requestIdAttr, RequestId(idx)))
+              val response = user.expectResponse()
+              response.status shouldBe StatusCodes.InternalServerError
+              response.attribute(requestIdAttr) shouldBe Some(RequestId(idx))
+              val cause = response.attribute(AttributeKeys.requestRenderingFailure).get
+              cause.getMessage should include("content-type of the entity cannot be rendered")
+              val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+              entityDataIn.ensureSubscription()
+              entityDataIn.expectError() should ===(cause)
+            }
+            entityDataOut.expectCancellation()
+            network.expectNoBytes(100.millis)
+
+            user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, ByteString("abcde"))))
+            val headersFrame = network.expect[HeadersFrame]()
+            network.decodeHeaders(headersFrame.headerBlockFragment) should contain("content-type" -> "application/octet-stream")
+            network.expectDATA(headersFrame.streamId, endStream = true, ByteString("abcde"))
+            // a 500 from the server does not have the attribute
+            network.sendHEADERS(headersFrame.streamId, endStream = true, Seq(RawHeader(":status", "500")))
+            val serverResponse = user.expectResponse()
+            serverResponse.status shouldBe StatusCodes.InternalServerError
+            serverResponse.attribute(AttributeKeys.requestRenderingFailure) shouldBe None
+        }
+      }
       "send entity data as data frames" inAssertAllStagesStopped new WaitingForRequestData {
         val data1 = ByteString("abcd")
         entityDataOut.sendNext(data1)

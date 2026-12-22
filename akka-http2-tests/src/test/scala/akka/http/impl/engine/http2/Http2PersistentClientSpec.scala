@@ -10,7 +10,7 @@ import akka.http.impl.engine.http2.FrameEvent._
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.ws.ByteStringSinkProbe
 import akka.http.impl.util.{ AkkaSpecWithMaterializer, ExampleHttpContexts }
-import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentType, ContentTypes, HttpCharsets, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpRequest, HttpResponse, MediaType, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
 import akka.http.scaladsl.model.headers.{ HttpEncodings, RawHeader }
 import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.settings.ClientConnectionSettings
@@ -429,6 +429,37 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
     def expect502WithoutCause(response: HttpResponse, id: String, text: String = "The server closed the connection before delivering a response."): Unit = {
       expect502(response, id, text)
       response.attribute(AttributeKeys.peerClosedStream) shouldBe None
+    }
+
+    "answer a request that cannot be rendered with a marked 500 and keep the connection" inAssertAllStagesStopped new TestSetup(tls) {
+      def get(id: String): HttpRequest =
+        HttpRequest(uri = "/" + id).addAttribute(requestIdAttr, RequestId(id))
+
+      client.sendRequest(get("req1"))
+      client.responsesIn.request(1)
+      val serverRequest1 = server.expectRequest()
+
+      val contentType = ContentType(MediaType.customWithOpenCharset("text", "x\r\ny"), HttpCharsets.`UTF-8`)
+      val (response2, entity2) = EventFilter.warning(pattern = "HTTP/2 Request for .* is not sent: .*content-type.*", occurrences = 1).intercept {
+        client.sendRequest(get("req2").withMethod(HttpMethods.POST).withEntity(HttpEntity(contentType, "ping")))
+        client.expectResponseWithStream()
+      }
+      response2.status shouldBe StatusCodes.InternalServerError
+      response2.attribute(requestIdAttr).get.id shouldBe "req2"
+      entity2.ensureSubscription()
+      entity2.expectError() shouldBe response2.attribute(AttributeKeys.requestRenderingFailure).get
+
+      // the request in flight and the next request use the same connection
+      server.sendResponseFor(serverRequest1, HttpResponse())
+      client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req1"
+      client.sendRequest(get("req3"))
+      client.responsesIn.request(1)
+      val serverRequest3 = server.expectRequest()
+      serverRequest3.clientPort shouldBe serverRequest1.clientPort
+      server.sendResponseFor(serverRequest3, HttpResponse())
+      val response3 = client.expectResponse()
+      response3.status shouldBe StatusCodes.OK
+      response3.attribute(AttributeKeys.requestRenderingFailure) shouldBe None
     }
 
     "when the server resets a stream before the response headers" should {

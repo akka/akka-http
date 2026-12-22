@@ -24,5 +24,14 @@ object AttributeKeys {
    */
   @ApiMayChange
   val peerClosedStream = AttributeKey[PeerClosedStreamException]("http2-peer-closed-stream")
+
+  /**
+   * Set on the `500 Internal Server Error` response that the HTTP/2 client creates itself when it cannot render a
+   * request, for example because the content type of the entity has a character that HTTP/2 does not allow. Nothing was
+   * sent to the server for this request. The value is the reason, and the response entity fails with it.
+   * A response from the server never has this attribute.
+   */
+  @ApiMayChange
+  val requestRenderingFailure = AttributeKey[Throwable]("http2-request-rendering-failure")
 }
 

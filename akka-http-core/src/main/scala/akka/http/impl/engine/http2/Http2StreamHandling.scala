@@ -8,7 +8,7 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.http2.FrameEvent._
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.rendering.DateHeaderRendering
-import akka.http.scaladsl.model.{ AttributeKey, HttpEntity }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpEntity }
 import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.settings.Http2CommonSettings
 import akka.macros.LogHelper
@@ -121,18 +121,37 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       discardOutgoing(stream)
       updateState(stream.streamId, _ => Closed, "handleOutgoingCreated")
     } else if (state != Closed) {
-      multiplexer.pushControlFrame(stream.initialHeaders)
+      if (stream.renderingFailure.isDefined) rejectOutgoing(stream, stream.renderingFailure.get)
+      else {
+        multiplexer.pushControlFrame(stream.initialHeaders)
 
-      if (stream.initialHeaders.endStream) {
-        updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreatedAndFinished")
-      } else {
-        val outStream = OutStream(stream)
-        updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreated")
+        if (stream.initialHeaders.endStream) {
+          updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreatedAndFinished")
+        } else {
+          val outStream = OutStream(stream)
+          updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreated")
+        }
       }
     } else
       // stream was cancelled by peer before our response was ready
       discardOutgoing(stream)
 
+  }
+
+  /**
+   * A message that cannot be rendered is not sent and only its stream fails.
+   * A server resets the stream, a client answers the request with a response marked as `AttributeKeys.requestRenderingFailure`.
+   */
+  private def rejectOutgoing(stream: Http2SubStream, cause: Throwable): Unit = {
+    val streamId = stream.streamId
+    discardOutgoing(stream)
+    streamFailureLog.warning(s"HTTP/2 ${if (isServer) "Response" else "Request"} for [stream $streamId] is not sent: ${cause.getMessage}")
+    updateState(streamId, _.handleOutgoingRejected(cause), "handleOutgoingRejected")
+    if (isServer) sendReset(streamId, ErrorCode.INTERNAL_ERROR)
+    else dispatchSubstream(
+      ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "500"), None, None),
+      Right(Source.failed(cause)),
+      stream.correlationAttributes + (AttributeKeys.requestRenderingFailure -> cause))
   }
 
   /** Cancels the entity of a request that is not sent. */
@@ -417,6 +436,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * ResetWaitingForOutgoingStream -> Closed: the user provided the response, which is dropped
    *   * HalfClosedRemoteWaitingForOutgoingStream -> HalfClosedRemoteSendingData: we sent response HEADERS with endStream = false
    *   * HalfClosedRemoteWaitingForOutgoingStream -> Closed: we sent response HEADERS with endStream = true
+   *   * OpenReceivingDataFirst -> Closed: the response cannot be rendered, RST_STREAM was sent
+   *   * HalfClosedRemoteWaitingForOutgoingStream -> Closed: the response cannot be rendered, RST_STREAM was sent
    *   * HalfClosedRemoteSendingData -> Closed: we sent DATA with endStream = true
    *   * Open -> HalfClosedRemoteSendingData: on receiving request DATA with endStream = true
    *   * Open -> HalfClosedLocal: on receiving response DATA with endStream = true before request has been fully received (uncommon)
@@ -427,6 +448,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    * Client states:
    *   * Idle -> OpenSendingData: on sending out (request) HEADERS with endStream = false
    *   * Idle -> HalfClosedLocalWaitingForPeerStream: on sending out (request) HEADERS with endStream = true
+   *   * Idle -> Closed: the request cannot be rendered, no frame was sent
    *   * OpenSendingData -> HalfClosedLocalWaitingForPeerStream: on sending out DATA with endStream = true
    *   * OpenSendingData -> Open: on receiving response HEADERS before request DATA was fully sent out
    *   * HalfClosedLocalWaitingForPeerStream -> HalfClosedLocal: on receiving response HEADERS with endStream = false
@@ -457,6 +479,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def handleOutgoingEnded(): StreamState = {
       warning(s"handleOutgoingEnded received unexpectedly in state $stateName. This indicates a bug in Akka HTTP, please report it to the issue tracker.")
       this
+    }
+    /** Called when the message created by the user cannot be rendered, so that nothing is sent for it. */
+    def handleOutgoingRejected(cause: Throwable): StreamState = {
+      shutdown()
+      Closed
     }
     def handleOutgoingFailed(cause: Throwable): StreamState = {
       warning(s"handleOutgoingFailed received unexpectedly in state $stateName. This indicates a bug in Akka HTTP, please report it to the issue tracker.")
@@ -782,6 +809,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     protected def cancelOutgoing(): Unit = ()
+
+    override def handleOutgoingRejected(cause: Throwable): StreamState = {
+      buffer.fail(new Http2StreamHandling.OutgoingFailedException(cause))
+      creditConnectionWindow()
+      Closed
+    }
 
     protected def afterFlowControlViolated: StreamState = Closed
     protected def afterContentLengthMismatch: StreamState = resetMalformed(buffer.streamId)
