@@ -110,6 +110,36 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           connections.expectNoMessage(100.millis)
         }
       }
+
+      def expectGiveUpCause(close: (UniqueKillSwitch, TestPublisher.Probe[HttpResponse]) => Unit): Throwable = {
+        var cause: Throwable = null
+        new Setup(ClientConnectionSettings(system).http2Settings.withMaxPersistentAttempts(1)) {
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            closeThenEstablish(close)
+            responsesIn.expectNext().status shouldBe StatusCodes.ServiceUnavailable
+            cause = responsesIn.expectError().getCause
+          }
+        }
+        cause
+      }
+
+      "report that the connection was closed when there is no failure" in StreamTestKit.assertAllStagesStopped {
+        expectGiveUpCause((_, responses) => responses.sendComplete()).getMessage shouldBe
+          "connection closed before it was established"
+      }
+
+      "report the failure of the request side" in StreamTestKit.assertAllStagesStopped {
+        val failure = new RuntimeException("requests failed")
+        expectGiveUpCause((requests, _) => requests.abort(failure)) shouldBe failure
+      }
+
+      "back off before the next attempt" in StreamTestKit.assertAllStagesStopped {
+        new Setup(ClientConnectionSettings(system).http2Settings.withBaseConnectionBackoff(500.millis).withMaxConnectionBackoff(2.seconds)) {
+          closeThenEstablish((_, responses) => responses.sendComplete())
+          connections.expectNoMessage(400.millis)
+          expectDeliveredOnNewConnection()
+        }
+      }
     }
 
     "the connection emits a response that matches no pending request" should {

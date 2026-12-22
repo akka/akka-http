@@ -14,7 +14,7 @@ import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.stage.TimerGraphStageLogic
 import akka.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler, StageLogging }
-import akka.stream.{ Attributes, FlowShape, Inlet, Outlet, StreamTcpException }
+import akka.stream.{ Attributes, FlowShape, Inlet, Outlet, StreamTcpException, SubscriptionWithCancelException }
 import akka.util.PrettyDuration
 
 import java.util.concurrent.ThreadLocalRandom
@@ -143,16 +143,19 @@ private[http2] object PersistentConnection {
         })(ExecutionContext.parasitic)
 
         var requestOutPulled = false
-        var responseFailure: Option[Throwable] = None
+        var closeFailure: Option[Throwable] = None
         requestOut.setHandler(new OutHandler {
           override def onPull(): Unit =
             requestOutPulled = true
-          override def onDownstreamFinish(cause: Throwable): Unit = ()
+          override def onDownstreamFinish(cause: Throwable): Unit = cause match {
+            case _: SubscriptionWithCancelException.NonFailureCancellation => ()
+            case _ => closeFailure = closeFailure.orElse(Some(cause))
+          }
         })
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = throw new IllegalStateException("no response push expected while connecting")
           override def onUpstreamFinish(): Unit = ()
-          override def onUpstreamFailure(ex: Throwable): Unit = responseFailure = Some(ex)
+          override def onUpstreamFailure(ex: Throwable): Unit = closeFailure = Some(ex)
         })
 
         override def onPush(): Unit = () // Pull might have happened before the connection failed. Element is kept in slot.
@@ -165,7 +168,7 @@ private[http2] object PersistentConnection {
         val onConnected = getAsyncCallback[Unit] { _ =>
           // the stream may already be closed when the success of the connection future arrives
           if (responseIn.isClosed || requestOut.isClosed)
-            connectionFailed(responseFailure.getOrElse(new StreamTcpException("connection closed before it was established")))
+            connectionFailed(closeFailure.getOrElse(new StreamTcpException("connection closed before it was established")))
           else connectionEstablished()
         }
         val onFailed = getAsyncCallback[Throwable](connectionFailed)
