@@ -277,13 +277,13 @@ private[http2] object PersistentConnection {
           // Cancel pending recycle / per-request-timeout timers so they don't fire on a later state.
           if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
           if (requestTimeout > Duration.Zero) ongoingRequests.keysIterator.foreach(tag => cancelTimer(RequestTimedOut(tag)))
-          // Only the requests the server reset or refused get the cause, the other requests may have been processed.
+          // Only the requests that were reset or refused get the cause, the other requests may have been processed.
           val resetCauses: Map[Any, PeerClosedStreamException] = cause match {
             case Some(e: RequestStreamResetException) =>
               val refused = if (e.refusedRequests.isEmpty) Seq(e.streamId -> e.correlationAttributes) else e.refusedRequests
               refused.flatMap {
                 case (streamId, attrs) =>
-                  attrs.get(associationTagKey).map(_ -> new PeerClosedStreamException(streamId, e.errorCode, e.numericErrorCode))
+                  attrs.get(associationTagKey).map(_ -> new PeerClosedStreamException(streamId, e.errorCode, e.numericErrorCode, e.resetByClient))
               }.toMap
             case _ => Map.empty
           }

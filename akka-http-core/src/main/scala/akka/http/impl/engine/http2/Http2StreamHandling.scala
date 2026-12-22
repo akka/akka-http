@@ -521,9 +521,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    /** A client stream that the server resets before any response headers: the connection stream fails with the error code */
-    protected def resetBeforeResponse(rst: RstStreamFrame, correlationAttributes: Map[AttributeKey[_], _]): StreamState = {
-      failConnection(new Http2StreamHandling.RequestStreamResetException(rst.streamId, rst.errorCode, correlationAttributes))
+    /**
+     * A client stream that is reset before any response headers, by the server or by the client after a WINDOW_UPDATE
+     * overflow: the connection stream fails with the error code
+     */
+    protected def resetBeforeResponse(streamId: Int, errorCode: ErrorCode, correlationAttributes: Map[AttributeKey[_], _], resetByClient: Boolean = false): StreamState = {
+      failConnection(new Http2StreamHandling.RequestStreamResetException(streamId, errorCode, correlationAttributes, resetByClient = resetByClient))
       Closed
     }
 
@@ -695,10 +698,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (next eq Closed) outStream.cancelStream() // only a content-length mismatch closes here
         next
       case w: WindowUpdateFrame =>
-        handleWindowUpdate(w)
+        val next = handleWindowUpdate(w)
+        // overflow before the response: fail like a server RST_STREAM before the response
+        if (next eq Closed) resetBeforeResponse(w.streamId, ErrorCode.FLOW_CONTROL_ERROR, correlationAttributes, resetByClient = true)
+        next
       case r: RstStreamFrame =>
         outStream.cancelStream()
-        resetBeforeResponse(r, correlationAttributes)
+        resetBeforeResponse(r.streamId, r.errorCode, correlationAttributes)
       case _ =>
         outStream.cancelStream()
         receivedUnexpectedFrame(event)
@@ -711,7 +717,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
-      case r: RstStreamFrame => resetBeforeResponse(r, correlationAttributes)
+      case r: RstStreamFrame => resetBeforeResponse(r.streamId, r.errorCode, correlationAttributes)
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes, headRequest)
     }
@@ -831,7 +837,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def cancelOutgoing(): Unit = outStream.cancelStream()
     override def incrementWindow(delta: Int): StreamState =
       if (outStream.increaseWindow(delta)) this
-      else {
+      else if (!isServer && buffer.isEndStreamReceived) {
+        // the complete response stays readable, only the upload is stopped
+        outStream.cancelStream()
+        sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+        IncomingCompleteAfterReset(buffer)
+      } else {
         shutdown()
         sendReset(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
         creditConnectionWindow()
@@ -1333,13 +1344,14 @@ private[http2] object Http2StreamHandling {
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
 
   /**
-   * The server reset the stream of a request before the response headers, or refused it with a GOAWAY.
+   * The server reset the stream of a request before the response headers, or refused it with a GOAWAY, or the client
+   * reset the stream after a WINDOW_UPDATE overflow before the response headers (`resetByClient`).
    * Carries the correlation attributes of that request, and for a GOAWAY of all refused requests as `refusedRequests`.
    */
   final class RequestStreamResetException(
     streamId: Int, errorCode: ErrorCode, val correlationAttributes: Map[AttributeKey[_], _],
-    val refusedRequests: Seq[(Int, Map[AttributeKey[_], _])] = Nil)
-    extends PeerClosedStreamException(streamId, errorCode)
+    val refusedRequests: Seq[(Int, Map[AttributeKey[_], _])] = Nil, resetByClient: Boolean = false)
+    extends PeerClosedStreamException(streamId, errorCode.toString, errorCode.id, resetByClient)
 
   /** Fails an incoming entity that is still incomplete when the outgoing side of its stream fails. */
   final class OutgoingFailedException(cause: Throwable)
