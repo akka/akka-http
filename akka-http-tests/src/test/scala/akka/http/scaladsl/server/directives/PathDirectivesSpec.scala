@@ -451,44 +451,72 @@ class PathDirectivesSpec extends RoutingSpec with Inside {
   "PathMatcher.repeat with a matcher that matches without consuming input" should {
     import PathMatcher._
     import akka.http.scaladsl.model.Uri.Path
-    // Runs on a separate daemon thread so a non-terminating matcher fails the test instead of hanging it.
-    def failAfter5s[T](body: => T): T = {
-      @volatile var result: Option[Either[Throwable, T]] = None
-      val t = new Thread(() => result = Some(try Right(body) catch { case e: Throwable => Left(e) }))
-      t.setDaemon(true)
-      t.start()
-      t.join(5000)
-      if (t.isAlive) fail("PathMatcher.repeat did not return within 5 seconds")
-      result.get.fold(throw _, identity)
+    // Fails the test when a repetition does not stop.
+    def limitCalls[L](matcher: PathMatcher[L], maxCalls: Int = 100): PathMatcher[L] =
+      new PathMatcher[L]()(matcher.ev) {
+        private var calls = 0
+        def apply(path: Path) = {
+          calls += 1
+          if (calls > maxCalls) fail(s"matcher was called more than $maxCalls times")
+          matcher(path)
+        }
+      }
+
+    def optionalSegment = limitCalls(Segment.?.map(_.getOrElse("")))
+
+    "terminate for max = Int.MaxValue with a neutral matcher" in {
+      limitCalls(PathMatchers.Neutral).repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
     }
 
-    val optionalSegment = Segment.?.tmap(t => Tuple1(t._1.getOrElse("")))
-
-    "terminate for max = Int.MaxValue with a neutral matcher" in failAfter5s {
-      PathMatchers.Neutral.repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
-    }
-
-    "terminate for max = Int.MaxValue with an optional segment" in failAfter5s {
+    "terminate for max = Int.MaxValue with an optional segment" in {
       optionalSegment.repeat(0, Int.MaxValue).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), Tuple1(List("", "")))
     }
 
-    "terminate for max = Int.MaxValue with an optional slash-segment" in failAfter5s {
-      (Slash ~ Segment).?.tmap(t => Tuple1(t._1.getOrElse(""))).repeat(0, Int.MaxValue)
+    "terminate for max = Int.MaxValue with an optional slash-segment" in {
+      limitCalls((Slash ~ Segment).?.map(_.getOrElse(""))).repeat(0, Int.MaxValue)
         .apply(Path("/a/b")) shouldEqual Matched(Path(""), Tuple1(List("a", "b", "")))
     }
 
-    "still match min repetitions before stopping" in failAfter5s {
+    "terminate for max = Int.MaxValue with a regex that matches an empty prefix of a segment" in {
+      limitCalls(PathMatcher("[0-9]*".r)).repeat(0, Int.MaxValue)
+        .apply(Path("abc")) shouldEqual Matched(Path("abc"), Tuple1(List("", "")))
+      limitCalls(PathMatcher("([0-9]*)".r)).repeat(0, Int.MaxValue)
+        .apply(Path("12abc/d")) shouldEqual Matched(Path("abc/d"), Tuple1(List("12", "")))
+    }
+
+    "terminate for max = Int.MaxValue with a separator that matches an empty prefix of a segment" in {
+      limitCalls(PathMatchers.Neutral).repeat(0, Int.MaxValue, separator = PathMatcher("[0-9]*".r).tmap(_ => ()))
+        .apply(Path("abc")) shouldEqual Matched(Path("abc"), ())
+    }
+
+    "continue for max = Int.MaxValue when only the separator consumes input" in {
+      optionalSegment.repeat(0, Int.MaxValue, separator = Slash)
+        .apply(Path("/a/b")) shouldEqual Matched(Path(""), Tuple1(List("", "a", "b")))
+    }
+
+    "continue for max = Int.MaxValue when the next segment equals the consumed one" in {
+      (Segment ~ Slash).repeat(0, Int.MaxValue)
+        .apply(Path("a/a/a/")) shouldEqual Matched(Path(""), Tuple1(List("a", "a", "a")))
+    }
+
+    "continue for max = Int.MaxValue within a segment" in {
+      PathMatcher("[0-9]".r).repeat(0, Int.MaxValue)
+        .apply(Path("123/a")) shouldEqual Matched(Path("/a"), Tuple1(List("1", "2", "3")))
+    }
+
+    "still match min repetitions before stopping" in {
       optionalSegment.repeat(3, Int.MaxValue).apply(Path("/a/b")) shouldEqual
         Matched(Path("/a/b"), Tuple1(List("", "", "")))
     }
 
-    "match max times for a finite max" in failAfter5s {
+    "match max times for a finite max" in {
       optionalSegment.repeat(2, 5).apply(Path("/a/b")) shouldEqual
         Matched(Path("/a/b"), Tuple1(List("", "", "", "", "")))
     }
 
-    "terminate for a large finite max" in failAfter5s {
-      PathMatchers.Neutral.repeat(0, 100000).apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
+    "terminate for a large finite max" in {
+      limitCalls(PathMatchers.Neutral, maxCalls = 100000).repeat(0, 100000)
+        .apply(Path("/a/b")) shouldEqual Matched(Path("/a/b"), ())
     }
   }
 

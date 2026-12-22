@@ -77,6 +77,13 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
    * Note that it won't fail even if more than `max` applications could succeed!
    * The "surplus" path elements will simply be left unmatched.
    *
+   * A `max` of `Int.MaxValue` means unbounded. The repetition then also stops, once `min` is reached, at the first
+   * application after the initial one that consumes nothing, including its separator. That application is counted,
+   * so its extraction is the last element of the extracted `List`. For example,
+   * `PathMatcher("[0-9]*".r).repeat(0, Int.MaxValue)` extracts `List("12", "")` from `12abc` and leaves `abc` unmatched.
+   * A custom matcher that consumes nothing must return the `Path` instance it was given for this to work.
+   * With any smaller `max`, applications that consume nothing are repeated up to `max` times.
+   *
    * The result type depends on the type of the underlying matcher:
    *
    * <table>
@@ -92,11 +99,8 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
       require(max >= min, "`max` must be >= `min`")
 
       def apply(path: Path): Matching[lift.Out] = {
-        // Match greedily with a loop instead of recursing once per repetition, so a large number
-        // of repetitions cannot overflow the stack. The separator before an element is only
-        // consumed when the element after it also matches, which keeps the backtracking semantics.
-        // Extractions are collected in reverse order (prepend is O(1)); the foldLeft below then
-        // rebuilds the lifted result in original order in O(n).
+        // A loop, so that many repetitions cannot overflow the stack.
+        // A separator is only consumed when the element after it also matches.
         var reverseExtractions: List[L] = Nil
         var pos = path
         var count = 0
@@ -109,9 +113,9 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
               self(start) match {
                 case Matched(remaining, extraction) =>
                   reverseExtractions ::= extraction
-                  // After the first iteration (which has no separator) an iteration that consumes nothing
-                  // would repeat identically, so an unbounded max would never end.
-                  if ((remaining eq pos) && count > 0 && max == Int.MaxValue && count + 1 >= min) continue = false
+                  // An iteration that consumes nothing would repeat forever. The first one has no separator,
+                  // so the next can still consume input.
+                  if (max == Int.MaxValue && count > 0 && count + 1 >= min && isSamePosition(pos, remaining)) continue = false
                   pos = remaining
                   count += 1
                 case Unmatched => continue = false
@@ -246,6 +250,20 @@ object PathMatcher extends ImplicitPathMatcherConstruction {
         def apply(value: T, more: Out) = Tuple1(mops(value, more._1))
       }
   }
+
+  /**
+   * Constant time check that nothing was consumed between two positions in the same path. A matcher may
+   * rebuild the first segment, like the regex matcher does, but then keeps the tail instance.
+   */
+  private def isSamePosition(before: Path, after: Path): Boolean =
+    (before eq after) || (before match {
+      case Path.Segment(head, tail) =>
+        after match {
+          case Path.Segment(`head`, otherTail) => tail eq otherTail
+          case _                               => false
+        }
+      case _ => false
+    })
 
   /** The empty match returned when a Regex matcher matches the empty path */
   private[http] val EmptyMatch = Matched(Path.Empty, Tuple1(""))

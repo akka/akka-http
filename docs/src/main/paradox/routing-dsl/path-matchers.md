@@ -249,11 +249,17 @@ of the underlying matcher:
 |`PathMatcher1[T]`       | `PathMatcher1[Option[T]]`|
 |`PathMatcher[L: Tuple]` | `PathMatcher[Option[L]]` |
 
-repeat(separator: PathMatcher0 = PathMatchers.Neutral)
+repeat(min: Int, max: Int, separator: PathMatcher0 = PathMatchers.Neutral)
 :
-By postfixing a matcher with `repeat(separator)` you can turn any `PathMatcher` into one that always matches,
-consumes zero or more times (with the given separator) and potentially extracts a `List` of the underlying matcher's
-extractions. The result type depends on the type of the underlying matcher:
+By postfixing a matcher with `repeat(min, max, separator)` you can turn any `PathMatcher` into one that matches
+between `min` and `max` times (with the given separator) and potentially extracts a `List` of the underlying matcher's
+extractions. It does not match if the underlying matcher matches fewer than `min` times. After `max` times the rest of
+the path is left unmatched. `repeat(count)` and `repeat(count, separator)` use `count` as both `min` and `max`.
+A `max` of `Int.MaxValue` means unbounded. The repetition then also stops, once `min` is reached, at the first repetition
+after the initial one that consumes nothing, including its separator. That repetition is counted, so its extraction is
+the last element of the `List`. For example, `PathMatcher("[0-9]*".r).repeat(0, Int.MaxValue)` extracts `List("12", "")` from
+`12abc` and leaves `abc` unmatched. With any smaller `max`, repetitions that consume nothing continue up to `max` times.
+The result type depends on the type of the underlying matcher:
 
 |If a `matcher` is of type | then `matcher.repeat(...)` is of type|
 |--------------------------|--------------------------------------|
