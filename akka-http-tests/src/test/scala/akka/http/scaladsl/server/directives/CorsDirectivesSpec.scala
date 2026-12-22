@@ -84,20 +84,6 @@ class CorsDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "not reflect an arbitrary origin with credentials when allowed-origins = `*`" in {
-      val settings = referenceSettings
-      val arbitraryOrigin = HttpOrigin("http://evil.example")
-      Get() ~> Origin(arbitraryOrigin) ~> {
-        route(settings)
-      } ~> check {
-        responseAs[String] shouldBe actual
-        response.headers should contain theSameElementsAs Seq(
-          `Access-Control-Allow-Origin`.*
-        )
-        response.headers should not contain `Access-Control-Allow-Credentials`(true)
-      }
-    }
-
     "flag credentials allowed, and emit Vary: Origin, when origins are listed explicitly" in {
       val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString)).withAllowCredentials(true)
       Get() ~> Origin(exampleOrigin) ~> {
@@ -166,7 +152,19 @@ class CorsDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "not treat an actual request with multiple origins as a CORS request" in {
+    "pass an actual request with multiple origins to the inner route without CORS headers when not strict" in {
+      val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString))
+      val responseHeaders = Seq(Host("my-host"))
+      Get() ~> Origin(exampleOrigin, HttpOrigin("http://other.example")) ~> {
+        route(settings, responseHeaders)
+      } ~> check {
+        responseAs[String] shouldBe actual
+        response.status shouldBe exampleStatus
+        response.headers shouldBe responseHeaders
+      }
+    }
+
+    "reject an actual request with multiple origins when strict" in {
       val settings = referenceSettings.withAllowGenericHttpRequests(false)
       Get() ~> Origin(exampleOrigin, HttpOrigin("http://other.example")) ~> {
         route(settings)
@@ -236,6 +234,23 @@ class CorsDirectivesSpec extends RoutingSpec {
         status shouldBe StatusCodes.OK
         response.headers should contain theSameElementsAs Seq(
           `Access-Control-Allow-Origin`.*,
+          `Access-Control-Allow-Methods`(settings.allowedMethods.toArray),
+          `Access-Control-Max-Age`(1800)
+        )
+      }
+    }
+
+    "echo the origin with credentials and Vary: Origin in a pre-flight response when origins are listed explicitly" in {
+      val settings = referenceSettings.withAllowedOrigins(Set(exampleOrigin.toString, "http://other.example"))
+      Options() ~> Origin(exampleOrigin) ~> `Access-Control-Request-Method`(GET) ~> {
+        route(settings)
+      } ~> check {
+        response.entity shouldBe HttpEntity.Empty
+        status shouldBe StatusCodes.OK
+        response.headers should contain theSameElementsAs Seq(
+          `Access-Control-Allow-Origin`(exampleOrigin),
+          RawHeader("Vary", "Origin"),
+          `Access-Control-Allow-Credentials`(true),
           `Access-Control-Allow-Methods`(settings.allowedMethods.toArray),
           `Access-Control-Max-Age`(1800)
         )

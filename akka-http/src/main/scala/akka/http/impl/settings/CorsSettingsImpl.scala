@@ -34,10 +34,8 @@ private[akka] case class CorsSettingsImpl(
 ) extends akka.http.scaladsl.settings.CorsSettings {
   import CorsSettingsImpl.allowAnySet
 
-  // A wildcard origin must answer `Access-Control-Allow-Origin: *` and must not reflect the
-  // request origin. The Fetch spec forbids combining `*` with credentials, and reflecting an
-  // arbitrary origin together with credentials would let any site send credentialed requests.
-  // So while the origin is a wildcard, credentials are never allowed.
+  // The Fetch spec does not allow `Access-Control-Allow-Origin: *` together with credentials,
+  // so credentials are not allowed with a wildcard origin.
   private val wildcardOrigins = allowedOrigins == allowAnySet
   private val credentialsAllowed = allowCredentials && !wildcardOrigins
 

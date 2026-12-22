@@ -290,3 +290,33 @@ akka.http.jwt.secrets = [
 ```
 
 Public keys are not affected.
+
+## CORS with a wildcard origin and credentials
+
+Since Akka HTTP 10.8.1, the `cors` directive answers `Access-Control-Allow-Origin: *` without `Access-Control-Allow-Credentials` when `akka.http.cors.allowed-origins` is `["*"]`, which is the default.
+The `akka.http.cors.allow-credentials` setting, which is `on` by default, has no effect in that case.
+Before, the directive echoed the origin of the request and sent `Access-Control-Allow-Credentials: true`. The CORS specification does not allow credentials together with a wildcard origin.
+
+You are affected if browser code from another origin calls your service with credentials, for example `fetch` with `credentials: "include"` or `XMLHttpRequest` with `withCredentials = true`, and you did not list the allowed origins. Requests without credentials work as before.
+The browser then blocks the call:
+
+* The `fetch` promise is rejected with a `TypeError`, and the browser console shows a CORS error. The error says that `Access-Control-Allow-Origin` must not be the wildcard `*` when the request includes credentials.
+* If the request needs a preflight request, the browser does not send the actual request.
+* If the request needs no preflight request, the server still processes it, but the browser does not let the calling code read the response.
+* The server answers as usual and logs nothing about it.
+
+To allow credentials, list the origins:
+
+```
+akka.http.cors {
+  allowed-origins = ["https://app.example.com", "https://*.example.org"]
+  allow-credentials = on
+}
+```
+
+In code, use `withAllowedOrigins` on `CorsSettings`.
+
+With listed origins, the directive echoes the matching origin as before, and now also adds a `Vary: Origin` header to those responses.
+
+An actual request with several values in the `Origin` header is no longer treated as a CORS request, as was already the case for preflight requests.
+It is passed to the inner route without CORS response headers, or rejected if `akka.http.cors.allow-generic-http-requests` is `off`.
