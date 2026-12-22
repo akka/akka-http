@@ -1248,16 +1248,10 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           val frames = network.collectFramesUntil(_.isInstanceOf[GoAwayFrame])
           frames.last.asInstanceOf[GoAwayFrame].errorCode should ===(ErrorCode.PROTOCOL_ERROR)
         }
-        "fail a kept complete request entity, return its credit and free the stream when the peer resets the stream" inAssertAllStagesStopped new KeptCompleteRequest {
+        "ignore RST_STREAM for a kept complete request entity" inAssertAllStagesStopped new KeptCompleteRequest {
           network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
-          entityDataIn.expectError() shouldBe a[akka.http.scaladsl.model.http2.PeerClosedStreamException]
-          network.pollForWindowUpdates(300.millis)
-          network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
-
-          network.sendRequestHEADERS(3, request, endStream = false)
-          network.sendDATA(3, endStream = false, ByteString("abc")) // dispatches the request also when data is collected first
-          user.expectRequest()
-          network.expectNoFramesExceptWindowUpdates() // no GOAWAY
+          network.expectNoFramesExceptWindowUpdates()
+          expectEntityReadToCompletion()
         }
         "return credit and free the stream when a kept complete request entity is cancelled" inAssertAllStagesStopped new KeptCompleteRequest {
           entityDataIn.cancel()
@@ -1363,6 +1357,45 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
           val error = entityDataIn.expectError()
           error.getMessage shouldBe "Stream with ID [1] was closed by peer with code INTERNAL_ERROR(0x02)"
+        }
+        Seq(ErrorCode.NO_ERROR, ErrorCode.CANCEL).foreach { errorCode =>
+          abstract class CompleteRequest extends WaitingForRequestData {
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize).withMaxConcurrentStreams(1))
+
+            network.sendDATAInFrames(TheStreamId, 59000)
+            network.sendDATA(TheStreamId, endStream = true, ByteString(new Array[Byte](1000)))
+            val heldRequest = user.expectRequest()
+            val body = TestPublisher.probe[ByteString]()
+            val response = HttpResponse(entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(body)))
+
+            def expectEntityFailedAndStreamFreed(): Unit = {
+              ByteStringSinkProbe(heldRequest.entity.dataBytes).expectError() shouldBe a[akka.http.scaladsl.model.http2.PeerClosedStreamException]
+              network.pollForWindowUpdates(300.millis)
+              network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
+
+              network.sendRequestHEADERS(3, request, endStream = false)
+              network.sendDATA(3, endStream = false, ByteString("abc")) // dispatches the request also when data is collected first
+              user.expectRequest()
+            }
+          }
+          s"fail a complete unread request entity and free the stream when the peer sends RST_STREAM($errorCode) before the route answers" inAssertAllStagesStopped new CompleteRequest {
+            network.sendRST_STREAM(TheStreamId, errorCode)
+            expectEntityFailedAndStreamFreed()
+
+            user.emitResponse(TheStreamId, response)
+            body.expectCancellation()
+            network.expectNoFramesExceptWindowUpdates()
+          }
+          s"fail a complete unread request entity, cancel the response body and free the stream when the peer sends RST_STREAM($errorCode)" inAssertAllStagesStopped new CompleteRequest {
+            user.emitResponse(TheStreamId, response)
+            body.expectRequest()
+            network.sendRST_STREAM(TheStreamId, errorCode)
+            body.expectCancellation()
+            network.collectFramesUntil(_.isInstanceOf[HeadersFrame])
+            expectEntityFailedAndStreamFreed()
+            network.expectNoFramesExceptWindowUpdates()
+          }
         }
         abstract class WaitingForRequestWithContentLength(contentLength: Long) extends RequestEntityTestSetup {
           protected def sendRequest(): Unit =

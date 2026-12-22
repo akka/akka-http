@@ -186,7 +186,7 @@ When the outgoing side of an HTTP/2 stream fails after the incoming entity was c
 
 If the incoming entity was not complete, it now fails with an exception whose cause is the failure of the outgoing side. Before, such an entity also never completed.
 
-A kept entity holds its stream slot until it is read or cancelled.
+A kept entity holds its stream slot until it is read or cancelled. A `RST_STREAM` from the peer on that stream is ignored. It does not fail the entity or free the stream.
 
 ## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
 
@@ -320,3 +320,11 @@ With listed origins, the directive echoes the matching origin as before, and now
 
 An actual request with several values in the `Origin` header is no longer treated as a CORS request, as was already the case for preflight requests.
 It is passed to the inner route without CORS response headers, or rejected if `akka.http.cors.allow-generic-http-requests` is `off`.
+
+## HTTP/2 client: complete response followed by `RST_STREAM(NO_ERROR)`
+
+A server can send a complete response and then reset the stream with `RST_STREAM` (`NO_ERROR`) because it does not need the rest of the request, see RFC 9113 section 8.1. The client now keeps such a response entity readable. It delivers all its data and trailers and completes normally. Before, the entity failed with a `PeerClosedStreamException` if it was not fully read yet. A request entity that is still being sent is cancelled as before.
+
+The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS` until the response entity is read or cancelled, the same as for a response without a reset. Further `RST_STREAM` frames on that stream are ignored, whatever their error code.
+
+If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.

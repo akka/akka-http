@@ -401,6 +401,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open                                     | server | client <- Open, bidirectional, both sides sent HEADERS
    *   * HalfClosedLocalWaitingForPeerStream      |          client <- HalfClosedLocal, our stream side done, waiting for peer HEADERS
    *   * HalfClosedLocal                          | server | client <- HalfClosedLocal, all HEADERS sent, sent our endStream = true, receiving DATA from peer
+   *   * IncomingCompleteAfterReset               | server | client <- stream was reset after the peer sent endStream, the entity is not fully read yet
    *   * HalfClosedRemoteWaitingForOutgoingStream | server          <- HalfClosedRemote, waiting for our HEADERS from user
    *   * HalfClosedRemoteSendingData              | server | client <- HalfClosedRemote, sent our HEADERS, now sending out DATA
    *   * ResetWaitingForOutgoingStream            | server          <- stream was reset, the route has not answered the request yet
@@ -420,6 +421,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open -> HalfClosedRemoteSendingData: on receiving request DATA with endStream = true
    *   * Open -> HalfClosedLocal: on receiving response DATA with endStream = true before request has been fully received (uncommon)
    *   * HalfClosedLocal -> Closed: on receiving request DATA with endStream = true
+   *   * Open -> IncomingCompleteAfterReset: our response failed after the peer sent endStream, RST_STREAM was sent
+   *   * IncomingCompleteAfterReset -> Closed: the request entity was read or cancelled
    *
    * Client states:
    *   * Idle -> OpenSendingData: on sending out (request) HEADERS with endStream = false
@@ -432,6 +435,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open -> HalfClosedLocal: on sending out request DATA with endStream = true
    *   * Open -> HalfClosedRemoteSendingData: on receiving response DATA with endStream = true before request has been fully sent out (uncommon)
    *   * HalfClosedRemoteSendingData -> Closed: on sending out request DATA with endStream = true
+   *   * Open -> IncomingCompleteAfterReset: our request failed after the peer sent endStream, or the peer sent RST_STREAM(NO_ERROR) after endStream
+   *   * HalfClosedLocal -> IncomingCompleteAfterReset: the peer sent RST_STREAM(NO_ERROR) after endStream
+   *   * IncomingCompleteAfterReset -> Closed: the response entity was read or cancelled
    */
   sealed abstract class StreamState { self: Product =>
     def handle(event: StreamFrameEvent): StreamState
@@ -746,6 +752,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   sealed abstract class ReceivingDataWithBuffer(afterEndStreamReceived: StreamState) extends ReceivingData { self: Product =>
     protected def buffer: IncomingStreamBuffer
 
+    override def handle(event: StreamFrameEvent): StreamState = event match {
+      case RstStreamFrame(_, ErrorCode.NO_ERROR) if !isServer && buffer.isEndStreamReceived =>
+        // the server does not need the rest of the request, its complete response stays readable (RFC 9113 section 8.1)
+        cancelOutgoing()
+        IncomingCompleteAfterReset(buffer)
+      case _ => super.handle(event)
+    }
+
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       buffer.onDataFrame(dataFrame)
       afterBufferEvent
@@ -838,10 +852,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * Our side of the stream failed and the stream was reset, but the peer already sent all of its data. The buffered
-   * data stays available to the entity until it is read or cancelled, then the stream is closed.
+   * The stream was reset, but the peer already sent all of its data: our side failed, or a server sent
+   * RST_STREAM(NO_ERROR) after its response. The buffered data stays available to the entity until it is read or
+   * cancelled, then the stream is closed. The stream counts as active until then.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
+    override def handle(event: StreamFrameEvent): StreamState = event match {
+      case _: RstStreamFrame => this // a reset stream can be reset again, for example for DATA that was in flight
+      case _                 => super.handle(event)
+    }
+
     override def incrementWindow(delta: Int): StreamState = this
 
     // the stream was reset already

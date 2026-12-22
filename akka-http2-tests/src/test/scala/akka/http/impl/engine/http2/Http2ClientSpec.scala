@@ -745,6 +745,90 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
 
         connectionShouldStillBeUsable()
       }
+      // the client reads the first chunk of a response entity eagerly, so the data has to span several chunks to stay buffered
+      abstract class WaitingForResponseDataInSmallChunks extends WaitingForResponseData {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2))
+      }
+      "keep a complete partly read response entity readable when the peer sends RST_STREAM(NO_ERROR)" inAssertAllStagesStopped new WaitingForResponseDataInSmallChunks {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+        entityDataIn.expectBytes(ByteString("cdefgh"))
+        entityDataIn.expectComplete()
+
+        network.pollForWindowUpdates(100.millis)
+        connectionShouldStillBeUsable()
+      }
+      "keep a complete response entity readable and cancel the request entity when the peer sends RST_STREAM(NO_ERROR) while the request is still streaming" inAssertAllStagesStopped new TestSetup(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+      ) with NetProbes {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2))
+
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityDataOut))))
+        val streamId = network.expect[HeadersFrame]().streamId
+        entityDataOut.sendNext(ByteString("abc"))
+        network.expectDATA(streamId, endStream = false, ByteString("abc"))
+        network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(streamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+
+        network.sendRST_STREAM(streamId, ErrorCode.NO_ERROR)
+        entityDataOut.expectCancellation()
+        // the peer may answer request DATA that was in flight with further resets
+        network.sendRST_STREAM(streamId, ErrorCode.STREAM_CLOSED)
+        user.emitRequest(Get("/"))
+        network.expectNoFramesExceptWindowUpdates() // the response entity is not read yet, so the only stream is in use
+
+        entityDataIn.expectBytes(ByteString("cdefgh"))
+        entityDataIn.expectComplete()
+        network.collectFramesUntil(_.isInstanceOf[HeadersFrame]).last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
+      }
+      "deliver the trailer of a complete response when the peer sends RST_STREAM(NO_ERROR)" inAssertAllStagesStopped new WaitingForResponse {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(2))
+
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val chunksIn = user.expectResponse().entity.asInstanceOf[Chunked].chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abcd"))
+        network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+        chunksIn.requestNext() should be(Chunk(ByteString("ab")))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+        network.collectFramesUntilPingAck() // the reset was handled
+
+        chunksIn.requestNext() should be(Chunk(ByteString("cd")))
+        chunksIn.requestNext().asInstanceOf[LastChunk].trailer.map(h => h.name -> h.value) should ===(List("grpc-status" -> "0"))
+        chunksIn.expectComplete()
+      }
+      "credit the connection window for a complete response entity reset with NO_ERROR" inAssertAllStagesStopped new WaitingForResponseData {
+        network.sendDATAInFrames(TheStreamId, 60000)
+        network.sendDATA(TheStreamId, endStream = true, ByteString("end"))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+        entityDataIn.expectBytes(60003).length should ===(60003)
+        entityDataIn.expectComplete()
+        network.pollForWindowUpdates(100.millis)
+        network.remainingWindowForIncomingDataOnConnection should be > Http2Protocol.InitialWindowSize / 2
+
+        connectionShouldStillBeUsable()
+      }
+      "fail a complete partly read response entity when the peer sends RST_STREAM with an error code" inAssertAllStagesStopped new WaitingForResponseDataInSmallChunks {
+        network.sendDATA(TheStreamId, endStream = true, ByteString("abcdefgh"))
+        entityDataIn.expectBytes(ByteString("ab"))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
+
+        entityDataIn.expectError().getMessage shouldBe "Stream with ID [1] was closed by peer with code INTERNAL_ERROR(0x02)"
+      }
+      "fail a response entity when the peer sends RST_STREAM(NO_ERROR) before it finished sending" inAssertAllStagesStopped new WaitingForResponseData {
+        network.sendDATA(TheStreamId, endStream = false, ByteString("done"))
+        network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+        entityDataIn.expectError().getMessage should include("NO_ERROR")
+      }
       "send GOAWAY when the peer sends RST_STREAM for an idle stream" inAssertAllStagesStopped new TestSetup {
         network.sendRST_STREAM(3, ErrorCode.CANCEL)
 
@@ -1022,7 +1106,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.pollForWindowUpdates(300.millis)
         network.remainingWindowForIncomingDataOnConnection should ===(Http2Protocol.InitialWindowSize)
       }
-      "fail a kept response entity, return its credit and free the stream when the peer resets the stream" inAssertAllStagesStopped new TestSetup(
+      "ignore RST_STREAM for a kept response entity and free the stream once it is read" inAssertAllStagesStopped new TestSetup(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
       ) with NetProbes {
         override def settings = super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -1043,7 +1127,8 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.expectNoBytes(100.millis) // the stream slot is held by the kept entity
 
         network.sendRST_STREAM(streamId, ErrorCode.CANCEL)
-        entityDataIn.expectError() shouldBe a[PeerClosedStreamException]
+        network.expectNoFramesExceptWindowUpdates() // the slot is still held
+        entityDataIn.toStrict(3.seconds.dilated).map(_.length).sum should ===(60000)
         val frames = network.collectFramesUntil(_.isInstanceOf[HeadersFrame]) // the pending request is sent, so the slot is free
         frames.last.asInstanceOf[HeadersFrame].streamId shouldBe (streamId + 2)
         frames.init.foreach(_ shouldBe a[WindowUpdateFrame]) // no GOAWAY
