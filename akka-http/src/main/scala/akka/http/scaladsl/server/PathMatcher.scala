@@ -78,7 +78,7 @@ abstract class PathMatcher[L](implicit val ev: Tuple[L]) extends (Path => PathMa
    * The "surplus" path elements will simply be left unmatched.
    *
    * A `max` of `Int.MaxValue` means unbounded. The repetition then also stops, once `min` is reached, at the first
-   * application after the initial one that consumes nothing, including its separator. That application is counted,
+   * application after the initial one that, together with its separator, consumes nothing. That application is counted,
    * so its extraction is the last element of the extracted `List`. For example,
    * `PathMatcher("[0-9]*".r).repeat(0, Int.MaxValue)` extracts `List("12", "")` from `12abc` and leaves `abc` unmatched.
    * A custom matcher that consumes nothing must return the `Path` instance it was given for this to work.

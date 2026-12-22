@@ -256,9 +256,10 @@ between `min` and `max` times (with the given separator) and potentially extract
 extractions. It does not match if the underlying matcher matches fewer than `min` times. After `max` times the rest of
 the path is left unmatched. `repeat(count)` and `repeat(count, separator)` use `count` as both `min` and `max`.
 A `max` of `Int.MaxValue` means unbounded. The repetition then also stops, once `min` is reached, at the first repetition
-after the initial one that consumes nothing, including its separator. That repetition is counted, so its extraction is
+after the initial one that, together with its separator, consumes nothing. That repetition is counted, so its extraction is
 the last element of the `List`. For example, `PathMatcher("[0-9]*".r).repeat(0, Int.MaxValue)` extracts `List("12", "")` from
-`12abc` and leaves `abc` unmatched. With any smaller `max`, repetitions that consume nothing continue up to `max` times.
+`12abc` and leaves `abc` unmatched. A custom matcher that consumes nothing must return the `Path` instance it was given
+for this to work. With any smaller `max`, repetitions that consume nothing continue up to `max` times.
 The result type depends on the type of the underlying matcher:
 
 |If a `matcher` is of type | then `matcher.repeat(...)` is of type|
