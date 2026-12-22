@@ -22,7 +22,7 @@ import akka.stream.{ Attributes, KillSwitches, StreamTcpException, UniqueKillSwi
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.testkit.scaladsl.StreamTestKit
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
-import akka.testkit.TestProbe
+import akka.testkit.{ EventFilter, TestProbe }
 import akka.util.ByteString
 import org.scalatest.concurrent.ScalaFutures
 
@@ -384,54 +384,54 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    class RawSetup extends TestSetup(tls) {
+      val connectionProbe = TestProbe()
+      @volatile var connections = Seq.empty[RawHttp2Connection]
+
+      override def clientSettings: ClientConnectionSettings =
+        ClientConnectionSettings(system)
+          .mapHttp2Settings(_.withMaxPersistentAttempts(5).withBaseConnectionBackoff(Duration.Zero))
+          .withTransport(new ClientTransport {
+            override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+              Flow.fromMaterializer { (_, _) =>
+                val connection = new RawHttp2Connection()
+                connections :+= connection
+                connectionProbe.ref ! connection
+                connection.toClientFlow
+              }.mapMaterializedValue(_.flatten)
+          })
+
+      override def shutdown(): Unit = {
+        client.requestsOut.sendComplete()
+        connections.foreach(_.close())
+      }
+
+      def sendGet(id: String): Unit = {
+        client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+        client.responsesIn.request(1)
+      }
+    }
+
+    def expect502(response: HttpResponse, id: String, text: String = "The server closed the connection before delivering a response."): Unit = {
+      response.status shouldBe StatusCodes.BadGateway
+      response.attribute(requestIdAttr).get.id shouldBe id
+      Unmarshal(response.entity).to[String].futureValue shouldBe text
+    }
+
+    def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode, message: String = "was closed by peer with code"): Unit = {
+      expect502(response, id)
+      val cause = response.attribute(AttributeKeys.peerClosedStream).get
+      cause.numericErrorCode shouldBe code.id
+      cause.errorCode shouldBe code.toString
+      cause.getMessage should include(message)
+    }
+
+    def expect502WithoutCause(response: HttpResponse, id: String, text: String = "The server closed the connection before delivering a response."): Unit = {
+      expect502(response, id, text)
+      response.attribute(AttributeKeys.peerClosedStream) shouldBe None
+    }
+
     "when the server resets a stream before the response headers" should {
-      class RawSetup extends TestSetup(tls) {
-        val connectionProbe = TestProbe()
-        @volatile var connections = Seq.empty[RawHttp2Connection]
-
-        override def clientSettings: ClientConnectionSettings =
-          ClientConnectionSettings(system)
-            .mapHttp2Settings(_.withMaxPersistentAttempts(5).withBaseConnectionBackoff(Duration.Zero))
-            .withTransport(new ClientTransport {
-              override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
-                Flow.fromMaterializer { (_, _) =>
-                  val connection = new RawHttp2Connection()
-                  connections :+= connection
-                  connectionProbe.ref ! connection
-                  connection.toClientFlow
-                }.mapMaterializedValue(_.flatten)
-            })
-
-        override def shutdown(): Unit = {
-          client.requestsOut.sendComplete()
-          connections.foreach(_.close())
-        }
-
-        def sendGet(id: String): Unit = {
-          client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
-          client.responsesIn.request(1)
-        }
-      }
-
-      def expect502(response: HttpResponse, id: String): Unit = {
-        response.status shouldBe StatusCodes.BadGateway
-        response.attribute(requestIdAttr).get.id shouldBe id
-        Unmarshal(response.entity).to[String].futureValue shouldBe "The server closed the connection before delivering a response."
-      }
-
-      def expect502WithCause(response: HttpResponse, id: String, code: ErrorCode, message: String = "was closed by peer with code"): Unit = {
-        expect502(response, id)
-        val cause = response.attribute(AttributeKeys.peerClosedStream).get
-        cause.numericErrorCode shouldBe code.id
-        cause.errorCode shouldBe code.toString
-        cause.getMessage should include(message)
-      }
-
-      def expect502WithoutCause(response: HttpResponse, id: String): Unit = {
-        expect502(response, id)
-        response.attribute(AttributeKeys.peerClosedStream) shouldBe None
-      }
-
       "answer the reset request with a 502 that carries the cause and the other requests in flight without it" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
@@ -609,6 +609,51 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           val error = entity1.expectError()
           error should not be a[PeerClosedStreamException]
           error.getMessage should not include "REFUSED_STREAM"
+        }
+      }
+    }
+
+    "when a request entity fails before the response headers" should {
+      val entityFailedText = "The request entity failed before the server delivered a response."
+      val otherRequestText = "The connection was closed before the server delivered a response."
+
+      "answer only that request with a 502 that names the request entity, retry nothing and use a new connection for the next request" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          conn1.expectHeadersStreamId()
+
+          val entityOut = TestPublisher.probe[ByteString]()
+          client.sendRequest(HttpRequest(
+            method = HttpMethods.POST, uri = "/req2",
+            entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entityOut))).addAttribute(requestIdAttr, RequestId("req2")))
+          client.responsesIn.request(1)
+          conn1.expectHeadersStreamId()
+          sendGet("req3")
+          conn1.expectHeadersStreamId()
+
+          entityOut.sendNext(ByteString("abc"))
+          EventFilter.warning(pattern = "HTTP/2 Request stream for \\[stream \\d+\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+            entityOut.sendError(new RuntimeException("boom"))
+            expect502WithoutCause(client.expectResponse(), "req1", otherRequestText)
+            expect502WithoutCause(client.expectResponse(), "req2", entityFailedText)
+            expect502WithoutCause(client.expectResponse(), "req3", otherRequestText)
+          }
+          connectionProbe.expectNoMessage(100.millis)
+
+          // the new connection carries only the next requests
+          sendGet("req4")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          val response = client.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.attribute(requestIdAttr).get.id shouldBe "req4"
+          sendGet("req5")
+          conn2.expectHeadersStreamId() shouldBe streamId + 2
         }
       }
     }

@@ -9,7 +9,7 @@ import akka.annotation.InternalApi
 import akka.http.scaladsl.Http.OutgoingConnection
 import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
-import akka.http.impl.engine.http2.Http2StreamHandling.RequestStreamResetException
+import akka.http.impl.engine.http2.Http2StreamHandling.{ RequestEntityFailedException, RequestStreamResetException }
 import akka.http.scaladsl.settings.Http2ClientSettings
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.stage.TimerGraphStageLogic
@@ -73,6 +73,11 @@ private[http2] object PersistentConnection {
     HttpResponse(
       StatusCodes.BadGateway,
       entity = "The server closed the connection before delivering a response.")
+  private val requestEntityFailedResponse =
+    errorResponse.withEntity("The request entity failed before the server delivered a response.")
+  // for the other requests on a connection that the client closed because the entity of one request failed
+  private val connectionClosedResponse =
+    errorResponse.withEntity("The connection was closed before the server delivered a response.")
   private val timeoutResponse =
     HttpResponse(
       StatusCodes.GatewayTimeout,
@@ -289,7 +294,12 @@ private[http2] object PersistentConnection {
           }
           val failedResponses = ongoingRequests.map {
             case (tag, attrs) =>
-              val response = errorResponse.withAttributes(attrs)
+              val response = (cause match {
+                case Some(e: RequestEntityFailedException) =>
+                  if (e.correlationAttributes.get(associationTagKey).contains(tag)) requestEntityFailedResponse
+                  else connectionClosedResponse
+                case _ => errorResponse
+              }).withAttributes(attrs)
               resetCauses.get(tag) match {
                 case Some(e) => response.addAttribute(AttributeKeys.peerClosedStream, e)
                 case None    => response

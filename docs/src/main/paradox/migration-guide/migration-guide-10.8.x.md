@@ -165,6 +165,22 @@ Java
     });
     ```
 
+## HTTP/2 client request entity that fails before the response
+
+Since Akka HTTP 10.8.1, the HTTP/2 client closes the connection when the entity of a request fails before the server sent the response headers.
+Before, the client reset the stream, but the request never got an answer and the connection stayed open.
+
+The client still sends `RST_STREAM(INTERNAL_ERROR)` for the stream. It then sends `GOAWAY(NO_ERROR)` with last stream id `0` and fails the connection stream
+with an exception whose cause is the failure of the request entity. This is not a `PeerClosedStreamException`, because the server did not reset the stream.
+The other requests in flight on that connection get no response, and response entities that are still incomplete fail.
+
+A managed persistent connection (`managedPersistentHttp2`) answers every request in flight with a `502 Bad Gateway` response and reconnects on the next request.
+It does not retry any of the requests. The text of the response says that the request entity failed only for the request whose own entity failed.
+None of these responses has the `AttributeKeys.peerClosedStream` attribute.
+The server may have processed any of the requests in flight, so do not assume that they were not processed.
+
+A request entity that fails after the response headers arrived does not close the connection.
+
 ## Stricter HTTP/1 parsing
 
 Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 messages. This applies to the server, which parses requests, and to the client, which parses responses. Well-formed peers are not affected. Input that was accepted before and is now rejected:

@@ -2728,6 +2728,32 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           network.expectRST_STREAM(1, ErrorCode.INTERNAL_ERROR)
         }
       }
+      "keep serving other streams when entity data stream fails while its data waits for the connection window" inAssertAllStagesStopped new WaitingForResponseDataSetup {
+        network.sendWINDOW_UPDATE(TheStreamId, 10000) // enough window for the stream but not for the connection
+        entityDataOut.sendNext(bytes(70000, 0x23))
+        network.expectDATA(TheStreamId, false, Http2Protocol.InitialWindowSize)
+
+        // the data of a second response waits behind the first one
+        network.sendRequest(3, theRequest)
+        user.expectRequest() shouldBe theRequest
+        val otherEntityDataOut = TestPublisher.probe[ByteString]()
+        user.emitResponse(3, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(otherEntityDataOut))))
+        network.expectDecodedHEADERS(streamId = 3, endStream = false)
+        otherEntityDataOut.sendNext(ByteString("abc"))
+        network.expectNoBytes(100.millis)
+
+        EventFilter.warning(pattern = "HTTP/2 Response stream for \\[stream 1\\] failed with '.*'. Resetting stream\\.", occurrences = 1).intercept {
+          entityDataOut.sendError(new RuntimeException("boom"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
+        }
+
+        network.sendWINDOW_UPDATE(0, 10000)
+        network.expectDATA(3, endStream = false, ByteString("abc"))
+        otherEntityDataOut.sendNext(ByteString("def"))
+        network.expectDATA(3, endStream = false, ByteString("def"))
+        otherEntityDataOut.sendComplete()
+        network.expectDATA(3, endStream = true, ByteString.empty)
+      }
       "fail if advertised content-length doesn't match" in pending
 
       "send data frame with exactly the number of remaining connection-level window bytes even when chunk is bigger than that" inAssertAllStagesStopped new WaitingForResponseDataSetup {
