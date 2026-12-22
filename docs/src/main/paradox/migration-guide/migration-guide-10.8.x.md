@@ -119,7 +119,7 @@ A server still answers a request that carries one of these fields with `400 Bad 
 
 The server and client drop a header or trailer field that the application sets and that has an illegal name, or a value with NUL, CR, LF or a character above `U+00FF`. They remove leading and trailing spaces and tabs from the value of every field they send. A field set explicitly with a `Date`, `Server` or `User-Agent` header replaces the engine's field, but a `CustomHeader` with one of these names is dropped, as a `RawHeader` is. The same checks apply to the content type of the entity and to the `Server` and `User-Agent` values from the settings: an invalid content type or value is not sent. If several `Date` headers are set, only the first is sent. The same holds for several `Server` headers in a response and several `User-Agent` headers in a request. A `Server` header in a request and a `User-Agent` header in a response are not sent.
 
-The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR and LF in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
+The settings `illegal-response-header-name-processing-mode` and `illegal-response-header-value-processing-mode` no longer relax illegal characters in header names, or NUL, CR and LF in header values, for HTTP/2. For HTTP/1, `illegal-response-header-name-processing-mode` no longer relaxes CR, LF and NUL in header names, see [Stricter HTTP/1 parsing](#stricter-http-1-parsing).
 
 The HTTP/2 client now accepts `:status` values from 100 to 599 that are not registered status codes, and previously failed the connection. A `:status` outside 100 to 599 is malformed unless it is configured as a custom status code.
 
@@ -173,12 +173,11 @@ Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 
 * Whitespace inside the chunk size, such as `1 0`, or before it. Whitespace after the size is still accepted.
 * Chunk extensions that do not follow the RFC 9112 syntax, such as `5;a=`, `5;a;` or an unterminated quoted string. Unquoted extension values must be tokens, so values containing characters like `/` or `=` must be sent as quoted strings.
 * A `Content-Length` header value longer than `akka.http.parsing.max-header-value-length`, which includes leading zeros. The message fails with `431 Request Header Fields Too Large`, the same as other over-long header values.
-* A CR or LF in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps these characters in the name.
+* A CR, LF or NUL in a header name, including a header line that starts with a bare CR. `akka.http.parsing.illegal-response-header-name-processing-mode` set to `warn` or `ignore` no longer keeps a CR or LF in the name. A NUL caused an internal exception in these modes before.
 * A chunk size line longer than `akka.http.parsing.max-chunk-ext-length` (256 characters by default, but at least 16), including leading zeros and whitespace after the size. The limit applies to the size and whitespace before any extension. The extension has its own limit of the same length.
 * A bare CR or a tab instead of the space between the request target and the HTTP version in a request line.
 * A bare LF instead of the space between the request target and the HTTP version. The server answers with `505 HTTP Version Not Supported`, as for a request line without a version. A bare LF is still accepted as line end in the start line.
 * A bare CR in the reason phrase of a response status line.
-* A NUL byte in a header name when `akka.http.parsing.illegal-response-header-name-processing-mode` is `warn` or `ignore`. The message now fails with a parse error, where it caused an internal exception before.
 
 In the `warn` and `ignore` modes of `akka.http.parsing.illegal-response-header-value-processing-mode`, each illegal character in a header value is now replaced with a space. Before, the parser kept an illegal character in the value, or removed it when the value also contained a tab, a folded line or a multi-byte UTF-8 character.
 
