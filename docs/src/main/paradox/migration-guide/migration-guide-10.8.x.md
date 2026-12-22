@@ -186,7 +186,7 @@ When the outgoing side of an HTTP/2 stream fails after the incoming entity was c
 
 If the incoming entity was not complete, it now fails with an exception whose cause is the failure of the outgoing side. Before, such an entity also never completed.
 
-A kept entity holds its stream slot until it is read or cancelled.
+A kept entity holds its stream slot until it is read or cancelled. A `RST_STREAM` from the peer on that stream is ignored. It does not fail the entity or free the stream.
 
 ## HTTP/2 client requests above the GOAWAY last stream id fail with REFUSED_STREAM
 
@@ -328,5 +328,3 @@ A server can send a complete response and then reset the stream with `RST_STREAM
 The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS` until the response entity is read or cancelled, the same as for a response without a reset. Further `RST_STREAM` frames on that stream are ignored, whatever their error code.
 
 If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.
-
-When Akka HTTP itself resets a stream because the entity that it sends fails, a completely received entity stays readable as before. Unlike on other streams, a `RST_STREAM` from the peer is now ignored there and does not free the stream. The stream is free once the entity is read or cancelled. Before, the `RST_STREAM` failed the entity and freed the stream. This applies to the client and the server.
