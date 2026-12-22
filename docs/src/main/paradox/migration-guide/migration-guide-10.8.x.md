@@ -368,3 +368,15 @@ A server can send a complete response and then reset the stream with `RST_STREAM
 The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS` until the response entity is read or cancelled, the same as for a response without a reset. Further `RST_STREAM` frames on that stream are ignored, whatever their error code.
 
 If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.
+
+## HTTP/2 client responses with status 1xx, 204 and 304
+
+The HTTP/2 client now skips interim 1xx responses, such as 103 Early Hints, and returns the final response that follows.
+
+A 204 or 304 response has no content, but the server may end the stream in a later frame. The caller receives the response with an empty entity at once. The stream counts as open until the server ends it. If the server sends content in a DATA frame, the client resets that stream with `RST_STREAM` (`PROTOCOL_ERROR`). The connection and the other streams keep working.
+
+Before, a 1xx, 204 or 304 response that did not end the stream in the HEADERS frame failed all requests on the connection.
+
+## HTTP/2 DATA frames on stream 0
+
+Akka HTTP now treats a DATA frame with stream identifier 0 as a connection error of type `PROTOCOL_ERROR` (RFC 9113 section 6.1), in the server and in the client. Before, both ignored such a frame.

@@ -74,6 +74,7 @@ private[http] object Http2FrameParsing {
         HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
 
       case FrameType.DATA =>
+        Http2Compliance.requireNonZeroStreamId(streamId)
         val pad = Flags.PADDED.isSet(flags)
         val endStream = Flags.END_STREAM.isSet(flags)
 

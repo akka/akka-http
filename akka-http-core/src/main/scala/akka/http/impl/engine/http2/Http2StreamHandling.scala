@@ -167,19 +167,29 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    */
   private def declaredContentLength(headers: ParsedHeadersFrame, headResponse: Boolean): Long = {
     val lengths = headers.keyValuePairs.collect { case ("content-length", value: String) => value }
-    def noBody = headResponse || headers.keyValuePairs.exists {
-      case (":status", status: String) => status.startsWith("1") || status == "204" || status == "304"
-      case _                           => false
-    }
+    def noBody = headResponse || hasNoBodyStatus(headers)
     if (lengths.size != 1 || (!isServer && noBody)) -1L
     else lengths.head.toLongOption.filter(_ >= 0).getOrElse(-1L)
   }
+
+  private def hasNoBodyStatus(headers: ParsedHeadersFrame): Boolean =
+    isInterimResponse(headers) || headers.keyValuePairs.exists {
+      case (":status", status: String) => status == "204" || status == "304"
+      case _                           => false
+    }
+
+  // a repeated :status is not skipped, so that response parsing rejects it
+  private def isInterimResponse(headers: ParsedHeadersFrame): Boolean =
+    headers.keyValuePairs.exists {
+      case (":status", status: String) => status.startsWith("1") // header decompression validated the value
+      case _                           => false
+    } && headers.keyValuePairs.count(_._1 == ":status") == 1
 
   private def contentLengthException(streamId: Int, message: String): Throwable =
     new Http2Compliance.Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, message) with NoStackTrace
 
   private def sendMalformedReset(streamId: Int): Unit = {
-    debug(s"Resetting stream [$streamId] with PROTOCOL_ERROR because its DATA does not match the declared content-length")
+    debug(s"Resetting stream [$streamId] with PROTOCOL_ERROR because its DATA does not match the declared content-length or the response status allows no content")
     sendReset(streamId, ErrorCode.PROTOCOL_ERROR)
   }
   private def resetMalformed(streamId: Int): StreamState = {
@@ -275,7 +285,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   private def halfClosedLocal(buffer: IncomingStreamBuffer): StreamState =
-    if (buffer.isDiscarding) {
+    if (isServer && buffer.isDiscarding) {
       if (buffer.isDone) Closed else resetWithNoError(buffer.streamId)
     } else if (isServer && !buffer.isEndStreamReceived && !buffer.wasRead) abandonRequest(buffer)
     else HalfClosedLocal(buffer)
@@ -445,7 +455,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * Open -> IncomingCompleteAfterReset: our response failed after the peer sent endStream, RST_STREAM was sent
    *   * IncomingCompleteAfterReset -> Closed: the request entity was read or cancelled
    *
-   * Client states:
+   * Client states (a 1xx response without endStream does not change the state):
    *   * Idle -> OpenSendingData: on sending out (request) HEADERS with endStream = false
    *   * Idle -> HalfClosedLocalWaitingForPeerStream: on sending out (request) HEADERS with endStream = true
    *   * Idle -> Closed: the request cannot be rendered, no frame was sent
@@ -515,6 +525,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
               nextStateEmpty
             }
+          } else if (!isServer && isInterimResponse(frame)) this // the final response is still to come (RFC 9113 section 8.1)
+          else if (!isServer && hasNoBodyStatus(frame)) {
+            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+            // the server still has to end the stream, any content before that exceeds the length of 0
+            val buffer = new IncomingStreamBuffer(streamId, new SubSourceOutlet[Any](s"substream-out-$streamId"), declaredLength = 0)
+            buffer.expectNoContent()
+            nextStateStream(buffer)
           } else if (settings.minCollectStrictEntitySize > 0) {
             // the peer must be able to send the whole threshold, or the request would never be dispatched
             if (collectingStreamWindow > Http2Protocol.InitialWindowSize)
@@ -1069,6 +1086,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     /** Fails the entity stream and discards the rest of the request, used when the response is done before an unread request */
     def abandon(): Unit = {
       if (!outlet.isClosed) outlet.fail(Http2StreamHandling.RequestEntityAbandonedException)
+      discard()
+    }
+
+    /** For a response without content, where the entity stream is not used and only the end of the stream is awaited */
+    def expectNoContent(): Unit = {
+      outlet.complete()
       discard()
     }
 
