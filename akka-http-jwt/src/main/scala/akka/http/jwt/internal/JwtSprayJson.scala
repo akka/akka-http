@@ -37,7 +37,7 @@ import java.time.Clock
  */
 @InternalApi
 private[jwt] trait JwtSprayJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C] {
-  protected def parse(value: String): JsObject = value.parseJson.asJsObject
+  protected def parse(value: String): JsObject = value.parseJson(JwtSprayJson.ParserSettings).asJsObject
 
   protected def stringify(value: JsObject): String = value.compactPrint
 
@@ -55,6 +55,10 @@ private[jwt] trait JwtSprayJsonParser[H, C] extends JwtJsonCommon[JsObject, H, C
 @InternalApi
 private[jwt] object JwtSprayJson extends JwtSprayJson(Clock.systemUTC) {
   def apply(clock: Clock): JwtSprayJson = new JwtSprayJson(clock)
+
+  // Headers and claims are shallow in practice. The parser and printer recurse once per level,
+  // so a limit below the spray-json default of 1000 also fits threads with small stacks.
+  private[internal] val ParserSettings = JsonParserSettings.default.withMaxDepth(64)
 }
 
 /** INTERNAL API */
