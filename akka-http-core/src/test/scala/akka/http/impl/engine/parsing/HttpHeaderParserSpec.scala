@@ -18,7 +18,8 @@ import akka.http.scaladsl.model.headers._
 import akka.http.impl.model.parser.CharacterClasses
 import akka.http.impl.util._
 import akka.http.scaladsl.settings.ParserSettings.{ IllegalResponseHeaderNameProcessingMode, IllegalResponseHeaderValueProcessingMode }
-import akka.testkit.EventFilter
+import akka.event.Logging
+import akka.testkit.{ EventFilter, TestProbe }
 
 abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaSpecWithMaterializer(
   """
@@ -357,7 +358,6 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
         illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Ignore)
     ) {
       parseLine(s" Connection: close${newLine}x")
-      parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
     }
 
@@ -367,8 +367,34 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
         illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Warn)
     ) {
       parseLine(s" Connection: close${newLine}x")
-      parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
+    }
+
+    "reject whitespace between a header name and the colon in all modes" in {
+      for {
+        mode <- Seq(IllegalResponseHeaderNameProcessingMode.Error, IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore)
+        line <- Seq("Connection : close", "Content-Length\t: 5", "X-A \t: v", "X-A  : v", " : v")
+      } new TestSetup(parserSettings = createParserSettings(system, illegalResponseHeaderNameProcessingMode = mode)) {
+        withClue(s"mode $mode line '${line.replace("\t", "<TAB>")}': ") {
+          val error = the[ParsingException] thrownBy parseLine(s"$line${newLine}x")
+          error.info.summary should startWith("Illegal character")
+          error.info.summary should endWith("in header name")
+          // the parser still works afterwards
+          parseLine(s"X-A: v${newLine}x")._2 shouldEqual RawHeader("X-A", "v")
+        }
+      }
+    }
+
+    "not warn about whitespace before the colon when the header line is rejected" in new TestSetup(
+      parserSettings = createParserSettings(actorSystem = system, illegalResponseHeaderNameProcessingMode = IllegalResponseHeaderNameProcessingMode.Warn)
+    ) {
+      val probe = TestProbe()(system)
+      system.eventStream.subscribe(probe.ref, classOf[Logging.Warning])
+      a[ParsingException] should be thrownBy parseLine(s"X-A\t: v${newLine}x")
+      parseLine(s"X A: v${newLine}x")._2 shouldEqual RawHeader("X A", "v")
+      // the first warning is the one for the accepted line
+      probe.expectMsgType[Logging.Warning].message shouldEqual "Header key contains illegal character ' '"
+      system.eventStream.unsubscribe(probe.ref)
     }
 
     Seq(IllegalResponseHeaderNameProcessingMode.Warn, IllegalResponseHeaderNameProcessingMode.Ignore).foreach { nameMode =>

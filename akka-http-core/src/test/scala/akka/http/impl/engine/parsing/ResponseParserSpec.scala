@@ -701,6 +701,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
           }
       }
 
+      "whitespace between a header name and the colon in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("Content-Length : 5", "Content-Length\t: 5", "Server : x"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\t", "<TAB>")} split=$split: ") {
+              firstOutput(s"HTTP/1.1 200 OK${newLine}$h${newLine}${newLine}hello", split) should matchPattern {
+                case MessageStartError(_, ErrorInfo(summary, _)) if summary.contains("in header name") =>
+              }
+            }
+          }
+      }
+
       "a bare CR in a header value in the error mode" in new Test {
         for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
           withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {

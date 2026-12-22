@@ -1112,6 +1112,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           }
       }
 
+      "with whitespace between a header name and the colon in every name mode" in {
+        import ParserSettings.IllegalResponseHeaderNameProcessingMode.{ Error, Ignore, Warn }
+        for (m <- Seq(Error, Warn, Ignore); h <- Seq("Content-Length : 5", "Content-Length\t: 5", "Transfer-Encoding : chunked", "X-A : v"); split <- Seq(false, true))
+          new Test {
+            override protected def parserSettings: ParserSettings =
+              super.parserSettings.withIllegalResponseHeaderNameProcessingMode(m)
+            withClue(s"mode $m header ${h.replace("\t", "<TAB>")} split=$split: ") {
+              firstOutput(s"POST / HTTP/1.1${newLine}Host: x${newLine}$h${newLine}${newLine}hello", split) should matchPattern {
+                case MessageStartError(BadRequest, ErrorInfo(summary, _)) if summary.contains("in header name") =>
+              }
+            }
+          }
+      }
+
       "with a bare CR in a header value in the error mode" in new Test {
         for (name <- Seq("X-A", "Content-Type", "Content-Length"); v <- Seq("v\rContent-Length: 5", "5\rX: y", "\rX: y"); split <- Seq(false, true))
           withClue(s"header $name value ${v.replace("\r", "<CR>")} split=$split: ") {
@@ -1370,6 +1384,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           super.parserSettings.withIllegalResponseHeaderNameProcessingMode(ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
         Seq(s"POST /hdr HTTP/1.1\r\nHost: x\r\n\rContent-Length: 34\r\n\r\n${"x" * 34}") should generalRawMultiParseTo(
           Left(MessageStartError(BadRequest, ErrorInfo("Illegal character '\\r' in header name"))))
+      }
+
+      "a request with whitespace before the colon of a header, without parsing its body as a request, when illegal header names are ignored" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withIllegalResponseHeaderNameProcessingMode(ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
+        val body = "GET /body HTTP/1.1\r\nHost: x\r\n\r\n"
+        Seq(s"POST /hdr HTTP/1.1\r\nHost: x\r\nContent-Length : ${body.length}\r\n\r\n$body") should generalRawMultiParseTo(
+          Left(MessageStartError(BadRequest, ErrorInfo("Illegal character ' ' in header name"))))
       }
 
       "a header line without a colon followed by another header line when illegal header names are ignored" in new Test {
