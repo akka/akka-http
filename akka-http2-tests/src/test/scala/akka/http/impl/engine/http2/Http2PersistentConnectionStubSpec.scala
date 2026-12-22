@@ -8,7 +8,7 @@ import akka.Done
 import akka.http.impl.engine.http2.client.PersistentConnection
 import akka.http.impl.util.AkkaSpecWithMaterializer
 import akka.http.scaladsl.Http
-import akka.http.scaladsl.model.{ AttributeKey, ContentTypes, HttpEntity, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes }
 import akka.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
 import akka.stream.{ KillSwitches, UniqueKillSwitch }
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
@@ -16,6 +16,7 @@ import akka.stream.testkit.scaladsl.{ StreamTestKit, TestSink, TestSource }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
 import akka.testkit.{ EventFilter, TestProbe }
 import akka.util.ByteString
+import org.reactivestreams.Publisher
 import org.scalatest.concurrent.ScalaFutures
 
 import java.net.InetSocketAddress
@@ -521,6 +522,85 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
 
           requestsOut.sendComplete()
           responsesIn.expectComplete()
+        }
+      }
+    }
+
+    "the connection is drained after a GOAWAY without having received a request" should {
+      class Setup(settings: Http2ClientSettings = ClientConnectionSettings(system).http2Settings) {
+        val connections = TestProbe()
+        @volatile var connected: Future[Http.OutgoingConnection] = Future.successful(established)
+        val connectionFlow = Flow.fromSinkAndSourceMat(Sink.asPublisher[HttpRequest](false), TestSource[HttpResponse]()) { (requests, responses) =>
+          connections.ref ! ((requests, responses))
+          connected
+        }
+        val requestsOut = TestPublisher.probe[HttpRequest]()
+        val responsesIn = TestSubscriber.probe[HttpResponse]()
+        Source.fromPublisher(requestsOut)
+          .via(PersistentConnection.managedConnection(connectionFlow, settings))
+          .runWith(Sink.fromSubscriber(responsesIn))
+
+        responsesIn.request(1)
+        requestsOut.sendNext(HttpRequest())
+
+        def expectRequest(): (HttpRequest, TestPublisher.Probe[HttpResponse]) = {
+          val (requests, responses) = connections.expectMsgType[(Publisher[HttpRequest], TestPublisher.Probe[HttpResponse])]
+          val received = TestSubscriber.probe[HttpRequest]()
+          requests.subscribe(received)
+          (received.requestNext(), responses)
+        }
+
+        def signal(responses: TestPublisher.Probe[HttpResponse], signal: PersistentConnection.GoAwaySignal): Unit =
+          responses.sendNext(HttpResponse().addAttribute(PersistentConnection.goAwaySignalKey, signal))
+
+        def drain(responses: TestPublisher.Probe[HttpResponse]): Unit = {
+          signal(responses, PersistentConnection.GoAwayReceived)
+          signal(responses, PersistentConnection.Drained(receivedRequests = 0))
+          responses.sendComplete()
+        }
+      }
+
+      "send it again over a new connection" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          drain(expectRequest()._2)
+
+          val (request, responses) = expectRequest()
+          responses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(request.attributes))
+          responsesIn.expectNext().status shouldBe StatusCodes.Accepted
+
+          requestsOut.sendComplete()
+          responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer it with a 502 that carries REFUSED_STREAM after it was sent four times" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          (1 to 4).foreach(_ => drain(expectRequest()._2))
+
+          val response = responsesIn.expectNext()
+          response.status shouldBe StatusCodes.BadGateway
+          response.attribute(AttributeKeys.peerClosedStream).get.errorCode shouldBe "REFUSED_STREAM"
+          connections.expectNoMessage(100.millis)
+
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer it with a 503 and fail the stream when no connection can be made after the request stream completed" in StreamTestKit.assertAllStagesStopped {
+        new Setup(ClientConnectionSettings(system).http2Settings.withBaseConnectionBackoff(Duration.Zero)) {
+          val (_, responses) = expectRequest()
+          connected = Future.failed(new RuntimeException("refused"))
+          requestsOut.sendComplete()
+
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            drain(responses)
+            responsesIn.expectNext().status shouldBe StatusCodes.ServiceUnavailable
+            responsesIn.expectError().getMessage shouldBe "Connection failed after 5 attempts"
+          }
+          (1 to 5).foreach(_ => connections.expectMsgType[Any])
+          connections.expectNoMessage(100.millis)
         }
       }
     }
