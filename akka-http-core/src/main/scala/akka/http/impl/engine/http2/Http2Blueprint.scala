@@ -271,8 +271,12 @@ private[http] object Http2Blueprint {
           val response = handler(req)
 
           req.attribute(Http2.streamId) match {
-            case Some(streamIdHeader) => response.map(_.addAttribute(Http2.streamId, streamIdHeader)) // add stream id attribute when request had it
-            case None                 => response
+            case Some(streamIdHeader) => // add stream id attribute when request had it
+              response.map { r =>
+                val withStreamId = r.addAttribute(Http2.streamId, streamIdHeader)
+                if (req.method == HttpMethods.HEAD) withStreamId.addAttribute(Http2.headResponse, ()) else withStreamId
+              }
+            case None => response
           }
         }.flatten
       }

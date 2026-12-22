@@ -399,3 +399,9 @@ Before, a 1xx, 204 or 304 response that did not end the stream in the HEADERS fr
 ## HTTP/2 DATA frames on stream 0
 
 Akka HTTP now treats a DATA frame with stream identifier 0 as a connection error of type `PROTOCOL_ERROR` (RFC 9113 section 6.1), in the server and in the client. Before, both ignored such a frame.
+
+## HTTP/2 responses to HEAD requests
+
+The HTTP/2 server now answers a HEAD request with the response headers only (RFC 9110 section 9.3.2), as the HTTP/1 server already did.
+If the route returns an entity, its content type and content length are sent, and a streamed entity is cancelled. Trailers are not sent.
+Before, the server sent the entity as DATA frames. Some clients and proxies, such as Envoy, treat that as a protocol error and reset the stream.

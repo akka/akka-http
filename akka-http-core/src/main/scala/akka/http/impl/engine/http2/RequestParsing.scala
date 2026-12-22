@@ -31,7 +31,7 @@ private[http2] object RequestParsing {
   sealed trait ParseRequestResult
   final case class OkRequest(request: HttpRequest) extends ParseRequestResult
   /** `data` is the request entity of the rejected request, which has to be cancelled */
-  final case class BadRequest(info: ErrorInfo, streamId: Int, status: StatusCode)(val data: Option[Source[Any, Any]]) extends ParseRequestResult
+  final case class BadRequest(info: ErrorInfo, streamId: Int, status: StatusCode)(val data: Option[Source[Any, Any]], val isHead: Boolean) extends ParseRequestResult
 
   private[http2] class UriTooLongException(info: ErrorInfo) extends ParsingException(info)
 
@@ -84,6 +84,11 @@ private[http2] object RequestParsing {
     }
 
     { subStream =>
+      def isHead: Boolean = subStream.initialHeaders.keyValuePairs.exists {
+        case (":method", HttpMethods.HEAD | "HEAD") => true
+        case _                                      => false
+      }
+
       def createRequest(
         method:          HttpMethod,
         scheme:          String,
@@ -206,7 +211,7 @@ private[http2] object RequestParsing {
         subStream.initialHeaders.headerParseErrorDetails match {
           case Some(error) =>
             // header errors already found in decompression
-            BadRequest(error.info, subStream.streamId, statusFor(error))(subStream.data.toOption)
+            BadRequest(error.info, subStream.streamId, statusFor(error))(subStream.data.toOption, isHead)
           case None =>
             val incomingHeaders = subStream.initialHeaders.keyValuePairs.toIndexedSeq
             if (incomingHeaders.size > serverSettings.parserSettings.maxHeaderCount)
@@ -215,7 +220,7 @@ private[http2] object RequestParsing {
         }
       } catch {
         // the model ParsingException thrown by parseError
-        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, statusFor(bre))(subStream.data.toOption)
+        case bre: ParsingException => BadRequest(bre.info, subStream.streamId, statusFor(bre))(subStream.data.toOption, isHead)
       }
     }
   }

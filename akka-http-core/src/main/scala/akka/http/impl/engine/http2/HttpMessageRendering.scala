@@ -38,6 +38,8 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
     headerPairs += ":status" -> response.status.intValue.toString
   }
 
+  protected override def omitContent(response: HttpResponse): Boolean = response.attribute(Http2.headResponse).isDefined
+
   override lazy val peerIdHeader: Option[(String, String)] = settings.serverHeader.map(h => h.lowercaseName -> h.value)
 
 }
@@ -71,6 +73,8 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
   protected def nextStreamId(r: R): Int
   protected def initialHeaderPairs(r: R): VectorBuilder[(String, String)]
   protected def peerIdHeader: Option[(String, String)]
+  /** Whether only the headers are sent. The entity still determines the content headers. */
+  protected def omitContent(r: R): Boolean = false
   protected def dateHeaderRendering: DateHeaderRendering
 
   def apply(r: R): Http2SubStream = {
@@ -85,10 +89,11 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     HttpMessageRendering.renderHeaders(r.headers, headerPairs, peerIdHeader, log, isServer = r.isResponse, shouldRenderAutoHeaders = true, dateHeaderRendering)
 
     val streamId = nextStreamId(r)
-    val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
+    val headersOnly = omitContent(r)
+    val headersFrame = ParsedHeadersFrame(streamId, endStream = headersOnly || r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
       r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers, log)) match {
-        case Some(pairs) if pairs.nonEmpty =>
+        case Some(pairs) if pairs.nonEmpty && !headersOnly =>
           OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, pairs, None, None))
         case _ => OptionVal.None
       }
