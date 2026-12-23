@@ -436,6 +436,24 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
   private var lastStreamIdOfGoAway = Int.MaxValue // of the GOAWAY that the client received
 
+  /**
+   * Ends all client streams after the server closed the connection. A completely received response entity stays readable,
+   * its stream closes once it is read or cancelled. Everything else is shut down.
+   */
+  def endStreamsAfterServerClosed(): Unit = updateAllStates({
+    case Open(buffer, outStream) if buffer.isEndStreamReceived =>
+      outStream.cancelStream()
+      IncomingCompleteAfterReset(buffer)
+    case HalfClosedLocal(buffer) if buffer.isEndStreamReceived => IncomingCompleteAfterReset(buffer)
+    case kept: IncomingCompleteAfterReset                      => kept
+    case other =>
+      other.shutdown()
+      Closed
+  }, "endStreamsAfterServerClosed")
+
+  /** The amount of received data that is not read yet */
+  protected def unreadData: Int = totalBufferedData
+
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
@@ -496,6 +514,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
    *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
    *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
+   *
+   * Client states when the server closes the connection:
+   *   * OpenSendingData, HalfClosedLocalWaitingForPeerStream, HalfClosedRemoteSendingData -> Closed
+   *   * Open, HalfClosedLocal -> Closed: endStream was not received, the response entity fails
+   *   * Open, HalfClosedLocal -> IncomingCompleteAfterReset: endStream was received
+   *   * IncomingCompleteAfterReset -> Closed: the response entity was read or cancelled, or no entity was read within the idle-timeout
    */
   sealed abstract class StreamState { self: Product =>
     def handle(event: StreamFrameEvent): StreamState
@@ -999,10 +1023,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
-   * The peer sent all of its data before the stream was reset or refused by a GOAWAY. The reset was sent because the
-   * outgoing side failed, or received as RST_STREAM(NO_ERROR) after a complete response. The buffered data stays
-   * available to the entity until it is read or cancelled, then the stream is closed. The stream counts as active
-   * until then.
+   * The peer sent all of its data before the stream was reset or refused by a GOAWAY, or before the server closed the
+   * connection. The reset was sent because the outgoing side failed, or received as RST_STREAM(NO_ERROR) after a
+   * complete response. The buffered data stays available to the entity until it is read or cancelled, then the stream
+   * is closed. The stream counts as active until then.
    */
   case class IncomingCompleteAfterReset(buffer: IncomingStreamBuffer) extends ReceivingDataWithBuffer(Closed) {
     override def handle(event: StreamFrameEvent): StreamState = event match {
@@ -1519,10 +1543,15 @@ private[http2] object Http2StreamHandling {
   val StreamClosedException = new IllegalStateException("The HTTP/2 stream was reset because the peer sent a DATA or HEADERS frame after END_STREAM") with NoStackTrace
   val InvalidWindowUpdateException = new IllegalStateException("The HTTP/2 stream was reset because the peer sent a WINDOW_UPDATE with an increment of 0") with NoStackTrace
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
+  val ResponseIncompleteAfterServerClosedException =
+    new IllegalStateException("The server closed the HTTP/2 connection before the response was complete") with NoStackTrace
+  val UnreadEntityAfterServerClosedException =
+    new IllegalStateException("The server closed the HTTP/2 connection and no response entity was read within akka.http.client.idle-timeout") with NoStackTrace
 
   /**
    * The server reset the stream of a request before the response headers, or refused it with a GOAWAY, or the client
    * reset the stream after an invalid WINDOW_UPDATE before the response headers (`resetByClient`).
+   * The client also refuses a request that it takes after the server closed the connection.
    * Carries the correlation attributes of that request, and for a GOAWAY of all refused requests as `refusedRequests`.
    */
   final class RequestStreamResetException(

@@ -400,6 +400,31 @@ The stream keeps counting against the server's `SETTINGS_MAX_CONCURRENT_STREAMS`
 
 If the first `RST_STREAM` has another error code, or arrives before the response is complete, the response entity still fails. On the server, a `RST_STREAM` from the client still fails a request entity that is not fully read, also with `NO_ERROR`.
 
+## HTTP/2 client: server closes the connection
+
+When the server closes the connection, the HTTP/2 client now keeps a response readable if it was completely received.
+Before, the client dropped the data that the application had not read yet, and the response entity completed without it.
+Complete responses can still fail if the connection is reset, or closes in the middle of an HTTP/2 frame.
+With `akka.http.client.stream-cancellation-delay = 0`, complete responses can also fail, for example over TLS.
+Refused requests can then fail without the `REFUSED_STREAM` cause.
+The `completion-timeout` no longer drops responses that wait for the caller after all streams are done.
+
+The setting `akka.http.client.idle-timeout` limits how long the client keeps such entities.
+The limit covers all kept entities of a connection together: an entity that is not read stays available while the application reads another one.
+If the application reads none of them, they fail between one and two times the `idle-timeout` after the last read.
+With `idle-timeout = infinite` there is no limit. The client then keeps the received data in memory until the application reads or cancels the entity.
+
+A response entity that is not complete now fails with an exception.
+Before, it completed normally, so the application could not detect that data was missing.
+
+The managed persistent client fails requests without a response as before.
+If complete responses still wait for the caller, these requests fail after the caller has taken the waiting responses.
+Otherwise they fail at once. They do not wait until the kept entities are read.
+
+While responses wait for the caller, the client can still take one more request from the application.
+The client does not send it, and refuses it with `REFUSED_STREAM`. The managed persistent client answers it with a `502` response.
+A plain connection flow fails its response stream with `RequestStreamResetException`, after the waiting responses.
+
 ## HTTP/2 client responses with status 1xx, 204 and 304
 
 The HTTP/2 client now skips interim 1xx responses, such as 103 Early Hints, and returns the final response that follows.

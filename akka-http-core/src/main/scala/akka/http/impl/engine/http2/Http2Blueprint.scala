@@ -144,7 +144,7 @@ private[http] object Http2Blueprint {
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     telemetry.client atop
       httpLayerClient(masterHttpHeaderParser, settings, log) atop
-      clientDemux(settings.http2Settings, masterHttpHeaderParser) atop
+      clientDemux(settings.http2Settings, masterHttpHeaderParser, settings.idleTimeout) atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings) atop
       framingClient(log) atop
@@ -230,8 +230,8 @@ private[http] object Http2Blueprint {
    * Creates substreams for every stream and manages stream state machines
    * and handles priorization (TODO: later)
    */
-  def clientDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser): BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
-    BidiFlow.fromGraph(new Http2ClientDemux(settings, masterHttpHeaderParser))
+  def clientDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser, idleTimeout: Duration): BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
+    BidiFlow.fromGraph(new Http2ClientDemux(settings, masterHttpHeaderParser, idleTimeout))
 
   /**
    * Translation between substream frames and Http messages (both directions)

@@ -406,10 +406,17 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         connections.foreach(_.close())
       }
 
-      def sendGet(id: String): Unit = {
+      def sendGetWithoutDemand(id: String): Unit =
         client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+      def sendGet(id: String): Unit = {
+        sendGetWithoutDemand(id)
         client.responsesIn.request(1)
       }
+    }
+
+    def expectOk(response: HttpResponse, id: String): Unit = {
+      response.status shouldBe StatusCodes.OK
+      response.attribute(requestIdAttr).get.id shouldBe id
     }
 
     def expect502(response: HttpResponse, id: String, text: String = "The server closed the connection before delivering a response."): Unit = {
@@ -678,15 +685,13 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       "deliver the responses received before the GOAWAY when the caller takes them one at a time" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
-          def sendWithoutDemand(id: String): Unit =
-            client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
           sendGet("req1")
           val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
           conn1.doHandshake()
           val streamId1 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req2")
+          sendGetWithoutDemand("req2")
           val streamId2 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req3")
+          sendGetWithoutDemand("req3")
           val streamId3 = conn1.expectHeadersStreamId()
 
           conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
@@ -727,6 +732,120 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           error should not be a[PeerClosedStreamException]
           error.getMessage should not include "REFUSED_STREAM"
         }
+      }
+    }
+
+    "when the server closes the connection" should {
+      "keep a complete response readable, answer the other request with a 502 and use a new connection for the next request" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          val response1 = client.expectResponse()
+          response1.attribute(requestIdAttr).get.id shouldBe "req1"
+          conn1.fromServer.sendComplete()
+
+          val response2 = client.expectResponse()
+          response2.status shouldBe StatusCodes.BadGateway
+          response2.attribute(requestIdAttr).get.id shouldBe "req2"
+
+          sendGet("req3")
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          conn2.sendHEADERS(conn2.expectHeadersStreamId(), endStream = true, Seq(RawHeader(":status", "200")))
+          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req3"
+
+          Unmarshal(response1.entity).to[String].futureValue shouldBe "hello"
+        }
+      }
+
+      // The close arrives before the default stream-cancellation-delay has passed since the GOAWAY.
+      "deliver a complete response that waits for the caller when the close follows a GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          conn1.fromServer.sendComplete()
+
+          expectOk(client.expectResponse(), "req1")
+          expectOk(client.expectResponse(), "req2")
+        }
+      }
+      "deliver a complete response that waits for the caller and the REFUSED_STREAM cause when the close follows a GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          sendGetWithoutDemand("req3")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          conn1.fromServer.sendComplete()
+
+          expectOk(client.expectResponse(), "req1")
+          expectOk(client.expectResponse(), "req2")
+          expect502WithCause(client.expectResponse(), "req3", ErrorCode.REFUSED_STREAM)
+        }
+      }
+    }
+
+    "when the server closes a plain connection right after a GOAWAY" should {
+      def endRequestSide(endConnection: TestPublisher.Probe[ByteString] => Unit): TestSetup = {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          // long enough that the end of the connection arrives before the cancellation takes effect
+          override def clientSettings: ClientConnectionSettings = super.clientSettings.withStreamCancellationDelay(1.second)
+
+          val requests = TestPublisher.probe[HttpRequest]()
+          val responses = TestSubscriber.probe[HttpResponse]()
+          Source.fromPublisher(requests)
+            .via(Http().connectionTo("localhost").withClientConnectionSettings(clientSettings).http2WithPriorKnowledge())
+            .runWith(Sink.fromSubscriber(responses))
+          responses.ensureSubscription()
+          requests.sendNext(HttpRequest())
+          val conn = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn.doHandshake()
+          val streamId = conn.expectHeadersStreamId()
+
+          conn.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          conn.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
+          Thread.sleep(200) // a failure would overtake frames that are still buffered
+          endConnection(conn.fromServer)
+
+          responses.requestNext().status shouldBe StatusCodes.OK
+          responses.expectComplete()
+          requests.expectCancellation()
+          // read the rest of the output, so that the stages complete instead of being cancelled one delay at a time
+          conn.frameProbe.plainDataProbe.request(Long.MaxValue)
+        }
+      }
+
+      "end the request side and deliver the waiting response" inAssertAllStagesStopped {
+        endRequestSide(_.sendComplete())
+      }
+      "do the same when the connection fails instead" inAssertAllStagesStopped {
+        endRequestSide(_.sendError(new StreamTcpException("connection was reset")))
       }
     }
 
