@@ -923,6 +923,19 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       response.attribute(requestIdAttr).get.id shouldBe "request-1"
     }
 
+    "answer a waiting request with 503 and complete when the request stream completes and connecting keeps failing" inAssertAllStagesStopped new TestSetup(tls) {
+      override def clientSettings: ClientConnectionSettings = super.clientSettings
+        .withTransport(ClientTransport.withCustomResolver((_, _) => Future.successful(new InetSocketAddress("example.invalid", 80))))
+        .mapHttp2Settings(_.withMaxPersistentAttempts(0).withBaseConnectionBackoff(Duration.Zero))
+
+      client.sendRequest(HttpRequest().addAttribute(requestIdAttr, RequestId("request-1")))
+      client.requestsOut.sendComplete()
+      val response = client.expectResponse()
+      response.status shouldBe StatusCodes.ServiceUnavailable
+      response.attribute(requestIdAttr) shouldBe Some(RequestId("request-1"))
+      client.responsesIn.expectComplete()
+    }
+
     "not hammer the service with reconnects when backoff is enabled" in new TestSetup(tls) {
       val probe = TestProbe()
       override def clientSettings: ClientConnectionSettings =
