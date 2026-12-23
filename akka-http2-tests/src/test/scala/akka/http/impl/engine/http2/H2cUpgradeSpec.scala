@@ -65,7 +65,7 @@ class H2cUpgradeSpec extends AkkaSpecWithMaterializer("""
       testDeclined(encode(Seq((SETTINGS_INITIAL_WINDOW_SIZE, -1))))
     }
 
-    "respond to an upgraded HEAD request with the headers only" in {
+    "respond to an upgraded HEAD request with the headers only, and to a GET with the entity" in {
       Seq(false, true).foreach { transparentHead =>
         val serverSettings = ServerSettings(system).withTransparentHeadRequests(transparentHead)
         val binding = Http2().bindAndHandleAsync(
@@ -79,6 +79,11 @@ class H2cUpgradeSpec extends AkkaSpecWithMaterializer("""
           val frameProbe = upgrade(binding, "HEAD", encode(Nil))
           frameProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
           frameProbe.expectHeaderBlock(1, endStream = true)
+
+          val getProbe = upgrade(binding, "GET", encode(Nil))
+          getProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
+          getProbe.expectHeaderBlock(1, endStream = false)
+          getProbe.expectDATA(1, endStream = true, ByteString("hello"))
         } finally binding.unbind().futureValue
       }
     }

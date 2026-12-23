@@ -130,7 +130,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         multiplexer.pushControlFrame(stream.initialHeaders)
 
         if (stream.initialHeaders.endStream) {
-          discardOutgoing(stream) // the entity of a response to a HEAD request
+          discardOutgoing(stream) // the entity is not sent, such as for a response to a HEAD request
           updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes, isHeadRequest(stream)), "handleOutgoingCreatedAndFinished")
         } else {
           val outStream = OutStream(stream)

@@ -404,4 +404,6 @@ Akka HTTP now treats a DATA frame with stream identifier 0 as a connection error
 
 The HTTP/2 server now answers a HEAD request with the response headers only (RFC 9110 section 9.3.2), as the HTTP/1 server already did.
 If the route returns an entity, its content type and content length are sent, and a streamed entity is cancelled. Trailers are not sent.
+Error responses that the server creates itself, such as `400` and `414`, are also sent without content to a HEAD request.
+This also holds for a HEAD request upgraded with h2c when `transparent-head-requests` is on.
 Before, the server sent the entity as DATA frames. Some clients and proxies, such as Envoy, treat that as a protocol error and reset the stream.

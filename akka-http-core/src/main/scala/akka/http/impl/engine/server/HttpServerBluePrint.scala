@@ -60,7 +60,7 @@ import scala.util.Failure
  */
 @InternalApi
 private[http] object HttpServerBluePrint {
-  /** Marks a HEAD request that is passed on as a GET, because of `transparent-head-requests` */
+  /** Marks an upgrade request that was a HEAD and is passed on as a GET, because of `transparent-head-requests` */
   private[http] val transparentHeadRequest = AttributeKey[Unit]("x-transparent-head-request")
 
   def apply(settings: ServerSettings, log: LoggingAdapter, isSecureConnection: Boolean, dateHeaderRendering: DateHeaderRendering): Http.ServerLayer =
@@ -148,7 +148,9 @@ private[http] object HttpServerBluePrint {
           val entity = createEntity(entityCreator) withSizeLimit settings.parserSettings.maxContentLength
           val httpRequest = {
             val request = HttpRequest(effectiveMethod, uri, effectiveHeaders, entity, protocol).withAttributes(attrs)
-            if (effectiveMethod == method) request else request.addAttribute(transparentHeadRequest, ())
+            // only an upgrade to HTTP/2 needs the mark, so other requests are left as they were
+            if (effectiveMethod == method || !hdrs.exists(_.isInstanceOf[headers.Upgrade])) request
+            else request.addAttribute(transparentHeadRequest, ())
           }
 
           val effectiveHttpRequest = if (settings.remoteAddressAttribute) {

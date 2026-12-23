@@ -84,9 +84,10 @@ private[http2] object RequestParsing {
     }
 
     { subStream =>
+      // header decompression stores :method as an HttpMethod
       def isHead: Boolean = subStream.initialHeaders.keyValuePairs.exists {
-        case (":method", HttpMethods.HEAD | "HEAD") => true
-        case _                                      => false
+        case (":method", HttpMethods.HEAD) => true
+        case _                             => false
       }
 
       def createRequest(
