@@ -643,6 +643,38 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
+      "reconnect without a warning when the server sends GOAWAY before the connection is reported as established" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        val reportEstablished = Promise[Unit]()
+        new RawSetup {
+          override def clientSettings: ClientConnectionSettings = {
+            val settings = super.clientSettings
+            settings.withTransport(new ClientTransport {
+              override def connectTo(host: String, port: Int, s: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+                settings.transport.connectTo(host, port, s).mapMaterializedValue { connected =>
+                  if (reportEstablished.isCompleted) connected
+                  else reportEstablished.future.flatMap(_ => connected)(system.dispatcher)
+                }
+            })
+          }
+
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake()
+          conn1.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          Thread.sleep(100) // let the client handle the GOAWAY first
+          reportEstablished.success(())
+
+          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn2.doHandshake()
+          val streamId = conn2.expectHeadersStreamId()
+          conn2.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          val response = client.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.attribute(requestIdAttr).get.id shouldBe "req1"
+        }
+      }
+
       "deliver the responses received before the GOAWAY when the caller takes them one at a time" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
@@ -741,6 +773,35 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           conn2.expectHeadersStreamId() shouldBe streamId + 2
         }
       }
+    }
+
+    "reconnect when the connection is closed before it is reported as established" inAssertAllStagesStopped new TestSetup(tls) {
+      val tcpConnected = TestProbe()
+      val reportEstablished = Promise[Unit]()
+      override def clientSettings: ClientConnectionSettings = {
+        val settings = super.clientSettings
+        settings.withTransport(new ClientTransport {
+          override def connectTo(host: String, port: Int, s: ClientConnectionSettings)(implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+            settings.transport.connectTo(host, port, s).mapMaterializedValue { connected =>
+              connected.foreach(tcpConnected.ref ! _)(system.dispatcher)
+              reportEstablished.future.flatMap(_ => connected)(system.dispatcher)
+            }
+        })
+      }
+
+      client.sendRequest(HttpRequest(uri = "/ping").addAttribute(requestIdAttr, RequestId("request-1")))
+      client.responsesIn.request(1)
+      tcpConnected.expectMsgType[Http.OutgoingConnection]
+
+      killConnection()
+      Thread.sleep(100) // let the connection stream fail first
+      reportEstablished.success(())
+
+      val serverRequest = server.expectRequest()
+      server.sendResponseFor(serverRequest, HttpResponse(entity = "pong"))
+      val response = client.expectResponse()
+      Unmarshal(response.entity).to[String].futureValue shouldBe "pong"
+      response.attribute(requestIdAttr).get.id shouldBe "request-1"
     }
 
     "not hammer the service with reconnects when backoff is enabled" in new TestSetup(tls) {
