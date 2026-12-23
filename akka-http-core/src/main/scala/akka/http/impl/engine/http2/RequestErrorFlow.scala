@@ -52,7 +52,8 @@ private[http2] final class RequestErrorFlow extends GraphStage[BidiShape[HttpRes
           case notOk: RequestParsing.BadRequest =>
             // the rejected request is not passed on, so nobody else will read or cancel its entity
             notOk.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
-            emit(responseOut, HttpResponse(notOk.status, entity = notOk.info.summary).addAttribute(Http2.streamId, notOk.streamId))
+            val response = HttpResponse(notOk.status, entity = notOk.info.summary).addAttribute(Http2.streamId, notOk.streamId)
+            emit(responseOut, if (notOk.isHead) response.addAttribute(Http2.headResponse, ()) else response)
             pull(requestIn)
         }
       }

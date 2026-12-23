@@ -178,8 +178,9 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
             // no END_STREAM on the HEADERS, so the request carries an entity
             network.sendHEADERS(badStream, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
-            network.expectDecodedResponseHEADERSPairs(badStream, endStream = false).head should ===(":status" -> "400")
-            network.expectDATAFrame(badStream)
+            val isHead = method == "HEAD" // answered without content
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = isHead).head should ===(":status" -> "400")
+            if (!isHead) network.expectDATAFrame(badStream)
             // the client has not ended its side of the stream, so the server resets it after the response
             network.expectRST_STREAM(badStream, ErrorCode.NO_ERROR)
 
@@ -188,6 +189,55 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             user.emitResponse(goodStream, HttpResponse())
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
+      }
+      "respond without content to a HEAD request with a header error found in decompression" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        def head(path: String, extra: (String, String)*) =
+          Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> path) ++ extra
+        val malformed = Seq(
+          "414" -> head("/" + "a".repeat(maxUriLength)),
+          "400" -> head("/", "X-Upper" -> "value"),
+          "400" -> head("/", "content-length" -> "abc"),
+          "400" -> head("/", "connection" -> "close"))
+        user.requestIn.request(1)
+        malformed.zipWithIndex.foreach {
+          case ((status, headerPairs), idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendHEADERS(badStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = true).head should ===(":status" -> status)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders("/")))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
+      "answer a HEAD request with the headers of the response only and cancel its entity" inAssertAllStagesStopped new TestSetup with HandlerFunctionSupport {
+        val streamed = TestPublisher.probe[ByteString]()
+        val entities = Map[String, ResponseEntity](
+          "/strict" -> HttpEntity("hello"),
+          "/default" -> HttpEntity(ContentTypes.`application/octet-stream`, 1000, Source.fromPublisher(streamed)),
+          "/chunked" -> HttpEntity(ContentTypes.`application/octet-stream`, Source.repeat(ByteString("abc"))),
+          "/empty" -> HttpEntity.Empty)
+        override def handler: HttpRequest => Future[HttpResponse] = req =>
+          Future.successful(HttpResponse(entity = entities(req.uri.path.toString))
+            .addAttribute(AttributeKeys.trailer, Trailer(RawHeader("x-trailer", "value") :: Nil)))
+
+        def expectHeadResponse(streamId: Int, path: String): Map[String, String] = {
+          network.sendRequest(streamId, HttpRequest(HttpMethods.HEAD, "https://example.com" + path))
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = true).toMap
+        }
+        expectHeadResponse(1, "/strict").get("content-length") should ===(Some("5"))
+        expectHeadResponse(3, "/default").get("content-length") should ===(Some("1000"))
+        streamed.expectCancellation()
+        expectHeadResponse(5, "/chunked").get("content-length") should ===(None)
+        expectHeadResponse(7, "/empty")(":status") should ===("200")
+
+        // no DATA or trailers in between, and a GET on the same connection still gets them
+        network.sendRequest(9, HttpRequest(HttpMethods.GET, "https://example.com/strict"))
+        network.expectDecodedResponseHEADERSPairs(9, endStream = false).head should ===(":status" -> "200")
+        network.expectDATA(9, endStream = false, ByteString("hello"))
+        network.expectDecodedResponseHEADERSPairs(9, endStream = true) should ===(Seq("x-trailer" -> "value"))
       }
       "reset only the stream of a response whose content-type cannot be rendered" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         def withParam(value: String) =

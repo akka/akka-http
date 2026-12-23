@@ -105,8 +105,9 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
         if (decoder.endHeaderBlock())
           headerLimitExceeded(s"Decoded header list for stream $streamId exceeded configured maximum of ${http2Settings.maxHeaderListSize} bytes")
         else parseError match {
-          // push details further and let RequestErrorFlow handle responding with bad request
-          case Some(_) => push(eventsOut, ParsedHeadersFrame(streamId, endStream, Seq.empty, prioInfo, parseError))
+          // push details further and let RequestErrorFlow handle responding with bad request,
+          // keeping only :method, which decides whether the error response has content
+          case Some(_) => push(eventsOut, ParsedHeadersFrame(streamId, endStream, headers.result().filter(_._1 == ":method"), prioInfo, parseError))
           case None    => push(eventsOut, ParsedHeadersFrame(streamId, endStream, headers.result(), prioInfo, None))
         }
       } catch {

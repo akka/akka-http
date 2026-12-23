@@ -287,6 +287,8 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 private[http] object Http2 extends ExtensionId[Http2Ext] with ExtensionIdProvider {
 
   val streamId = AttributeKey[Int]("x-http2-stream-id")
+  /** Marks the response to a HEAD request, which is sent without content (RFC 9110 section 9.3.2) */
+  private[http2] val headResponse = AttributeKey[Unit]("x-http2-head-response")
 
   override def get(system: ActorSystem): Http2Ext = super.get(system)
   override def get(system: ClassicActorSystemProvider): Http2Ext = super.get(system)

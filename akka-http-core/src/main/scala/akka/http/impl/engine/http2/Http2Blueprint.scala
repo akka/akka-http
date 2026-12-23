@@ -14,7 +14,7 @@ import akka.http.impl.engine.http2.framing.{ FrameRenderer, Http2FrameParsing, R
 import akka.http.impl.engine.http2.hpack.{ HeaderCompression, HeaderDecompression }
 import akka.http.impl.engine.parsing.HttpHeaderParser
 import akka.http.impl.engine.rendering.DateHeaderRendering
-import akka.http.impl.engine.server.ServerTerminator
+import akka.http.impl.engine.server.{ HttpServerBluePrint, ServerTerminator }
 import akka.http.impl.util.LogByteStringTools.logTLSBidiBySetting
 import akka.http.impl.util.StreamUtils
 import akka.http.scaladsl.model._
@@ -271,8 +271,15 @@ private[http] object Http2Blueprint {
           val response = handler(req)
 
           req.attribute(Http2.streamId) match {
-            case Some(streamIdHeader) => response.map(_.addAttribute(Http2.streamId, streamIdHeader)) // add stream id attribute when request had it
-            case None                 => response
+            case Some(streamIdHeader) => // add stream id attribute when request had it
+              // a transparent HEAD request only comes from an h2c upgrade, as stream 1
+              val isHead = req.method == HttpMethods.HEAD ||
+                (streamIdHeader == 1 && req.attribute(HttpServerBluePrint.transparentHeadRequest).isDefined)
+              response.map { r =>
+                val withStreamId = r.addAttribute(Http2.streamId, streamIdHeader)
+                if (isHead) withStreamId.addAttribute(Http2.headResponse, ()) else withStreamId
+              }
+            case None => response
           }
         }.flatten
       }
