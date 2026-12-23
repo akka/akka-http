@@ -244,6 +244,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       override def isUpgraded: Boolean = upgraded
 
+      // A managed persistent connection is told about a GOAWAY, so that it can send requests on another connection
+      private val managed = inheritedAttributes.get[PersistentConnection.Managed]
+
       override protected def logSource: Class[_] = if (isServer) classOf[Http2ServerDemux] else classOf[Http2ClientDemux]
 
       // cache debug state at the beginning to avoid that this has to be queried all the time
@@ -256,6 +259,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       // Set when the CLIENT receives a GOAWAY from the server (as opposed to the server sending one).
       // In this case we do not need to flush pending outgoing data before closing.
       private var clientReceivedGoAway: Boolean = false
+      private var receivedRequests: Int = 0
       private var remoteSettingsReceived: Boolean = false
       private val terminateCallback = getAsyncCallback[FiniteDuration](triggerTermination)
       override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
@@ -472,11 +476,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               // Server-initiated graceful shutdown: stop creating new streams and close
               // this connection once all in-progress streams (id <= lastStreamId) complete.
               debug(s"Received GOAWAY from server with lastStreamId=$lastStreamId. Will close connection after in-progress streams complete.")
+              managed.foreach(_.report(PersistentConnection.GoAwayReceived(receivedRequests)))
               terminating = true
               lastIdBeforeTermination = lastStreamId
               goAwayGracePeriodElapsed = true
               clientReceivedGoAway = true
-              refuseStreamsAbove(lastStreamId, errorCode)((id, attrs) => refusedRequests :+= (id -> attrs))
+              refuseStreamsAbove(lastStreamId, errorCode)(refuseRequest)
               completeIfDone()
 
             case e =>
@@ -523,6 +528,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       // Requests the server refused with a GOAWAY, failed once the streams up to and including the last stream id are done.
       // Once substreamOut is completed and delivered, the failure cannot be reported any more and the requests are dropped.
       private var refusedRequests = Vector.empty[(Int, Map[AttributeKey[_], _])]
+
+      /** A managed connection gets each refusal at once. */
+      private def refuseRequest(streamId: Int, correlationAttributes: Map[AttributeKey[_], _]): Unit =
+        managed match {
+          case Some(connection) => connection.report(PersistentConnection.Refused(streamId, correlationAttributes))
+          case None             => refusedRequests :+= (streamId -> correlationAttributes)
+        }
 
       private def refusedStreamFailure: Throwable = {
         val (streamId, attrs) = refusedRequests.head
@@ -615,7 +627,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       setHandler(substreamIn, new InHandler {
         def onPush(): Unit = {
           val sub = grab(substreamIn)
-          if (clientReceivedGoAway || serverClosed) {
+          receivedRequests += 1
+          if (clientReceivedGoAway && managed.isDefined) {
+            // the request must not open a stream above the last stream id (RFC 9113 section 6.8)
+            // the stage knows from the reported count that it can send this one again, so its entity stays untouched
+            completeIfDone()
+          } else if (clientReceivedGoAway || serverClosed) {
             // the request must not open a stream above the last stream id (RFC 9113 section 6.8) or on a closed connection
             discardOutgoing(sub)
             refusedRequests :+= (sub.streamId -> sub.correlationAttributes)
@@ -638,11 +655,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           if (serverClosed) completeIfDone() // the connection owner is done, response entities may still be read
           else if (!isServer && terminating) {
             ex match {
-              case _: PersistentConnection.ConnectionBrokenException =>
+              case _: PersistentConnection.ConnectionBrokenException if activeStreamCount() == 0 =>
                 // PersistentConnection.onDisconnected() signals graceful teardown via this exception.
                 // All streams are done and the stage is already completing — finish cleanly.
                 debug(s"Received expected upstream failure during graceful GOAWAY shutdown: ${ex.getMessage}")
                 completeStage()
+              case _: PersistentConnection.ConnectionBrokenException =>
+                // fail the response entities that are still open, completing would truncate them
+                debug(s"Connection closed with open streams during graceful GOAWAY shutdown: ${ex.getMessage}")
+                super.onUpstreamFailure(ex)
               case _ =>
                 // Unexpected failure type during termination — propagate rather than hiding it.
                 warning(s"Unexpected upstream failure type during graceful GOAWAY shutdown, propagating: $ex")
