@@ -66,6 +66,9 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
 
             try {
               RequestParsing.validateFieldName(name)
+              // checked here so that it also covers the headers that don't go through the HTTP/1 header parser
+              if (value.length > parserSettings.maxHeaderValueLength)
+                RequestParsing.headerValueTooLong(parserSettings.maxHeaderValueLength)
               RequestParsing.validateFieldValue(name, value)
               name match {
                 case "content-type"   => handle(ContentType.parse(name, value, parserSettings))

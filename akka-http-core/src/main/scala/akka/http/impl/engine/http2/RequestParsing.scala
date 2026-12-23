@@ -302,6 +302,11 @@ private[http2] object RequestParsing {
   private[http2] def uriTooLong(maxUriLength: Int): Nothing =
     throw new UriTooLongException(ErrorInfo(s"URI length exceeds the configured limit of $maxUriLength characters")) with NoStackTrace
 
+  private[http2] def headerValueTooLong(maxHeaderValueLength: Int): Nothing =
+    throw new HeaderParsingException(
+      ErrorInfo(s"HTTP header value exceeds the configured limit of $maxHeaderValueLength characters"),
+      StatusCodes.RequestHeaderFieldsTooLarge) with NoStackTrace
+
   private def parseError(summary: String): Nothing =
     throw new ParsingException(ErrorInfo(s"Malformed request: $summary")) with NoStackTrace
 
