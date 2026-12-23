@@ -444,7 +444,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       outStream.cancelStream()
       IncomingCompleteAfterReset(buffer)
     case HalfClosedLocal(buffer) if buffer.isEndStreamReceived => IncomingCompleteAfterReset(buffer)
-    case complete: IncomingCompleteAfterReset                  => complete
+    case kept: IncomingCompleteAfterReset                      => kept
     case other =>
       other.shutdown()
       Closed

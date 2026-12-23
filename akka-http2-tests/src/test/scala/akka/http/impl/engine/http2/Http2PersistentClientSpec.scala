@@ -779,9 +779,12 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
     }
 
     "when the server closes a plain connection right after a GOAWAY" should {
-      "end the request side after the waiting responses are delivered" inAssertAllStagesStopped {
+      def endRequestSide(endConnection: TestPublisher.Probe[ByteString] => Unit): TestSetup = {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
+          // long enough that the end of the connection arrives before the cancellation takes effect
+          override def clientSettings: ClientConnectionSettings = super.clientSettings.withStreamCancellationDelay(1.second)
+
           val requests = TestPublisher.probe[HttpRequest]()
           val responses = TestSubscriber.probe[HttpResponse]()
           Source.fromPublisher(requests)
@@ -795,13 +798,23 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
 
           conn.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
           conn.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
-          conn.fromServer.sendComplete()
+          Thread.sleep(200) // a failure would overtake frames that are still buffered
+          endConnection(conn.fromServer)
           requests.expectNoMessage(500.millis)
 
           responses.requestNext().status shouldBe StatusCodes.OK
           responses.expectComplete()
           requests.expectCancellation()
+          // read the rest of the output, so that the stages complete instead of being cancelled one delay at a time
+          conn.frameProbe.plainDataProbe.request(Long.MaxValue)
         }
+      }
+
+      "end the request side after the waiting responses are delivered" inAssertAllStagesStopped {
+        endRequestSide(_.sendComplete())
+      }
+      "do the same when the connection fails instead" inAssertAllStagesStopped {
+        endRequestSide(_.sendError(new StreamTcpException("connection was reset")))
       }
     }
 

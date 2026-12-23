@@ -391,6 +391,8 @@ If the first `RST_STREAM` has another error code, or arrives before the response
 
 When the server closes the connection, the HTTP/2 client now keeps a response readable if it was completely received.
 Before, the client dropped the data that the application had not read yet, and the response entity completed without it.
+With `akka.http.client.stream-cancellation-delay = 0`, complete responses can still fail, for example over TLS.
+The `completion-timeout` no longer drops responses that wait for the caller after all streams are done.
 
 The setting `akka.http.client.idle-timeout` limits how long the client keeps such entities.
 The limit covers all kept entities of a connection together: an entity that is not read stays available while the application reads another one.
@@ -405,7 +407,8 @@ If complete responses still wait for the caller, these requests fail after the c
 Otherwise they fail at once. They do not wait until the kept entities are read.
 
 While responses wait for the caller, the connection can still receive one more request.
-The client refuses it with `REFUSED_STREAM`, and the managed persistent client answers it with a `502` response.
+The client refuses it with `REFUSED_STREAM`. The managed persistent client answers it with a `502` response.
+A plain connection flow fails its response stream with `RequestStreamResetException`, after the waiting responses.
 
 ## HTTP/2 client responses with status 1xx, 204 and 304
 

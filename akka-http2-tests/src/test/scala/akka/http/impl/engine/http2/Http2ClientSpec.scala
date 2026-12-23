@@ -2261,16 +2261,22 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
           entity.expectUtf8EncodedString(data)
           entity.expectComplete()
         }
-        /** Reads one chunk every 500 ms until the entity completes. */
-        def expectSlowlyReadEntity(entity: ByteStringSinkProbe, data: String): Unit = {
+        /** Reads one chunk per `pause` until the entity completes. */
+        def expectSlowlyReadEntity(entity: ByteStringSinkProbe, data: String, pause: FiniteDuration = 500.millis): Unit = {
           data.grouped(2).foreach { chunk =>
-            Thread.sleep(500)
+            Thread.sleep(pause.toMillis)
             entity.expectUtf8EncodedString(chunk)
           }
           entity.expectComplete()
         }
       }
 
+      "stop when the server closes an idle connection" inAssertAllStagesStopped new TestSetup with NetProbes {
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+        user.responseIn.expectSubscriptionAndComplete()
+        user.requestOut.expectCancellation()
+      }
       "keep a complete response readable that was not read yet" inAssertAllStagesStopped new TwoGetsInFlight {
         sendCompleteResponse(1, "abcdef")
         val response = user.expectResponse()
@@ -2365,13 +2371,12 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         user.responseIn.expectComplete()
         expectEntity(response, "abcdef")
       }
-      "keep waiting responses for longer than the completion-timeout when the close follows a GOAWAY and the request side completed" inAssertAllStagesStopped new TwoGetsInFlight {
+      "keep waiting responses for longer than the completion-timeout after a GOAWAY when the request side completed" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.mapHttp2Settings(_.withCompletionTimeout(500.millis))
         user.requestOut.sendComplete()
         sendStatus(1, 204, endStream = true)
         sendStatus(3, 204, endStream = true)
         network.sendFrame(GoAwayFrame(3, ErrorCode.NO_ERROR))
-        network.fromNet.sendComplete()
         Thread.sleep(1000)
 
         user.expectResponse().status shouldBe StatusCodes.NoContent
@@ -2398,11 +2403,12 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       }
       "keep an entity that is read for longer than the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.withIdleTimeout(1.second)
-        sendCompleteResponse(1, "abcdefghijkl")
+        val data = "abcdefghijklmnopqrstuvwx"
+        sendCompleteResponse(1, data)
         val response = user.expectResponse()
         network.fromNet.sendComplete()
         user.responseIn.expectComplete()
-        expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), "abcdefghijkl")
+        expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), data, pause = 200.millis)
       }
       "keep an entity that is read for longer than the ping-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(500.millis))
