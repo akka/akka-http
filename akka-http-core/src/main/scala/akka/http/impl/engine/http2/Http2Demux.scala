@@ -545,6 +545,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         if (!isClosed(substreamOut)) endBothSidesAfterBuffered {
           if (refusedRequests.nonEmpty) fail(substreamOut, refusedStreamFailure) else complete(substreamOut)
         }
+        streamsAbortedWith = Http2StreamHandling.ResponseIncompleteAfterServerClosedException
         endStreamsAfterServerClosed()
         completeIfDone()
         unreadDataAtLastCheck = unreadData

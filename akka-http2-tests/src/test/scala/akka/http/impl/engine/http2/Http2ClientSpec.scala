@@ -2246,7 +2246,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
     }
 
     "handle the server closing the connection" should {
-      val connectionClosedMessage = "The HTTP/2 connection was shut down while the request was still ongoing"
+      val connectionClosedMessage = "The server closed the HTTP/2 connection before the response was complete"
 
       // two GET requests, chunks of 2 bytes so that a response entity can be partly read, and no window updates for small DATA frames
       abstract class TwoGetsInFlight extends TwoRequestsInFlight(Get("/first")) {
@@ -2400,7 +2400,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         user.responseIn.expectComplete()
         entity.expectUtf8EncodedString("cd") // reading after the close only postpones the limit
         entity.expectError().getMessage shouldBe
-          "The server closed the HTTP/2 connection and no response entity was read within the idle-timeout"
+          "The server closed the HTTP/2 connection and no response entity was read within akka.http.client.idle-timeout"
       }
       "keep an entity that is read for longer than the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.withIdleTimeout(1.second)
@@ -2410,6 +2410,18 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         network.fromNet.sendComplete()
         user.responseIn.expectComplete()
         expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), data, pause = 200.millis)
+      }
+      "keep an unread entity while another one is read for longer than the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.withIdleTimeout(1.second)
+        val data = "abcdefghijklmnopqrstuvwx"
+        sendCompleteResponse(1, data)
+        sendCompleteResponse(3, "yz")
+        val first = user.expectResponse()
+        val second = user.expectResponse()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        expectSlowlyReadEntity(ByteStringSinkProbe(first.entity.dataBytes), data, pause = 200.millis)
+        expectEntity(second, "yz")
       }
       "keep an entity that is read for longer than the ping-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(500.millis))

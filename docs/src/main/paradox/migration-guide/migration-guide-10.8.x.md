@@ -391,7 +391,9 @@ If the first `RST_STREAM` has another error code, or arrives before the response
 
 When the server closes the connection, the HTTP/2 client now keeps a response readable if it was completely received.
 Before, the client dropped the data that the application had not read yet, and the response entity completed without it.
-With `akka.http.client.stream-cancellation-delay = 0`, complete responses can still fail, for example over TLS.
+Complete responses can still fail if the connection is reset, or closes in the middle of an HTTP/2 frame.
+With `akka.http.client.stream-cancellation-delay = 0`, complete responses can also fail, for example over TLS.
+Refused requests can then fail without the `REFUSED_STREAM` cause.
 The `completion-timeout` no longer drops responses that wait for the caller after all streams are done.
 
 The setting `akka.http.client.idle-timeout` limits how long the client keeps such entities.
