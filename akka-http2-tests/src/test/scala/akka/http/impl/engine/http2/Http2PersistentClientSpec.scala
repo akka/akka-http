@@ -778,6 +778,33 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
     }
 
+    "when the server closes a plain connection right after a GOAWAY" should {
+      "end the request side after the waiting responses are delivered" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          val requests = TestPublisher.probe[HttpRequest]()
+          val responses = TestSubscriber.probe[HttpResponse]()
+          Source.fromPublisher(requests)
+            .via(Http().connectionTo("localhost").withClientConnectionSettings(clientSettings).http2WithPriorKnowledge())
+            .runWith(Sink.fromSubscriber(responses))
+          responses.ensureSubscription()
+          requests.sendNext(HttpRequest())
+          val conn = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn.doHandshake()
+          val streamId = conn.expectHeadersStreamId()
+
+          conn.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          conn.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
+          conn.fromServer.sendComplete()
+          requests.expectNoMessage(500.millis)
+
+          responses.requestNext().status shouldBe StatusCodes.OK
+          responses.expectComplete()
+          requests.expectCancellation()
+        }
+      }
+    }
+
     "when a request entity fails before the response headers" should {
       val entityFailedText = "The request entity failed before the server delivered a response."
       val otherRequestText = "The connection was closed before the server delivered a response."

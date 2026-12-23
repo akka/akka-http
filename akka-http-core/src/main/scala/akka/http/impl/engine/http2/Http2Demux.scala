@@ -356,15 +356,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       private var streamsAbortedWith: Throwable = null
       private val abortConnectionCallback = getAsyncCallback[(Throwable, Throwable)] { case (cause, streamsCause) => abortConnection(cause, streamsCause) }
 
-      private def cancelAndIgnoreEnd[T](in: Inlet[T]): Unit =
+      private def cancelAndIgnoreEnd[T](in: Inlet[T], onEnd: () => Unit = () => ()): Unit =
         if (!isClosed(in)) {
           cancel(in)
           // With a non-zero `stream-cancellation-delay` the cancellation takes effect late. Until then, upstream failure or
-          // completion would terminate the stage and drop a queued GOAWAY or undelivered responses, so ignore both.
+          // completion would terminate the stage and drop a queued GOAWAY or undelivered responses, so don't let them.
           setHandler(in, new InHandler {
             override def onPush(): Unit = ()
-            override def onUpstreamFinish(): Unit = ()
-            override def onUpstreamFailure(ex: Throwable): Unit = ()
+            override def onUpstreamFinish(): Unit = onEnd()
+            override def onUpstreamFailure(ex: Throwable): Unit = onEnd()
           })
         }
 
@@ -540,10 +540,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         cancelTimer(ConfigurablePing.Tick)
         cancelTimer(CompletionTimeout)
         // The end is reported without waiting for the entities, so that the other requests are answered at once.
-        // The request side stays open until then, so that the connection owner does not fail buffered responses.
-        if (!isClosed(substreamOut) && !bufferedSubStreamOutput.completed) bufferedSubStreamOutput.endAfterBuffered {
+        if (!isClosed(substreamOut) && !bufferedSubStreamOutput.completed) endBothSidesAfterBuffered {
           if (refusedRequests.nonEmpty) fail(substreamOut, refusedStreamFailure) else complete(substreamOut)
-          cancelAndIgnoreEnd(substreamIn)
         }
         endStreamsAfterServerClosed()
         completeIfDone()
@@ -553,6 +551,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           case _ =>
         }
       }
+
+      /** The request side stays open until then, so that the connection owner does not fail buffered responses. */
+      private def endBothSidesAfterBuffered(endResponses: => Unit): Unit =
+        bufferedSubStreamOutput.endAfterBuffered {
+          endResponses
+          cancelAndIgnoreEnd(substreamIn)
+        }
 
       private def completeIfDone(): Unit =
         if (serverClosed) {
@@ -576,7 +581,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           if (isServer)
             completeStage()
           else {
-            cancelAndIgnoreEnd(frameIn)
+            // a close by the server within the stream-cancellation-delay also ends the request side
+            cancelAndIgnoreEnd(frameIn, () => endBothSidesAfterBuffered(complete(substreamOut)))
             complete(frameOut)
 
             // Using complete here (instead of a simpler `completeStage`) will make sure the buffer can be
