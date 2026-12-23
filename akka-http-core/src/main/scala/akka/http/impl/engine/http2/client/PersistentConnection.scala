@@ -41,7 +41,10 @@ private[http2] object PersistentConnection {
   private final val MaxResends = 3
 
   /** Marks the connection flow of a managed connection, its demux then sends [[GoAwaySignal]]s as responses */
-  private[http2] case object Managed extends Attributes.Attribute
+  private[http2] final class Managed extends Attributes.Attribute {
+    /** Completed when the connection takes no more requests, its demux then closes it once its streams have ended */
+    val recycle = Promise[Unit]()
+  }
 
   private[http2] sealed trait GoAwaySignal
   /** The server sent a GOAWAY, the connection takes no more requests */
@@ -71,6 +74,9 @@ private[http2] object PersistentConnection {
    * When the server sends a GOAWAY:
    *  * new requests go to a new connection, the old one delivers its remaining responses until the server is done with it
    *  * refused requests are sent again on the new connection, if their entity can be sent again
+   *
+   * A connection that reaches its max age or max requests takes no more requests once its requests are answered.
+   * It is closed when its response entities have ended.
    *
    * Error reporting logic when connection breaks while requests are running:
    *  * generate error responses with 502 status code
@@ -132,7 +138,7 @@ private[http2] object PersistentConnection {
     val shape: FlowShape[HttpRequest, HttpResponse] = FlowShape(requestIn, responseOut)
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new TimerGraphStageLogic(shape) with StageLogging {
       private var currentState: State = _
-      // connections that got a GOAWAY and still deliver responses
+      // connections that take no more requests and still deliver responses
       private var retired: Set[Connected] = Set.empty
       private var toResend: Queue[Pending] = Queue.empty
       private var bufferedResponses: Queue[HttpResponse] = Queue.empty
@@ -241,10 +247,11 @@ private[http2] object PersistentConnection {
         val responseIn = new SubSinkInlet[HttpResponse]("PersistentConnection.responseIn")
         val connection = Promise[OutgoingConnection]()
 
-        become(new Connecting(connection.future, requestOut, responseIn, connectsLeft.map(_ - 1), lastEmbargo))
+        val managed = new Managed
+        become(new Connecting(connection.future, requestOut, responseIn, managed, connectsLeft.map(_ - 1), lastEmbargo))
 
         connection.completeWith(Source.fromGraph(requestOut.source)
-          .viaMat(connectionFlow.addAttributes(Attributes(Managed)))(Keep.right)
+          .viaMat(connectionFlow.addAttributes(Attributes(managed)))(Keep.right)
           .toMat(responseIn.sink)(Keep.left)
           .run()(subFusingMaterializer))
       }
@@ -297,6 +304,7 @@ private[http2] object PersistentConnection {
         connected:    Future[OutgoingConnection],
         requestOut:   SubSourceOutlet[HttpRequest],
         responseIn:   SubSinkInlet[HttpResponse],
+        managed:      Managed,
         connectsLeft: Option[Int],
         lastEmbargo:  FiniteDuration
       ) extends Pausing {
@@ -333,7 +341,7 @@ private[http2] object PersistentConnection {
         def connectionEstablished(): Unit = {
           log.debug("HTTP/2 persistent connection established")
           if (maxConnectionAge > Duration.Zero) scheduleOnce(ConnectionMaxAgeReached, maxConnectionAge)
-          val newState = new Connected(requestOut, responseIn, connectsLeft, lastEmbargo)
+          val newState = new Connected(requestOut, responseIn, managed, connectsLeft, lastEmbargo)
           become(newState)
           newState.dispatchNext()
         }
@@ -378,6 +386,7 @@ private[http2] object PersistentConnection {
       class Connected(
         requestOut:   SubSourceOutlet[HttpRequest],
         responseIn:   SubSinkInlet[HttpResponse],
+        managed:      Managed,
         connectsLeft: Option[Int],
         lastEmbargo:  FiniteDuration
       ) extends State {
@@ -397,7 +406,7 @@ private[http2] object PersistentConnection {
             response.attribute(goAwaySignalKey) match {
               case Some(signal) =>
                 signal match {
-                  case GoAwayReceived => retire()
+                  case GoAwayReceived => handleGoAway()
                   case Refused(streamId, wasSent) =>
                     response.attribute(associationTagKey).flatMap(ongoingRequests.get).foreach { pending =>
                       ongoingRequests -= pending.tag
@@ -451,14 +460,18 @@ private[http2] object PersistentConnection {
         }
 
         /** Stops sending requests on this connection. Its request side stays open, completing it limits the time for the responses. */
-        private def retire(): Unit =
+        private def retire(): Unit = {
+          if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
+          retired += this
+          become(Unconnected)
+          if (isClosed(requestIn)) completeRequests()
+          sendWaiting()
+        }
+
+        private def handleGoAway(): Unit =
           if (isCurrent) {
             log.debug("HTTP/2 persistent connection got a GOAWAY, using a new connection for further requests")
-            if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
-            retired += this
-            become(Unconnected)
-            if (isClosed(requestIn)) completeRequests()
-            sendWaiting()
+            retire()
           }
 
         private def resendUnreceived(received: Int): Unit = {
@@ -569,7 +582,8 @@ private[http2] object PersistentConnection {
 
         def recycleNow(): Unit = {
           log.debug("HTTP/2 persistent connection recycling after {} requests", requestsServed)
-          onDisconnected(None)
+          managed.recycle.trySuccess(())
+          retire()
         }
 
         // a request that is sent again may have taken the demand, the new one then stays in the slot

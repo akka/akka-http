@@ -1077,6 +1077,52 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           shutdown()
         }
       }
+
+      "limit the time for the entity by the completion timeout once the request stream has completed" in {
+        assume(!tls, "one variant is enough")
+        new RecycleSetup(_.withPersistentConnectionMaxRequests(1).withCompletionTimeout(500.millis)) {
+          client.sendRequest(HttpRequest(uri = "/stream").addAttribute(requestIdAttr, RequestId("stream")))
+          client.responsesIn.request(1)
+          server.expectRequest().sendResponseWithEntityStream()
+          val entityIn = client.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+          entityIn.request(1)
+
+          client.requestsOut.sendComplete()
+          entityIn.expectNoMessage(200.millis)
+          entityIn.expectError()
+          client.responsesIn.expectComplete()
+          server.binding.terminate(100.millis).futureValue
+        }
+      }
+
+      "close the recycled connection once its entity has ended, also after a GOAWAY from the server" in {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          override def clientSettings: ClientConnectionSettings =
+            super.clientSettings.mapHttp2Settings(_.withPersistentConnectionMaxRequests(1))
+
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val (_, entity1) = client.expectResponseWithStream()
+          conn1.expectGoAwayErrorCode() shouldBe Http2Protocol.ErrorCode.NO_ERROR
+
+          sendGet("req2")
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          entity1.expectUtf8EncodedString("hello")
+          entity1.expectComplete()
+
+          conn1.fromServer.expectCancellation()
+          connectionProbe.expectNoMessage(100.millis)
+          shutdown()
+        }
+      }
     }
 
     "not leak any stages if completed" should {

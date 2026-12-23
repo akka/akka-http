@@ -242,7 +242,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       override def isUpgraded: Boolean = upgraded
 
       // A managed persistent connection is told about a GOAWAY, so that it can send requests on another connection
-      private val managed = inheritedAttributes.get[PersistentConnection.Managed.type].isDefined
+      private val managedConnection = inheritedAttributes.get[PersistentConnection.Managed]
+      private val managed = managedConnection.isDefined
+      // Set when the managed connection sends no more requests, so this one closes once its streams have ended
+      private var recycled: Boolean = false
+      private val recycleCallback = getAsyncCallback[Unit] { _ =>
+        recycled = true
+        if (!isClosed(frameOut)) multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString("Connection recycled.")))
+        completeIfDone()
+      }
 
       override protected def logSource: Class[_] = if (isServer) classOf[Http2ServerDemux] else classOf[Http2ClientDemux]
 
@@ -325,6 +333,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
         // both client and server must send a settings frame as first frame
         multiplexer.pushControlFrame(SettingsFrame(initialLocalSettings))
+
+        managedConnection.foreach(_.recycle.future.foreach(recycleCallback.invoke)(ExecutionContext.parasitic))
 
         pingState.tickInterval().foreach(interval =>
           // to limit overhead rather than constantly rescheduling a timer and looking at system time we use a constant timer
@@ -544,7 +554,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         else completeIfStreamsDone()
 
       private def completeIfStreamsDone(): Unit = {
-        val noMoreOutgoingStreams = (terminating || isClosed(substreamIn)) && activeStreamCount() == 0
+        val noMoreOutgoingStreams = (terminating || recycled || isClosed(substreamIn)) && activeStreamCount() == 0
         // When the client received GOAWAY from the server, skip the data-flush requirement:
         // the server is closing the connection so flushing our pending outgoing data is pointless.
         def allOutgoingDataFlushed = isClosed(frameOut) || multiplexer.hasFlushedAllData || clientReceivedGoAway
@@ -607,7 +617,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           }
 
         override def onUpstreamFailure(ex: Throwable): Unit =
-          if (!isServer && terminating) {
+          if (!isServer && (terminating || recycled)) {
             ex match {
               case _: PersistentConnection.ConnectionBrokenException =>
                 // PersistentConnection.onDisconnected() signals graceful teardown via this exception.
