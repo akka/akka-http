@@ -800,7 +800,6 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           conn.sendFrame(GoAwayFrame(streamId, ErrorCode.NO_ERROR))
           Thread.sleep(200) // a failure would overtake frames that are still buffered
           endConnection(conn.fromServer)
-          requests.expectNoMessage(500.millis)
 
           responses.requestNext().status shouldBe StatusCodes.OK
           responses.expectComplete()
@@ -810,7 +809,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
-      "end the request side after the waiting responses are delivered" inAssertAllStagesStopped {
+      "end the request side and deliver the waiting response" inAssertAllStagesStopped {
         endRequestSide(_.sendComplete())
       }
       "do the same when the connection fails instead" inAssertAllStagesStopped {

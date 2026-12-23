@@ -2393,11 +2393,12 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       }
       "fail a kept response entity that is not read within the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.withIdleTimeout(1.second)
-        sendCompleteResponse(1, "abcdef")
+        sendCompleteResponse(1, "abcdefghij")
         val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
         entity.expectUtf8EncodedString("ab")
         network.fromNet.sendComplete()
         user.responseIn.expectComplete()
+        entity.expectUtf8EncodedString("cd") // reading after the close only postpones the limit
         entity.expectError().getMessage shouldBe
           "The server closed the HTTP/2 connection and no response entity was read within the idle-timeout"
       }
