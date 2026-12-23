@@ -181,6 +181,18 @@ The server may have processed any of the requests in flight, so do not assume th
 
 A request entity that fails after the response headers arrived does not close the connection.
 
+## HTTP/2 managed persistent client and a completed request stream
+
+Since Akka HTTP 10.8.1, a managed persistent connection (`managedPersistentHttp2`) keeps a request that waits for a connection when the request stream completes.
+It sends the request once a connection is established, and completes after the response.
+Before, the managed flow completed without a response for that request.
+
+With the default `max-persistent-attempts = 0`, the client then makes at most five more connection attempts.
+With a limit, it uses the attempts that are left.
+When the attempts are used up, the waiting request gets a `503 Service Unavailable` response and the managed flow fails.
+So `Source.single(request)` through a managed persistent connection to a server that cannot be reached now ends with a failed stream.
+A source signals completion only after its last request has been pulled. While a request with more requests behind it waits, the client keeps trying without a limit, as before.
+
 ## Stricter HTTP/1 parsing
 
 Akka HTTP 10.8.1 follows RFC 9110 and RFC 9112 more closely when parsing HTTP/1 messages. This applies to the server, which parses requests, and to the client, which parses responses. Well-formed peers are not affected. Input that was accepted before and is now rejected:

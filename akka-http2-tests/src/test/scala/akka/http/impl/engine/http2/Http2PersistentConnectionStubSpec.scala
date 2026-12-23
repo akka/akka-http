@@ -401,6 +401,48 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         }
       }
 
+      "count the attempts made before the request stream completed when there is no limit" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withBaseConnectionBackoff(Duration.Zero)) {
+          responsesIn.request(1)
+          send(1)
+          for (_ <- 1 to 2) expectConnection().connected.failure(new RuntimeException("boom"))
+          val third = expectConnection()
+          requestsOut.sendComplete()
+          responsesIn.expectNoMessage(100.millis)
+
+          EventFilter.warning(message = "HTTP/2 persistent connection failed after 7 attempts, giving up", occurrences = 1).intercept {
+            third.connected.failure(new RuntimeException("boom"))
+            for (_ <- 1 to 4) expectConnection().connected.failure(new RuntimeException("boom"))
+            val response = responsesIn.expectNext()
+            response.status shouldBe StatusCodes.ServiceUnavailable
+            response.entity.asInstanceOf[HttpEntity.Strict].data.utf8String shouldBe "Connection failed after 7 attempts"
+            responsesIn.expectError().getMessage shouldBe "Connection failed after 7 attempts"
+          }
+          connections.expectNoMessage(100.millis)
+        }
+      }
+
+      "count the attempts again after a connection served a request" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(3).withBaseConnectionBackoff(Duration.Zero)) {
+          responsesIn.request(1)
+          send(1)
+          expectConnection().connected.failure(new RuntimeException("boom"))
+          val first = establish()
+          takeAndRemember(first, 1)
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+
+          EventFilter.warning(message = "HTTP/2 persistent connection failed after 3 attempts, giving up", occurrences = 1).intercept {
+            responsesIn.request(1)
+            send(2)
+            for (_ <- 1 to 3) expectConnection().connected.failure(new RuntimeException("boom"))
+            expectResponse(2, StatusCodes.ServiceUnavailable)
+            responsesIn.expectError().getMessage shouldBe "Connection failed after 3 attempts"
+          }
+        }
+      }
+
       "restart the backoff when the attempt limit starts" in StreamTestKit.assertAllStagesStopped {
         new Setup(_.withBaseConnectionBackoff(100.millis).withMaxConnectionBackoff(10.seconds)) {
           responsesIn.request(1)
@@ -443,6 +485,21 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
             responsesIn.request(1)
             send(1)
             establish().responses.sendError(cause)
+            expectResponse(1, StatusCodes.ServiceUnavailable)
+            responsesIn.expectError().getCause shouldBe cause
+          }
+        }
+      }
+
+      "report the failure of the request side of a connection that cancels before taking the request" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(1)) {
+          val cause = new RuntimeException("requests failed")
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            responsesIn.request(1)
+            send(1)
+            val connection = establish()
+            connection.requests.ensureSubscription()
+            connection.requests.cancel(cause)
             expectResponse(1, StatusCodes.ServiceUnavailable)
             responsesIn.expectError().getCause shouldBe cause
           }

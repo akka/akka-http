@@ -35,7 +35,7 @@ private[http2] object PersistentConnection {
   private case object ConnectionMaxAgeReached
   private final val AttemptsAfterCompletion = 5
 
-  /** Thrown by [[PersistentConnection]] when it tears down the substream connection during graceful shutdown. */
+  /** Thrown by [[PersistentConnection]] when it tears down a connection: on a graceful shutdown, or when it abandons a connection attempt. */
   private[http2] final class ConnectionBrokenException extends RuntimeException("connection broken")
 
   /**
@@ -100,6 +100,8 @@ private[http2] object PersistentConnection {
     val shape: FlowShape[HttpRequest, HttpResponse] = FlowShape(requestIn, responseOut)
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new TimerGraphStageLogic(shape) with StageLogging {
       private var currentState: State = _
+      // connections attempted since the last fresh start, for the give-up message
+      private var attempts = 0
 
       become(Unconnected)
       // set only once, since replacing the handler of an emitting outlet drops the queued elements
@@ -122,12 +124,18 @@ private[http2] object PersistentConnection {
         override def onUpstreamFinish(): Unit = if (!isAvailable(requestIn)) completeStage()
       }
       object Unconnected extends State {
-        override def onPush(): Unit = connect(maxAttempts, Duration.Zero)
+        override def onPush(): Unit = connectFresh()
         override def onPull(): Unit = pullRequestIfPossible()
+      }
+
+      def connectFresh(): Unit = {
+        attempts = 0
+        connect(maxAttempts, Duration.Zero)
       }
 
       def connect(connectsLeft: Option[Int], lastEmbargo: FiniteDuration): Unit = {
         log.debug("Establishing HTTP/2 persistent connection")
+        attempts += 1
         val requestOut = new SubSourceOutlet[HttpRequest]("PersistentConnection.requestOut")
         val responseIn = new SubSinkInlet[HttpResponse]("PersistentConnection.responseIn")
         val connection = Promise[OutgoingConnection]()
@@ -147,7 +155,6 @@ private[http2] object PersistentConnection {
         val previousEmbargo = if (startLimit) Duration.Zero else lastEmbargo
 
         if (attemptsLeft.contains(0)) {
-          val attempts = maxAttempts.getOrElse(AttemptsAfterCompletion)
           log.warning(cause, "HTTP/2 persistent connection failed after {} attempts, giving up", attempts)
           if (isAvailable(requestIn)) {
             // fail the triggering request before failing the stream
@@ -195,8 +202,8 @@ private[http2] object PersistentConnection {
             onFailed.invoke(cause)
         })(ExecutionContext.parasitic)
 
-        var requestOutPulled = false
-        var closeFailure: Option[Throwable] = None
+        private var requestOutPulled = false
+        private var closeFailure: Option[Throwable] = None
         requestOut.setHandler(new OutHandler {
           override def onPull(): Unit =
             requestOutPulled = true
@@ -239,7 +246,7 @@ private[http2] object PersistentConnection {
           // If the materialized value is failed, then the stream should be broken by design.
           // Nevertheless also kick our ends of the stream.
           responseIn.cancel()
-          requestOut.fail(new StreamTcpException("connection broken"))
+          requestOut.fail(new ConnectionBrokenException)
 
           connectionAttemptFailed(cause, connectsLeft, lastEmbargo)
         }
@@ -285,7 +292,10 @@ private[http2] object PersistentConnection {
               else pullRequestIfPossible()
             }
 
-          override def onDownstreamFinish(cause: Throwable): Unit = onDisconnected(None)
+          override def onDownstreamFinish(cause: Throwable): Unit = cause match {
+            case _: SubscriptionWithCancelException.NonFailureCancellation => onDisconnected(None)
+            case _ => onDisconnected(None, requestSideFailure = Some(cause))
+          }
         })
         responseIn.setHandler(new InHandler {
           override def onPush(): Unit = {
@@ -313,7 +323,7 @@ private[http2] object PersistentConnection {
             onDisconnected(Some(ex))
           }
         })
-        def onDisconnected(cause: Option[Throwable], timedOut: Option[HttpResponse] = None): Unit = {
+        def onDisconnected(cause: Option[Throwable], timedOut: Option[HttpResponse] = None, requestSideFailure: Option[Throwable] = None): Unit = {
           // Cancel pending recycle / per-request-timeout timers so they don't fire on a later state.
           if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
           if (requestTimeout > Duration.Zero) ongoingRequests.keysIterator.foreach(tag => cancelTimer(RequestTimedOut(tag)))
@@ -348,9 +358,9 @@ private[http2] object PersistentConnection {
           if (isAvailable(requestIn)) {
             // a request is waiting to be sent, on a new connection
             if (!recycling) {
-              val failure = cause.getOrElse(new StreamTcpException("connection closed before taking a request"))
+              val failure = cause.orElse(requestSideFailure).getOrElse(new StreamTcpException("connection closed before taking a request"))
               connectionAttemptFailed(failure, connectsLeft, lastEmbargo)
-            } else connect(maxAttempts, Duration.Zero)
+            } else connectFresh()
           } else if (isClosed(requestIn)) {
             // user closed PersistentConnection before and we were waiting for remaining responses
             completeStage()
