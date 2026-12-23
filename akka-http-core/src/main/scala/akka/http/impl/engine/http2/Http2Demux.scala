@@ -564,7 +564,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       private def completeIfDone(): Unit =
         if (serverClosed) {
-          if (activeStreamCount() == 0) setKeepGoing(false)
+          if (activeStreamCount() == 0) {
+            cancelTimer(UnreadEntitiesCheck)
+            setKeepGoing(false)
+          }
         } else if (connectionAborted ne null) {
           if (!isClosed(frameOut) && multiplexer.hasFlushedAllData) complete(frameOut)
         } else if (refusedRequests.nonEmpty && activeStreamCount() == 0 && !isClosed(substreamOut))

@@ -2423,6 +2423,33 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         expectSlowlyReadEntity(ByteStringSinkProbe(first.entity.dataBytes), data, pause = 200.millis)
         expectEntity(second, "yz")
       }
+      "keep an unread entity when the idle-timeout is infinite" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.withIdleTimeout(Duration.Inf)
+        sendCompleteResponse(1, "abcdef")
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        expectEntity(response, "abcdef")
+      }
+      "stop checking for unread entities when all of them are read" in {
+        val logLevel = system.eventStream.logLevel
+        system.eventStream.setLogLevel(Logging.DebugLevel) // before the stage creates its logger
+        try StreamTestKit.assertAllStagesStopped {
+          new TwoGetsInFlight {
+            override def settings = super.settings.withIdleTimeout(500.millis)
+            sendCompleteResponse(1, "abcdef")
+            sendStatus(3, 204, endStream = true)
+            val response = user.expectResponse()
+            network.fromNet.sendComplete()
+            EventFilter.debug(start = "The server closed the HTTP/2 connection and no response entity", occurrences = 0).intercept {
+              expectEntity(response, "abcdef")
+              Thread.sleep(2000) // the other response waits for the caller, so the stage stays
+            }
+            user.expectResponse().status shouldBe StatusCodes.NoContent
+            user.responseIn.expectComplete()
+          }
+        } finally system.eventStream.setLogLevel(logLevel)
+      }
       "keep an entity that is read for longer than the ping-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(500.millis))
         sendCompleteResponse(1, "abcdefghijkl")

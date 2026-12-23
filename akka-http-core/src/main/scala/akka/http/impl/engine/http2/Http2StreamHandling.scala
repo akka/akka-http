@@ -1550,6 +1550,7 @@ private[http2] object Http2StreamHandling {
   /**
    * The server reset the stream of a request before the response headers, or refused it with a GOAWAY, or the client
    * reset the stream after an invalid WINDOW_UPDATE before the response headers (`resetByClient`).
+   * The client also refuses a request that it takes after the server closed the connection.
    * Carries the correlation attributes of that request, and for a GOAWAY of all refused requests as `refusedRequests`.
    */
   final class RequestStreamResetException(

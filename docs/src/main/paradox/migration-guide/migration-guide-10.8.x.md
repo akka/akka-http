@@ -408,8 +408,8 @@ The managed persistent client fails requests without a response as before.
 If complete responses still wait for the caller, these requests fail after the caller has taken the waiting responses.
 Otherwise they fail at once. They do not wait until the kept entities are read.
 
-While responses wait for the caller, the connection can still receive one more request.
-The client refuses it with `REFUSED_STREAM`. The managed persistent client answers it with a `502` response.
+While responses wait for the caller, the client can still take one more request from the application.
+The client does not send it, and refuses it with `REFUSED_STREAM`. The managed persistent client answers it with a `502` response.
 A plain connection flow fails its response stream with `RequestStreamResetException`, after the waiting responses.
 
 ## HTTP/2 client responses with status 1xx, 204 and 304
