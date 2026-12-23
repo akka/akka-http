@@ -272,10 +272,10 @@ private[http] object Http2Blueprint {
 
           req.attribute(Http2.streamId) match {
             case Some(streamIdHeader) => // add stream id attribute when request had it
+              // a transparent HEAD request only comes from an h2c upgrade, as stream 1
+              val isHead = req.method == HttpMethods.HEAD || req.attribute(HttpServerBluePrint.transparentHeadRequest).isDefined
               response.map { r =>
                 val withStreamId = r.addAttribute(Http2.streamId, streamIdHeader)
-                // a transparent HEAD request only comes from an h2c upgrade, as stream 1
-                val isHead = req.method == HttpMethods.HEAD || req.attribute(HttpServerBluePrint.transparentHeadRequest).isDefined
                 if (isHead) withStreamId.addAttribute(Http2.headResponse, ()) else withStreamId
               }
             case None => response

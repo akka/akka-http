@@ -89,11 +89,11 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     HttpMessageRendering.renderHeaders(r.headers, headerPairs, peerIdHeader, log, isServer = r.isResponse, shouldRenderAutoHeaders = true, dateHeaderRendering)
 
     val streamId = nextStreamId(r)
-    val headersOnly = omitContent(r)
-    val headersFrame = ParsedHeadersFrame(streamId, endStream = headersOnly || r.entity.isKnownEmpty, headerPairs.result(), None, None)
+    // with END_STREAM on the HEADERS, neither DATA nor the trailer is sent
+    val headersFrame = ParsedHeadersFrame(streamId, endStream = omitContent(r) || r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
       r.attribute(AttributeKeys.trailer).map(t => HttpMessageRendering.trailerPairs(t.headers, log)) match {
-        case Some(pairs) if pairs.nonEmpty && !headersOnly =>
+        case Some(pairs) if pairs.nonEmpty =>
           OptionVal.Some(ParsedHeadersFrame(streamId, endStream = true, pairs, None, None))
         case _ => OptionVal.None
       }
