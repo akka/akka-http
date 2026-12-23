@@ -20,7 +20,7 @@ import akka.http.scaladsl.{ ClientTransport, Http }
 import akka.http.scaladsl.settings.ServerSettings
 import akka.stream.{ Attributes, KillSwitches, StreamTcpException, UniqueKillSwitch }
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
-import akka.stream.testkit.scaladsl.StreamTestKit
+import akka.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
 import akka.testkit.{ EventFilter, TestProbe }
 import akka.util.ByteString
@@ -1036,6 +1036,39 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         server.sendResponseFor(sr2, HttpResponse(entity = "pong"))
         val resp2 = client.expectResponse()
         resp2.attribute(requestIdAttr).get.id shouldBe "req-2"
+      }
+    }
+
+    "recycling a connection with a response entity that is still streaming" should {
+      class RecycleSetup(changeSettings: Http2ClientSettings => Http2ClientSettings) extends TestSetup(tls) {
+        override def clientSettings: ClientConnectionSettings =
+          super.clientSettings.mapHttp2Settings(changeSettings)
+
+        def expectWholeEntity(recycleAfterHeaders: () => Unit): Unit = {
+          client.sendRequest(HttpRequest(uri = "/stream").addAttribute(requestIdAttr, RequestId("stream")))
+          client.responsesIn.request(1)
+          val entityOut = server.expectRequest().sendResponseWithEntityStream()
+          val entityIn = client.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+
+          entityOut.sendNext(ByteString("first"))
+          entityIn.requestNext(ByteString("first"))
+          recycleAfterHeaders()
+
+          entityOut.sendNext(ByteString("second"))
+          entityIn.requestNext(ByteString("second"))
+          entityOut.sendComplete()
+          entityIn.expectComplete()
+        }
+      }
+
+      "keep the entity readable after max-requests" inAssertAllStagesStopped new RecycleSetup(
+        _.withPersistentConnectionMaxRequests(1)) {
+        expectWholeEntity(() => ())
+      }
+
+      "keep the entity readable after max-age" inAssertAllStagesStopped new RecycleSetup(
+        _.withPersistentConnectionMaxAge(500.millis)) {
+        expectWholeEntity(() => Thread.sleep(800))
       }
     }
 
