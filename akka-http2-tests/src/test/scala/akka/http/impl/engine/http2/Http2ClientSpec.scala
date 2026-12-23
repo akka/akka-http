@@ -2343,6 +2343,41 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entity.expectUtf8EncodedString("abc")
         entity.expectComplete()
       }
+      "keep a complete response readable that the server reset with NO_ERROR before the close" inAssertAllStagesStopped new StreamedRequestAndSecondInFlight {
+        sendStatus(1, 200, endStream = false)
+        network.sendDATA(1, endStream = true, ByteString("abc"))
+        val response = user.expectResponse()
+        network.sendRST_STREAM(1, ErrorCode.NO_ERROR)
+        entityDataOut.expectCancellation()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        val entity = ByteStringSinkProbe(response.entity.dataBytes)
+        entity.expectUtf8EncodedString("abc")
+        entity.expectComplete()
+      }
+      "keep waiting responses when the request side fails after the close" inAssertAllStagesStopped new TwoGetsInFlight {
+        sendCompleteResponse(1, "abcdef")
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+        user.requestOut.sendError(new RuntimeException("request source failed"))
+
+        val response = user.expectResponse()
+        user.responseIn.expectComplete()
+        expectEntity(response, "abcdef")
+      }
+      "keep waiting responses for longer than the completion-timeout when the close follows a GOAWAY and the request side completed" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.mapHttp2Settings(_.withCompletionTimeout(500.millis))
+        user.requestOut.sendComplete()
+        sendStatus(1, 204, endStream = true)
+        sendStatus(3, 204, endStream = true)
+        network.sendFrame(GoAwayFrame(3, ErrorCode.NO_ERROR))
+        network.fromNet.sendComplete()
+        Thread.sleep(1000)
+
+        user.expectResponse().status shouldBe StatusCodes.NoContent
+        user.expectResponse().status shouldBe StatusCodes.NoContent
+        user.responseIn.expectComplete()
+      }
       "stop when the caller cancels the kept response entity" inAssertAllStagesStopped new TwoGetsInFlight {
         sendCompleteResponse(1, "abcdef")
         val entity = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
@@ -2358,7 +2393,16 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         entity.expectUtf8EncodedString("ab")
         network.fromNet.sendComplete()
         user.responseIn.expectComplete()
-        entity.expectError().getMessage shouldBe connectionClosedMessage
+        entity.expectError().getMessage shouldBe
+          "The server closed the HTTP/2 connection and no response entity was read within the idle-timeout"
+      }
+      "keep an entity that is read for longer than the idle-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
+        override def settings = super.settings.withIdleTimeout(1.second)
+        sendCompleteResponse(1, "abcdefghijkl")
+        val response = user.expectResponse()
+        network.fromNet.sendComplete()
+        user.responseIn.expectComplete()
+        expectSlowlyReadEntity(ByteStringSinkProbe(response.entity.dataBytes), "abcdefghijkl")
       }
       "keep an entity that is read for longer than the ping-timeout" inAssertAllStagesStopped new TwoGetsInFlight {
         override def settings = super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(500.millis))
@@ -2421,6 +2465,24 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         error.asInstanceOf[PeerClosedStreamException].streamId shouldBe 5
         error.asInstanceOf[PeerClosedStreamException].numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
         expectEntity(first, "abcdef")
+      }
+      "ask for no more requests after the close while responses wait for the caller" inAssertAllStagesStopped new TestSetup with NetProbes {
+        val streamIds = Seq(1, 3, 5, 7)
+        streamIds.foreach { streamId =>
+          user.emitRequest(Get("/"))
+          network.expect[HeadersFrame]().streamId shouldBe streamId
+        }
+        streamIds.foreach(network.sendHEADERS(_, endStream = true, Seq(RawHeader(":status", "204"))))
+        network.fromNet.sendComplete()
+        network.toNet.expectComplete()
+
+        user.emitRequest(Get("/refused")) // the stage had already asked for this one
+        user.emitRequest(Get("/kept-back")) // fills the input buffer
+        user.requestOut.expectNoMessage(200.millis)
+
+        streamIds.foreach(_ => user.expectResponse().status shouldBe StatusCodes.NoContent)
+        user.responseIn.expectError() shouldBe a[Http2StreamHandling.RequestStreamResetException]
+        user.requestOut.expectCancellation()
       }
       "refuse the request above the last stream id of a GOAWAY right before the close" inAssertAllStagesStopped new TwoGetsInFlight {
         sendCompleteResponse(1, "abcdef")

@@ -400,9 +400,12 @@ With `idle-timeout = infinite` there is no limit. The client then keeps the rece
 A response entity that is not complete now fails with an exception.
 Before, it completed normally, so the application could not detect that data was missing.
 
-Requests without a response fail as before.
+The managed persistent client fails requests without a response as before.
 If complete responses still wait for the caller, these requests fail after the caller has taken the waiting responses.
 Otherwise they fail at once. They do not wait until the kept entities are read.
+
+While responses wait for the caller, the connection can still receive one more request.
+The client refuses it with `REFUSED_STREAM`, and the managed persistent client answers it with a `502` response.
 
 ## HTTP/2 client responses with status 1xx, 204 and 304
 

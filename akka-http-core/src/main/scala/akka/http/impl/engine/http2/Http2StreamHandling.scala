@@ -1542,6 +1542,8 @@ private[http2] object Http2StreamHandling {
   val StreamClosedException = new IllegalStateException("The HTTP/2 stream was reset because the peer sent a DATA or HEADERS frame after END_STREAM") with NoStackTrace
   val InvalidWindowUpdateException = new IllegalStateException("The HTTP/2 stream was reset because the peer sent a WINDOW_UPDATE with an increment of 0") with NoStackTrace
   val ConnectionWasAbortedException = new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing") with NoStackTrace
+  val UnreadEntityAfterServerClosedException =
+    new IllegalStateException("The server closed the HTTP/2 connection and no response entity was read within the idle-timeout") with NoStackTrace
 
   /**
    * The server reset the stream of a request before the response headers, or refused it with a GOAWAY, or the client

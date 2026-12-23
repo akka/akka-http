@@ -400,7 +400,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       def pullFrameIn(): Unit = if (allowReadingIncomingFrames && !hasBeenPulled(frameIn) && !isClosed(frameIn)) pull(frameIn)
 
       def tryPullSubStreams(): Unit = {
-        if (!hasBeenPulled(substreamIn) && !isClosed(substreamIn)) {
+        // every request that arrives after the server closed the connection is refused, so don't ask for more
+        if (!serverClosed && !hasBeenPulled(substreamIn) && !isClosed(substreamIn)) {
           // While we don't support PUSH_PROMISE there's only capacity control on the client
           if (isServer) pull(substreamIn)
           else if (!terminating && hasCapacityToCreateStreams) pull(substreamIn)
@@ -540,7 +541,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         cancelTimer(ConfigurablePing.Tick)
         cancelTimer(CompletionTimeout)
         // The end is reported without waiting for the entities, so that the other requests are answered at once.
-        if (!isClosed(substreamOut) && !bufferedSubStreamOutput.completed) endBothSidesAfterBuffered {
+        if (!isClosed(substreamOut)) endBothSidesAfterBuffered {
           if (refusedRequests.nonEmpty) fail(substreamOut, refusedStreamFailure) else complete(substreamOut)
         }
         endStreamsAfterServerClosed()
@@ -716,9 +717,11 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
           }
         case UnreadEntitiesCheck =>
           if (unreadData == unreadDataAtLastCheck) {
-            debug("Response entities were not read within the idle-timeout after the server closed the connection")
+            streamsAbortedWith = Http2StreamHandling.UnreadEntityAfterServerClosedException
+            debug(streamsAbortedWith.getMessage)
             shutdownStreamHandling()
           } else unreadDataAtLastCheck = unreadData
+        case CompletionTimeout if bufferedSubStreamOutput.completed => // all streams are done, responses wait for the caller
         case CompletionTimeout =>
           info("Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting.")
 
