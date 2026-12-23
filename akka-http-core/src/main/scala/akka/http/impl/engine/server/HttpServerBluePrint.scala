@@ -149,7 +149,7 @@ private[http] object HttpServerBluePrint {
           val httpRequest = {
             val request = HttpRequest(effectiveMethod, uri, effectiveHeaders, entity, protocol).withAttributes(attrs)
             // only an upgrade to HTTP/2 needs the mark, so other requests are left as they were
-            val h2cUpgrade = hdrs.exists {
+            def h2cUpgrade = hdrs.exists {
               case u: headers.Upgrade => u.protocols.exists(_.name.equalsIgnoreCase("h2c"))
               case _                  => false
             }
