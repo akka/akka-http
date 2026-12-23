@@ -20,7 +20,8 @@ by the default @ref[RejectionHandler](../../rejections.md#the-rejectionhandler).
 @@@ note
 Akka HTTP can handle HEAD requests transparently by dispatching a GET request to the handler and
 stripping off the result body. See the `akka.http.server.transparent-head-requests` setting for how to enable
-this behavior.
+this behavior. Only HTTP/1.1 requests are dispatched this way. HTTP/2 requests reach the route as HEAD,
+so a route that should answer HEAD over HTTP/2 needs to handle HEAD itself, for example with this directive.
 @@@
 
 ## Example
