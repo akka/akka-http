@@ -8,7 +8,7 @@ import java.util.concurrent.CompletionStage
 
 import akka.stream.{ Materializer, javadsl }
 import akka.stream.scaladsl.Source
-import akka.util.{ ByteString, ByteStringBuilder }
+import akka.util.ByteString
 import akka.http.impl.settings.ParserSettingsImpl
 import akka.http.impl.engine.ws.ToStrictLimit
 
@@ -61,12 +61,9 @@ sealed trait TextMessage extends akka.http.javadsl.model.ws.TextMessage with Mes
         if (ToStrictLimit.exceeds(text, maxBytes)) Future.failed(ToStrictLimit.tooLarge(maxBytes))
         else Future.successful(TextMessage.Strict(text))
       case TextMessage.Streamed(textStream) => textStream
-        .limitWeighted(maxBytes)(ToStrictLimit.textWeight(maxBytes))
-        .mapError(ToStrictLimit.mapLimitFailure(maxBytes))
         .completionTimeout(timeout)
-        .runFold(new StringBuilder())((b, s) => b.append(s))
-        .map(b => b.toString)(fm.executionContext)
-        .map(text => TextMessage.Strict(text))(fm.executionContext)
+        .runWith(ToStrictLimit.collectText(maxBytes))
+        .map(collector => TextMessage.Strict(collector.result()))(fm.executionContext)
     }
 
   /** Java API */
@@ -141,12 +138,9 @@ sealed trait BinaryMessage extends akka.http.javadsl.model.ws.BinaryMessage with
         if (binary.length.toLong > maxBytes) Future.failed(ToStrictLimit.tooLarge(maxBytes))
         else Future.successful(BinaryMessage.Strict(binary))
       case BinaryMessage.Streamed(binaryStream) => binaryStream
-        .limitWeighted(maxBytes)(_.length.toLong)
-        .mapError(ToStrictLimit.mapLimitFailure(maxBytes))
         .completionTimeout(timeout)
-        .runFold(new ByteStringBuilder())((b, e) => b.append(e))
-        .map(b => b.result())(fm.executionContext)
-        .map(binary => BinaryMessage.Strict(binary))(fm.executionContext)
+        .runWith(ToStrictLimit.collectBinary(maxBytes))
+        .map(collector => BinaryMessage.Strict(collector.result()))(fm.executionContext)
     }
 
   /** Java API */

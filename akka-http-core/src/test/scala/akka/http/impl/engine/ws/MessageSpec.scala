@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import akka.NotUsed
 import akka.actor.ActorSystem
-import akka.stream.Materializer
+import akka.stream.{ ActorAttributes, Materializer, Supervision }
 import com.typesafe.config.ConfigFactory
 
 import scala.concurrent.duration._
@@ -1108,6 +1108,14 @@ class MessageSpec extends AkkaSpecWithMaterializer(
           failure shouldBe a[akka.stream.StreamLimitReachedException]
           failure.asInstanceOf[akka.stream.StreamLimitReachedException].n should be(2)
         }
+      }
+      "fail for a too large message also when the materializer resumes on failures" in {
+        val mat = Materializer(system, ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        try {
+          val text = TextMessage.Streamed(Source(List("abc", "defgh", "i"))).toStrict(1.second, maxBytes = 5)(mat).failed
+          val binary = BinaryMessage.Streamed(Source(List(ByteString("abc"), ByteString("defgh"), ByteString("i")))).toStrict(1.second, maxBytes = 5)(mat).failed
+          Seq(text, binary).foreach(f => Await.result(f, 1.second) shouldBe an[EntityStreamException])
+        } finally mat.shutdown()
       }
       "not scan or fail text of any size when the limit is infinite" in {
         val text = TextMessage.Streamed(Source.single("\u20ac" * 1000)).toStrict(1.second, maxBytes = Long.MaxValue)
