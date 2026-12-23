@@ -7,7 +7,7 @@ package akka.http.impl.engine.http2
 import akka.actor.ActorSystem
 import akka.event.Logging
 import akka.http.impl.engine.http2.FrameEvent._
-import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
+import akka.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import akka.http.impl.engine.ws.ByteStringSinkProbe
 import akka.http.impl.util.{ AkkaSpecWithMaterializer, ExampleHttpContexts }
 import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpHeader, HttpMethod, HttpMethods, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes, Uri, headers }
@@ -387,6 +387,9 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
     class RawSetup extends TestSetup(tls) {
       val connectionProbe = TestProbe()
       @volatile var connections = Seq.empty[RawHttp2Connection]
+      /** Connections are reported as established once this completes */
+      @volatile var establish: Future[Unit] = Future.successful(())
+      private var requestsCompleted = false
 
       override def clientSettings: ClientConnectionSettings =
         ClientConnectionSettings(system)
@@ -397,13 +400,41 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
                 val connection = new RawHttp2Connection()
                 connections :+= connection
                 connectionProbe.ref ! connection
-                connection.toClientFlow
+                val gate = establish
+                connection.toClientFlow.mapMaterializedValue(connected => gate.flatMap(_ => connected)(system.dispatcher))
               }.mapMaterializedValue(_.flatten)
           })
 
       override def shutdown(): Unit = {
-        client.requestsOut.sendComplete()
+        completeRequests()
         connections.foreach(_.close())
+      }
+
+      def completeRequests(): Unit =
+        if (!requestsCompleted) {
+          requestsCompleted = true
+          client.requestsOut.sendComplete()
+        }
+
+      def nextConnection(): RawHttp2Connection = {
+        val connection = connectionProbe.expectMsgType[RawHttp2Connection]
+        connection.doHandshake()
+        connection
+      }
+
+      def respondOk(connection: RawHttp2Connection, streamId: Int): Unit =
+        connection.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+
+      def expectOk(id: String): Unit = {
+        val response = client.expectResponse()
+        response.status shouldBe StatusCodes.OK
+        response.attribute(requestIdAttr).get.id shouldBe id
+      }
+
+      def sendPost(id: String): TestPublisher.Probe[ByteString] = {
+        val entity = client.sendRequestWithEntityStream(id, uri = "/" + id)
+        client.responsesIn.request(1)
+        entity
       }
 
       def sendGet(id: String): Unit = {
@@ -502,93 +533,6 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
-      "answer only the request above the GOAWAY last stream id with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
-        assume(!tls, "raw frames need a plaintext connection")
-        new RawSetup {
-          sendGet("req1")
-          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
-          conn1.doHandshake()
-          val streamId1 = conn1.expectHeadersStreamId()
-          sendGet("req2")
-          conn1.expectHeadersStreamId()
-
-          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
-          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
-
-          val response1 = client.expectResponse()
-          response1.status shouldBe StatusCodes.OK
-          response1.attribute(requestIdAttr).get.id shouldBe "req1"
-          expect502WithCause(client.expectResponse(), "req2", ErrorCode.REFUSED_STREAM)
-
-          // the next request uses a new connection
-          sendGet("req3")
-          val conn2 = connectionProbe.expectMsgType[RawHttp2Connection]
-          conn2.doHandshake()
-          val streamId3 = conn2.expectHeadersStreamId()
-          conn2.sendHEADERS(streamId3, endStream = true, Seq(RawHeader(":status", "200")))
-          client.expectResponse().status shouldBe StatusCodes.OK
-        }
-      }
-
-      "answer every request above the GOAWAY last stream id with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
-        assume(!tls, "raw frames need a plaintext connection")
-        new RawSetup {
-          sendGet("req1")
-          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
-          conn1.doHandshake()
-          val streamId1 = conn1.expectHeadersStreamId()
-          sendGet("req2")
-          val streamId2 = conn1.expectHeadersStreamId()
-          sendGet("req3")
-          val streamId3 = conn1.expectHeadersStreamId()
-
-          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
-          conn1.expectPingRoundTrip() // the client handled the GOAWAY before the next request is sent
-          sendGet("req4")
-          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
-
-          client.expectResponse().attribute(requestIdAttr).get.id shouldBe "req1"
-          val refused = (1 to 3).map(_ => client.expectResponse()).sortBy(_.attribute(requestIdAttr).get.id)
-          expect502WithCause(refused(0), "req2", ErrorCode.REFUSED_STREAM)
-          expect502WithCause(refused(1), "req3", ErrorCode.REFUSED_STREAM)
-          expect502WithCause(refused(2), "req4", ErrorCode.REFUSED_STREAM)
-          refused(0).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId2
-          refused(1).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3
-          refused(2).attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3 + 2
-        }
-      }
-
-      "deliver the responses received before the GOAWAY when the caller takes them one at a time" inAssertAllStagesStopped {
-        assume(!tls, "raw frames need a plaintext connection")
-        new RawSetup {
-          def sendWithoutDemand(id: String): Unit =
-            client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
-          sendGet("req1")
-          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
-          conn1.doHandshake()
-          val streamId1 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req2")
-          val streamId2 = conn1.expectHeadersStreamId()
-          sendWithoutDemand("req3")
-          val streamId3 = conn1.expectHeadersStreamId()
-
-          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
-          conn1.sendHEADERS(streamId1, endStream = true, Seq(RawHeader(":status", "200")))
-          conn1.sendHEADERS(streamId2, endStream = true, Seq(RawHeader(":status", "200")))
-          Thread.sleep(1000)
-
-          val response1 = client.expectResponse()
-          response1.status shouldBe StatusCodes.OK
-          response1.attribute(requestIdAttr).get.id shouldBe "req1"
-          val response2 = client.expectResponse()
-          response2.status shouldBe StatusCodes.OK
-          response2.attribute(requestIdAttr).get.id shouldBe "req2"
-          val response3 = client.expectResponse()
-          expect502WithCause(response3, "req3", ErrorCode.REFUSED_STREAM)
-          response3.attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId3
-        }
-      }
-
       "fail a streaming response entity of another request without the cause" inAssertAllStagesStopped {
         assume(!tls, "raw frames need a plaintext connection")
         new RawSetup {
@@ -609,6 +553,263 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           val error = entity1.expectError()
           error should not be a[PeerClosedStreamException]
           error.getMessage should not include "REFUSED_STREAM"
+        }
+      }
+    }
+
+    "when the server sends a GOAWAY" should {
+      "send the request above the last stream id again over a new connection" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
+
+          // the old connection still delivers its response
+          respondOk(conn1, streamId1)
+          expectOk("req1")
+
+          sendGet("req3")
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req3")
+        }
+      }
+
+      "send every refused request again, including one that arrives after the GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendGet("req2")
+          conn1.expectHeadersStreamId()
+          sendGet("req3")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.expectPingRoundTrip() // the client handled the GOAWAY before the next request is sent
+          sendGet("req4")
+
+          val conn2 = nextConnection()
+          (1 to 3).foreach(_ => respondOk(conn2, conn2.expectHeadersStreamId()))
+          val responses = (1 to 3).map(_ => client.expectResponse())
+          responses.map(_.status).distinct shouldBe Seq(StatusCodes.OK)
+          responses.map(_.attribute(requestIdAttr).get.id).sorted shouldBe Seq("req2", "req3", "req4")
+
+          respondOk(conn1, streamId1)
+          expectOk("req1")
+        }
+      }
+
+      "deliver the responses of both connections when the caller takes them one at a time" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          def sendWithoutDemand(id: String): Unit =
+            client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/" + id).addAttribute(requestIdAttr, RequestId(id)))
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          sendWithoutDemand("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+          sendWithoutDemand("req3")
+          conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId2, ErrorCode.NO_ERROR))
+          respondOk(conn1, streamId1)
+          respondOk(conn1, streamId2)
+          Thread.sleep(1000)
+
+          expectOk("req1")
+          expectOk("req2")
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req3")
+        }
+      }
+
+      "send a later request over a new connection while a response entity is still open" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val (_, entity1) = client.expectResponseWithStream()
+
+          // how a server such as Envoy starts to drain
+          conn1.sendFrame(GoAwayFrame(Int.MaxValue, ErrorCode.NO_ERROR))
+          conn1.expectPingRoundTrip()
+          sendGet("req2")
+
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
+
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          entity1.expectUtf8EncodedString("hello")
+          entity1.expectComplete()
+        }
+      }
+
+      "not keep a request waiting for a stream slot on the old connection" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          val gate = Promise[Unit]()
+          establish = gate.future
+          sendGet("req1")
+          val conn1 = connectionProbe.expectMsgType[RawHttp2Connection]
+          conn1.doHandshake(Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)))
+          conn1.expectPingRoundTrip() // the client knows the limit before it sends the first request
+          gate.success(())
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val (_, entity1) = client.expectResponseWithStream()
+
+          client.responsesIn.request(1)
+          conn1.sendFrame(GoAwayFrame(Int.MaxValue, ErrorCode.NO_ERROR))
+          // the client only takes this request once it no longer waits for a stream on the old connection
+          client.sendRequest(HttpRequest(method = HttpMethods.GET, uri = "/req2").addAttribute(requestIdAttr, RequestId("req2")))
+
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
+
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          entity1.expectUtf8EncodedString("hello")
+          entity1.expectComplete()
+        }
+      }
+
+      "send a streamed request entity that arrives after the GOAWAY over a new connection" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.expectPingRoundTrip()
+          val entity = sendPost("req2")
+
+          val conn2 = nextConnection()
+          val streamId2 = conn2.expectHeadersStreamId()
+          entity.sendNext(ByteString("abc"))
+          entity.sendComplete()
+          conn2.expectRequestData(streamId2) shouldBe ByteString("abc")
+          respondOk(conn2, streamId2)
+          expectOk("req2")
+
+          respondOk(conn1, streamId1)
+          expectOk("req1")
+        }
+      }
+
+      "answer a refused request whose streamed entity was already sent with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          val entity = sendPost("req2")
+          val streamId2 = conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+
+          val response = client.expectResponse()
+          expect502WithCause(response, "req2", ErrorCode.REFUSED_STREAM)
+          response.attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe streamId2
+          entity.expectCancellation()
+          connectionProbe.expectNoMessage(100.millis)
+
+          respondOk(conn1, streamId1)
+          expectOk("req1")
+        }
+      }
+
+      "not send a request again that the server reset after the GOAWAY" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.expectPingRoundTrip()
+          // the server may have processed the request
+          conn1.sendRST_STREAM(streamId1, ErrorCode.INTERNAL_ERROR)
+
+          client.expectResponse().status shouldBe StatusCodes.BadGateway
+          connectionProbe.expectNoMessage(100.millis)
+        }
+      }
+
+      "answer a request that is refused four times with a 502 that carries REFUSED_STREAM" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          (1 to 4).foreach { _ =>
+            val connection = nextConnection()
+            connection.expectHeadersStreamId()
+            connection.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          }
+
+          expect502WithCause(client.expectResponse(), "req1", ErrorCode.REFUSED_STREAM)
+          connectionProbe.expectNoMessage(100.millis)
+        }
+      }
+
+      "send a waiting request although the request stream completed" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          sendGet("req1")
+          val conn1 = nextConnection()
+          conn1.expectHeadersStreamId()
+
+          val gate = Promise[Unit]()
+          establish = gate.future
+          conn1.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          val conn2 = nextConnection()
+          completeRequests()
+          Thread.sleep(100) // let the client see the completion before the connection is established
+          gate.success(())
+
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req1")
+          client.responsesIn.expectComplete()
+        }
+      }
+
+      "answer a request that times out while it waits for a new connection with a 504" inAssertAllStagesStopped {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          override def clientSettings: ClientConnectionSettings =
+            super.clientSettings.mapHttp2Settings(_.withPersistentConnectionRequestTimeout(500.millis))
+
+          sendGet("req1")
+          val conn1 = nextConnection()
+          conn1.expectHeadersStreamId()
+
+          val gate = Promise[Unit]()
+          establish = gate.future
+          conn1.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          val conn2 = nextConnection()
+
+          val response = client.expectResponse()
+          response.status shouldBe StatusCodes.GatewayTimeout
+          response.attribute(requestIdAttr).get.id shouldBe "req1"
+          gate.success(())
+
+          // the timed out request is not sent
+          sendGet("req2")
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
         }
       }
     }
@@ -875,10 +1076,10 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           InetSocketAddress.createUnresolved("localhost", 0)
         )))
 
-    def doHandshake(): Unit = {
+    def doHandshake(settings: immutable.Seq[Setting] = Nil): Unit = {
       frameProbe.plainDataProbe.expectBytes(Http2Protocol.ClientConnectionPreface)
       expectSETTINGS()
-      sendFrame(SettingsFrame(Nil))
+      sendFrame(SettingsFrame(settings))
       // Note: client may send request HEADERS before SETTINGS ACK when a request
       // is already queued at connection time, so we don't assert SETTINGS ACK here.
     }
@@ -892,6 +1093,21 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       }
       frameProbe.expectBytes(header.payloadLength)
       header.streamId
+    }
+
+    /** The data of the request on the stream up to its end, skipping other frames */
+    def expectRequestData(streamId: Int): ByteString = {
+      var data = ByteString.empty
+      var done = false
+      while (!done) {
+        val header = frameProbe.expectFrameHeader()
+        val payload = frameProbe.expectBytes(header.payloadLength)
+        if (header.frameType == Http2Protocol.FrameType.DATA && header.streamId == streamId) {
+          data ++= payload
+          done = Http2Protocol.Flags.END_STREAM.isSet(header.flags)
+        }
+      }
+      data
     }
 
     /** Error code of the next GOAWAY frame, skipping other frames */
@@ -908,8 +1124,12 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
     def expectPingRoundTrip(): Unit = {
       val pingData = ByteString(1, 2, 3, 4, 5, 6, 7, 8)
       sendFrame(PingFrame(ack = false, pingData))
-      val header = frameProbe.expectFrameHeader()
-      require(header.frameType == Http2Protocol.FrameType.PING, s"expected PING but got ${header.frameType}")
+      var header = frameProbe.expectFrameHeader()
+      // the client may still have to acknowledge the settings or update windows
+      while (header.frameType != Http2Protocol.FrameType.PING) {
+        frameProbe.expectBytes(header.payloadLength)
+        header = frameProbe.expectFrameHeader()
+      }
       require(frameProbe.expectBytes(header.payloadLength) == pingData)
     }
 

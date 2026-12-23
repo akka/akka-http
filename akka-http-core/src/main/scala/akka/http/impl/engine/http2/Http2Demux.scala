@@ -241,6 +241,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       override def isUpgraded: Boolean = upgraded
 
+      // A managed persistent connection is told about a GOAWAY, so that it can send requests on another connection
+      private val managed = inheritedAttributes.get[PersistentConnection.Managed.type].isDefined
+
       override protected def logSource: Class[_] = if (isServer) classOf[Http2ServerDemux] else classOf[Http2ClientDemux]
 
       // cache debug state at the beginning to avoid that this has to be queried all the time
@@ -253,6 +256,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       // Set when the CLIENT receives a GOAWAY from the server (as opposed to the server sending one).
       // In this case we do not need to flush pending outgoing data before closing.
       private var clientReceivedGoAway: Boolean = false
+      private var receivedRequests: Int = 0
       private var remoteSettingsReceived: Boolean = false
       private val terminateCallback = getAsyncCallback[FiniteDuration](triggerTermination)
       override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
@@ -463,11 +467,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
               // Server-initiated graceful shutdown: stop creating new streams and close
               // this connection once all in-progress streams (id <= lastStreamId) complete.
               debug(s"Received GOAWAY from server with lastStreamId=$lastStreamId. Will close connection after in-progress streams complete.")
+              if (managed && !clientReceivedGoAway)
+                dispatchToManaged(0, Map(PersistentConnection.goAwaySignalKey -> PersistentConnection.GoAwayReceived))
               terminating = true
               lastIdBeforeTermination = lastStreamId
               goAwayGracePeriodElapsed = true
               clientReceivedGoAway = true
-              refuseStreamsAbove(lastStreamId)((id, attrs) => refusedRequests :+= (id -> attrs))
+              refuseStreamsAbove(lastStreamId)((id, attrs) => refuseRequest(id, attrs, wasSent = true))
               completeIfDone()
 
             case e =>
@@ -514,6 +520,17 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       // Once substreamOut is completed and delivered, the failure cannot be reported any more and the requests are dropped.
       private var refusedRequests = Vector.empty[(Int, Map[AttributeKey[_], _])]
 
+      /** A managed connection gets each refusal at once, as a response. */
+      private def refuseRequest(streamId: Int, correlationAttributes: Map[AttributeKey[_], _], wasSent: Boolean): Unit =
+        if (managed)
+          dispatchToManaged(streamId, correlationAttributes + (PersistentConnection.goAwaySignalKey -> PersistentConnection.Refused(streamId, wasSent)))
+        else refusedRequests :+= (streamId -> correlationAttributes)
+
+      private def dispatchToManaged(streamId: Int, attributes: Map[AttributeKey[_], _]): Unit =
+        // once substreamOut is completed, `Drained` covers the requests that arrive
+        if (!bufferedSubStreamOutput.completed)
+          dispatchSubstream(ParsedHeadersFrame(streamId, endStream = true, Seq(":status" -> "502"), None, None), Left(ByteString.empty), attributes)
+
       private def refusedStreamFailure: Throwable = {
         val (streamId, attrs) = refusedRequests.head
         new Http2StreamHandling.RequestStreamResetException(streamId, ErrorCode.REFUSED_STREAM, attrs, refusedRequests)
@@ -556,8 +573,11 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
             // instead trigger requestOut.onDownstreamFinish → onDisconnected() while ongoingRequests may
             // still be populated (if the response element hasn't been processed downstream yet), causing
             // spurious error responses and a premature cancel of substreamOut.
-            if (!bufferedSubStreamOutput.completed)
+            if (!bufferedSubStreamOutput.completed) {
+              if (managed && clientReceivedGoAway)
+                dispatchToManaged(0, Map(PersistentConnection.goAwaySignalKey -> PersistentConnection.Drained(receivedRequests)))
               bufferedSubStreamOutput.complete()
+            }
           }
         }
       }
@@ -566,10 +586,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
       setHandler(substreamIn, new InHandler {
         def onPush(): Unit = {
           val sub = grab(substreamIn)
+          receivedRequests += 1
           if (clientReceivedGoAway) {
             // the request must not open a stream above the last stream id (RFC 9113 section 6.8)
-            discardOutgoing(sub)
-            refusedRequests :+= (sub.streamId -> sub.correlationAttributes)
+            // a managed connection may send the request again, so its entity stays untouched
+            if (!managed) discardOutgoing(sub)
+            refuseRequest(sub.streamId, sub.correlationAttributes, wasSent = false)
             completeIfDone()
           } else handleOutgoingCreated(sub)
           // Once the incoming stream is handled, we decide if we need to pull more.
