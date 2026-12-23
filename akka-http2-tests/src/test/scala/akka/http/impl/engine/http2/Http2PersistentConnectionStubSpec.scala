@@ -471,8 +471,9 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         new Setup(_.withMaxPersistentAttempts(1).withPersistentConnectionMaxAge(1.second)) {
           responsesIn.request(1)
           send(1)
-          establish()
+          val first = establish()
           val second = establish()
+          first.responses.sendComplete() // the demux closes a recycled connection
           takeAndRemember(second, 1)
           respondTo(second, 1)
           expectResponse(1, StatusCodes.Accepted)

@@ -20,7 +20,7 @@ import akka.http.scaladsl.{ ClientTransport, Http }
 import akka.http.scaladsl.settings.ServerSettings
 import akka.stream.{ Attributes, KillSwitches, StreamTcpException, UniqueKillSwitch }
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
-import akka.stream.testkit.scaladsl.StreamTestKit
+import akka.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
 import akka.testkit.{ EventFilter, TestProbe }
 import akka.util.ByteString
@@ -1036,6 +1036,92 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         server.sendResponseFor(sr2, HttpResponse(entity = "pong"))
         val resp2 = client.expectResponse()
         resp2.attribute(requestIdAttr).get.id shouldBe "req-2"
+      }
+    }
+
+    "recycling a connection with a response entity that is still streaming" should {
+      class RecycleSetup(changeSettings: Http2ClientSettings => Http2ClientSettings) extends TestSetup(tls) {
+        override def clientSettings: ClientConnectionSettings =
+          super.clientSettings.mapHttp2Settings(changeSettings)
+
+        def expectWholeEntity(recycleAfterHeaders: () => Unit): Unit = {
+          client.sendRequest(HttpRequest(uri = "/stream").addAttribute(requestIdAttr, RequestId("stream")))
+          client.responsesIn.request(1)
+          val entityOut = server.expectRequest().sendResponseWithEntityStream()
+          val entityIn = client.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+
+          entityOut.sendNext(ByteString("first"))
+          entityIn.requestNext(ByteString("first"))
+          recycleAfterHeaders()
+
+          entityOut.sendNext(ByteString("second"))
+          entityIn.requestNext(ByteString("second"))
+          entityOut.sendComplete()
+          entityIn.expectComplete()
+        }
+      }
+
+      "keep the entity readable after max-requests" inAssertAllStagesStopped new RecycleSetup(
+        _.withPersistentConnectionMaxRequests(1)) {
+        expectWholeEntity(() => ())
+      }
+
+      "keep the entity readable after max-age" inAssertAllStagesStopped new RecycleSetup(
+        _.withPersistentConnectionMaxAge(500.millis)) {
+        expectWholeEntity(() => Thread.sleep(800))
+      }
+
+      "keep the entity readable for longer than the completion timeout" in {
+        new RecycleSetup(_.withPersistentConnectionMaxRequests(1).withCompletionTimeout(300.millis)) {
+          expectWholeEntity(() => Thread.sleep(800))
+          shutdown()
+        }
+      }
+
+      "limit the time for the entity by the completion timeout once the request stream has completed" in {
+        assume(!tls, "one variant is enough")
+        new RecycleSetup(_.withPersistentConnectionMaxRequests(1).withCompletionTimeout(500.millis)) {
+          client.sendRequest(HttpRequest(uri = "/stream").addAttribute(requestIdAttr, RequestId("stream")))
+          client.responsesIn.request(1)
+          server.expectRequest().sendResponseWithEntityStream()
+          val entityIn = client.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+          entityIn.request(1)
+
+          client.requestsOut.sendComplete()
+          entityIn.expectNoMessage(200.millis)
+          entityIn.expectError()
+          client.responsesIn.expectComplete()
+          server.binding.terminate(100.millis).futureValue
+        }
+      }
+
+      "close the recycled connection once its entity has ended, also after a GOAWAY from the server" in {
+        assume(!tls, "raw frames need a plaintext connection")
+        new RawSetup {
+          override def clientSettings: ClientConnectionSettings =
+            super.clientSettings.mapHttp2Settings(_.withPersistentConnectionMaxRequests(1))
+
+          sendGet("req1")
+          val conn1 = nextConnection()
+          val streamId1 = conn1.expectHeadersStreamId()
+          conn1.sendHEADERS(streamId1, endStream = false, Seq(RawHeader(":status", "200")))
+          val (_, entity1) = client.expectResponseWithStream()
+          conn1.expectGoAwayErrorCode() shouldBe Http2Protocol.ErrorCode.NO_ERROR
+
+          sendGet("req2")
+          val conn2 = nextConnection()
+          respondOk(conn2, conn2.expectHeadersStreamId())
+          expectOk("req2")
+
+          conn1.sendFrame(GoAwayFrame(streamId1, ErrorCode.NO_ERROR))
+          conn1.sendDATA(streamId1, endStream = true, ByteString("hello"))
+          entity1.expectUtf8EncodedString("hello")
+          entity1.expectComplete()
+
+          conn1.fromServer.expectCancellation()
+          connectionProbe.expectNoMessage(100.millis)
+          shutdown()
+        }
       }
     }
 
