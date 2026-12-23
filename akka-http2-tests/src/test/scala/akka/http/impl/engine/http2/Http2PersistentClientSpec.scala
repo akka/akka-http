@@ -1070,6 +1070,13 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         _.withPersistentConnectionMaxAge(500.millis)) {
         expectWholeEntity(() => Thread.sleep(800))
       }
+
+      "keep the entity readable for longer than the completion timeout" in {
+        new RecycleSetup(_.withPersistentConnectionMaxRequests(1).withCompletionTimeout(300.millis)) {
+          expectWholeEntity(() => Thread.sleep(800))
+          shutdown()
+        }
+      }
     }
 
     "not leak any stages if completed" should {
