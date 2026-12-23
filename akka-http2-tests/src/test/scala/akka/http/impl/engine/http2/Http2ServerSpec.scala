@@ -190,6 +190,28 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
       }
+      "respond without content to a HEAD request with a header error found in decompression" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        def head(path: String, extra: (String, String)*) =
+          Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> path) ++ extra
+        val malformed = Seq(
+          "414" -> head("/" + "a".repeat(maxUriLength)),
+          "400" -> head("/", "X-Upper" -> "value"),
+          "400" -> head("/", "content-length" -> "abc"),
+          "400" -> head("/", "connection" -> "close"))
+        user.requestIn.request(1)
+        malformed.zipWithIndex.foreach {
+          case ((status, headerPairs), idx) =>
+            val badStream = 1 + idx * 4
+            val goodStream = badStream + 2
+            network.sendHEADERS(badStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.expectDecodedResponseHEADERSPairs(badStream, endStream = true).head should ===(":status" -> status)
+
+            network.sendHEADERS(goodStream, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestPseudoHeaders("/")))
+            user.expectRequestRaw().attribute(Http2.streamId) should ===(Some(goodStream))
+            user.emitResponse(goodStream, HttpResponse())
+            network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
+        }
+      }
       "answer a HEAD request with the headers of the response only and cancel its entity" inAssertAllStagesStopped new TestSetup with HandlerFunctionSupport {
         val streamed = TestPublisher.probe[ByteString]()
         val entities = Map[String, ResponseEntity](

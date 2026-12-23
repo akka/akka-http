@@ -60,6 +60,9 @@ import scala.util.Failure
  */
 @InternalApi
 private[http] object HttpServerBluePrint {
+  /** Marks a HEAD request that is passed on as a GET, because of `transparent-head-requests` */
+  private[http] val transparentHeadRequest = AttributeKey[Unit]("x-transparent-head-request")
+
   def apply(settings: ServerSettings, log: LoggingAdapter, isSecureConnection: Boolean, dateHeaderRendering: DateHeaderRendering): Http.ServerLayer =
     userHandlerGuard(settings.pipeliningLimit) atop
       requestTimeoutSupport(settings.timeouts.requestTimeout, log) atop
@@ -143,8 +146,10 @@ private[http] object HttpServerBluePrint {
             else hdrs
 
           val entity = createEntity(entityCreator) withSizeLimit settings.parserSettings.maxContentLength
-          val httpRequest = HttpRequest(effectiveMethod, uri, effectiveHeaders, entity, protocol)
-            .withAttributes(attrs)
+          val httpRequest = {
+            val request = HttpRequest(effectiveMethod, uri, effectiveHeaders, entity, protocol).withAttributes(attrs)
+            if (effectiveMethod == method) request else request.addAttribute(transparentHeadRequest, ())
+          }
 
           val effectiveHttpRequest = if (settings.remoteAddressAttribute) {
             remoteAddressOpt.fold(httpRequest) { remoteAddress =>

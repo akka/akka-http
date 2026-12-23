@@ -8,7 +8,8 @@ import akka.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import akka.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import akka.http.impl.util._
 import akka.http.scaladsl.model.{ HttpResponse, StatusCodes }
-import akka.http.scaladsl.HttpConnectionContext
+import akka.http.scaladsl.settings.ServerSettings
+import akka.http.scaladsl.{ Http, HttpConnectionContext }
 import akka.stream.scaladsl.{ Source, Tcp }
 import akka.util.ByteString
 
@@ -64,6 +65,24 @@ class H2cUpgradeSpec extends AkkaSpecWithMaterializer("""
       testDeclined(encode(Seq((SETTINGS_INITIAL_WINDOW_SIZE, -1))))
     }
 
+    "respond to an upgraded HEAD request with the headers only" in {
+      Seq(false, true).foreach { transparentHead =>
+        val serverSettings = ServerSettings(system).withTransparentHeadRequests(transparentHead)
+        val binding = Http2().bindAndHandleAsync(
+          _ => Future.successful(HttpResponse(entity = "hello")),
+          "127.0.0.1",
+          port = 0,
+          HttpConnectionContext(),
+          serverSettings
+        ).futureValue
+        try withClue(s"transparent-head-requests = $transparentHead: ") {
+          val frameProbe = upgrade(binding, "HEAD", encode(Nil))
+          frameProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
+          frameProbe.expectHeaderBlock(1, endStream = true)
+        } finally binding.unbind().futureValue
+      }
+    }
+
     def testDeclined(settings: String): Unit = {
       val upgradeRequest = s"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nHTTP2-Settings: $settings\r\n\r\n"
       val frameProbe = Http2FrameProbe()
@@ -77,32 +96,31 @@ class H2cUpgradeSpec extends AkkaSpecWithMaterializer("""
     }
 
     def testWith(settings: String): Unit = {
-      val upgradeRequest =
-        s"""GET / HTTP/1.1
-Host: localhost
-Upgrade: h2c
-HTTP2-Settings: $settings
-
-"""
-      val frameProbe = Http2FrameProbe()
-
-      Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
-        .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
-        .runWith(frameProbe.sink)
-
-      @tailrec def readToEndOfHeader(currentlyRead: String = ""): String =
-        if (currentlyRead.endsWith("\r\n\r\n")) currentlyRead
-        else readToEndOfHeader(currentlyRead + frameProbe.plainDataProbe.expectBytes(1).utf8String)
-
-      val headers = readToEndOfHeader()
-
-      headers should include("HTTP/1.1 101 Switching Protocols")
-      headers should include("Upgrade: h2c")
-      headers should include("Connection: upgrade")
-
+      val frameProbe = upgrade(binding, "GET", settings)
       frameProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
       frameProbe.expectHeaderBlock(1, true)
     }
+  }
+
+  /** Sends an h2c upgrade request and reads the HTTP/1.1 response to it. */
+  def upgrade(binding: Http.ServerBinding, method: String, settings: String): Http2FrameProbe = {
+    val upgradeRequest = s"$method / HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\nHTTP2-Settings: $settings\r\n\r\n"
+    val frameProbe = Http2FrameProbe()
+
+    Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
+      .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+      .runWith(frameProbe.sink)
+
+    @tailrec def readToEndOfHeader(currentlyRead: String = ""): String =
+      if (currentlyRead.endsWith("\r\n\r\n")) currentlyRead
+      else readToEndOfHeader(currentlyRead + frameProbe.plainDataProbe.expectBytes(1).utf8String)
+
+    val headers = readToEndOfHeader()
+
+    headers should include("HTTP/1.1 101 Switching Protocols")
+    headers should include("Upgrade: h2c")
+    headers should include("Connection: upgrade")
+    frameProbe
   }
 
   def encode(settings: Seq[(SettingIdentifier, Int)]): String = {
