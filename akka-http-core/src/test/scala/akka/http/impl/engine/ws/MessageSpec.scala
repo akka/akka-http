@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import akka.NotUsed
 import akka.actor.ActorSystem
-import akka.stream.Materializer
+import akka.stream.{ ActorAttributes, Materializer, Supervision }
 import com.typesafe.config.ConfigFactory
 
 import scala.concurrent.duration._
@@ -1101,15 +1101,24 @@ class MessageSpec extends AkkaSpecWithMaterializer(
       }
 
       "pass through a limit failure of the user's own stream" in {
-        val text = TextMessage.Streamed(Source(List("abc", "def", "ghi")).limit(2)).toStrict(1.second, maxBytes = 1000).failed
-        val binary = BinaryMessage.Streamed(Source(List(ByteString("abc"), ByteString("def"), ByteString("ghi"))).limit(2)).toStrict(1.second, maxBytes = 1000).failed
+        // the user's limit equals maxBytes, and the parts within it fit in maxBytes
+        val text = TextMessage.Streamed(Source(List("a", "b", "c")).limit(2)).toStrict(1.second, maxBytes = 2).failed
+        val binary = BinaryMessage.Streamed(Source(List(ByteString("a"), ByteString("b"), ByteString("c"))).limit(2)).toStrict(1.second, maxBytes = 2).failed
         Seq(text, binary).foreach { f =>
           val failure = Await.result(f, 1.second)
           failure shouldBe a[akka.stream.StreamLimitReachedException]
           failure.asInstanceOf[akka.stream.StreamLimitReachedException].n should be(2)
         }
       }
-      "not scan or fail text of any size when the limit is infinite" in {
+      "fail for a too large message also when the materializer resumes on failures" in {
+        val mat = Materializer(system, ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        try {
+          val text = TextMessage.Streamed(Source(List("abc", "defgh", "i"))).toStrict(1.second, maxBytes = 5)(mat).failed
+          val binary = BinaryMessage.Streamed(Source(List(ByteString("abc"), ByteString("defgh"), ByteString("i")))).toStrict(1.second, maxBytes = 5)(mat).failed
+          Seq(text, binary).foreach(f => Await.result(f, 1.second) shouldBe an[EntityStreamException])
+        } finally mat.shutdown()
+      }
+      "not fail text of any size when the limit is infinite" in {
         val text = TextMessage.Streamed(Source.single("\u20ac" * 1000)).toStrict(1.second, maxBytes = Long.MaxValue)
         Await.result(text, 1.second).text should have length 1000
         Await.result(TextMessage.Strict("\u20ac" * 1000).toStrict(1.second, maxBytes = Long.MaxValue), 1.second).text should have length 1000
