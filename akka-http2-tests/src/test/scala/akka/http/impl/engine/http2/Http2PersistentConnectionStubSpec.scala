@@ -8,14 +8,15 @@ import akka.Done
 import akka.http.impl.engine.http2.client.PersistentConnection
 import akka.http.impl.util.AkkaSpecWithMaterializer
 import akka.http.scaladsl.Http
-import akka.http.scaladsl.model.{ AttributeKey, ContentTypes, HttpEntity, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, ContentTypes, HttpEntity, HttpMethods, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCode, StatusCodes }
 import akka.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
 import akka.stream.{ KillSwitches, UniqueKillSwitch }
 import akka.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import akka.stream.testkit.scaladsl.{ StreamTestKit, TestSink, TestSource }
 import akka.stream.testkit.{ TestPublisher, TestSubscriber }
-import akka.testkit.{ EventFilter, TestProbe }
+import akka.testkit.{ EventFilter, TestDuration, TestProbe }
 import akka.util.ByteString
+import org.reactivestreams.Publisher
 import org.scalatest.concurrent.ScalaFutures
 
 import java.net.InetSocketAddress
@@ -169,21 +170,34 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
     "requests are waiting while the connection is lost" should {
       case class Id(n: Int) extends RequestResponseAssociation
       val idKey = AttributeKey[Id]("id")
+      val signalsKey = AttributeKey[Seq[PersistentConnection.GoAwaySignal]]("signals")
 
       class Connection(
         val requests:  TestSubscriber.Probe[HttpRequest],
         val responses: TestPublisher.Probe[HttpResponse],
-        val connected: Promise[Http.OutgoingConnection])
+        val connected: Promise[Http.OutgoingConnection],
+        val managed:   PersistentConnection.Managed) {
+        def goAway(receivedRequests: Int): Unit =
+          managed.report(PersistentConnection.GoAwayReceived(receivedRequests))
+      }
 
       class Setup(changeSettings: Http2ClientSettings => Http2ClientSettings = identity) {
         val connections = TestProbe()
         // responses carry the attributes of the request, which include the tag the stage correlates them by
         var sent = Map.empty[Int, HttpRequest]
-        val connectionFlow = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]()) { (requests, responses) =>
-          val connected = Promise[Http.OutgoingConnection]()
-          connections.ref ! new Connection(requests, responses, connected)
-          connected.future
-        }
+        val connectionFlow = Flow.fromMaterializer { (_, attributes) =>
+          Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]()) { (requests, responses) =>
+            val connected = Promise[Http.OutgoingConnection]()
+            connections.ref ! new Connection(requests, responses, connected, attributes.get[PersistentConnection.Managed].get)
+            connected.future
+          }
+            // reports from the thread of the stage, as the demux does, so they are handled together
+            .via(Flow[HttpResponse].mapConcat(response =>
+              response.attribute(signalsKey).fold(List(response)) { signals =>
+                signals.foreach(attributes.get[PersistentConnection.Managed].get.report)
+                Nil
+              }))
+        }.mapMaterializedValue(_.flatten)
         val requestsOut = TestPublisher.probe[HttpRequest]()
         val responsesIn = TestSubscriber.probe[HttpResponse]()
         Source.fromPublisher(requestsOut)
@@ -209,6 +223,8 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           response.attribute(idKey) shouldBe Some(Id(n))
           response.status shouldBe status
         }
+        def reportTogether(connection: Connection, signals: PersistentConnection.GoAwaySignal*): Unit =
+          connection.responses.sendNext(HttpResponse().addAttribute(signalsKey, signals))
         def completeAfter(connection: Connection): Unit = {
           requestsOut.sendComplete()
           connection.responses.sendComplete()
@@ -574,6 +590,31 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         }
       }
 
+      "keep the max age of the new connection when the old one ends" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionMaxAge(1.second)) {
+          responsesIn.request(2)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+
+          send(2)
+          val second = establish()
+          takeAndRemember(second, 2)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+
+          second.requests.request(1)
+          second.requests.expectError() // recycled by age
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
       "increase the backoff for connections that close before taking the request" in StreamTestKit.assertAllStagesStopped {
         new Setup(_.withBaseConnectionBackoff(300.millis).withMaxConnectionBackoff(5.seconds)) {
           responsesIn.request(1)
@@ -616,6 +657,623 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
 
           requestsOut.sendComplete()
           responsesIn.expectComplete()
+        }
+      }
+
+      def sendStreamed(setup: Setup): TestPublisher.Probe[ByteString] = {
+        val entity = TestPublisher.probe[ByteString]()
+        setup.requestsOut.sendNext(HttpRequest(
+          method = HttpMethods.POST,
+          entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(entity))).addAttribute(idKey, Id(1)))
+        entity
+      }
+
+      "resend each request once when two GOAWAYs arrive together" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(0)
+          first.goAway(1) // the request reached the connection between the two
+          first.responses.sendComplete()
+          val second = establish()
+          takeAndRemember(second, 1)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          completeAfter(second)
+        }
+      }
+
+      "handle a GOAWAY that arrives before the connection is established" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = expectConnection()
+          first.requests.ensureSubscription().request(1) // takes the request as soon as the connection is established
+          first.goAway(0)
+          Thread.sleep(100.millis.dilated.toMillis) // let the stage see the signal first
+          first.connected.success(established)
+          takeAndRemember(first, 1)
+          val second = establish()
+          takeAndRemember(second, 1)
+          first.responses.sendComplete()
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          completeAfter(second)
+        }
+      }
+
+      "send requests again in the order it sent them before" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          (2 to 6).foreach { n => send(n); takeAndRemember(first, n) }
+          first.goAway(0)
+          val second = establish()
+          (1 to 6).foreach(takeAndRemember(second, _))
+          first.responses.sendComplete()
+          (1 to 6).foreach { n =>
+            respondTo(second, n)
+            if (n > 1) responsesIn.request(1)
+            expectResponse(n, StatusCodes.Accepted)
+          }
+          completeAfter(second)
+        }
+      }
+
+      "cancel the entity of a request that it did not send and no longer sends again" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          val entity = sendStreamed(this)
+          (1 to 4).foreach { _ =>
+            val connection = establish()
+            connection.requests.requestNext()
+            connection.goAway(0)
+            connection.responses.sendComplete()
+          }
+          entity.expectSubscription().expectCancellation()
+          val response = responsesIn.expectNext()
+          response.status shouldBe StatusCodes.BadGateway
+          response.attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe 1
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "send a request again although the connection completes right after its GOAWAY" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.responses.sendComplete()
+          first.goAway(0)
+          val second = establish()
+          takeAndRemember(second, 1)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          completeAfter(second)
+        }
+      }
+
+      "keep the request side open until every request that is sent again is sent" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(2)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          send(2)
+          takeAndRemember(first, 2)
+          requestsOut.sendComplete()
+          Thread.sleep(100.millis.dilated.toMillis)
+          first.goAway(0)
+          first.responses.sendComplete()
+          val second = establish()
+          takeAndRemember(second, 1)
+          takeAndRemember(second, 2)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "send a request again before a new one" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(2)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.requests.request(1) // the stage asks for the next request
+          Thread.sleep(100.millis.dilated.toMillis)
+          first.goAway(0)
+          Thread.sleep(100.millis.dilated.toMillis)
+          send(2)
+          Thread.sleep(100.millis.dilated.toMillis) // the new request now waits next to the one to send again
+          val second = establish()
+          takeAndRemember(second, 1)
+          takeAndRemember(second, 2)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          completeAfter(second)
+        }
+      }
+
+      "send a refused request again before one that the server did not receive" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(2)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          send(2)
+          takeAndRemember(first, 2)
+          reportTogether(first, PersistentConnection.GoAwayReceived(1), PersistentConnection.Refused(1, sent(1).attributes))
+          val second = establish()
+          takeAndRemember(second, 1)
+          takeAndRemember(second, 2)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          completeAfter(second)
+        }
+      }
+
+      "take no more than the maximum number of requests when one of them is sent again" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionMaxRequests(2)) {
+          responsesIn.request(3)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          send(2)
+          val second = establish()
+          takeAndRemember(second, 2)
+          second.requests.request(2) // demand is left after the request that is sent again
+          Thread.sleep(100.millis.dilated.toMillis)
+          first.managed.report(PersistentConnection.Refused(1, sent(1).attributes))
+          takeAndRemember(second, 1)
+          send(3)
+          second.requests.expectNoMessage(100.millis)
+
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          respondTo(second, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          val third = establish()
+          takeAndRemember(third, 3)
+          respondTo(third, 3)
+          expectResponse(3, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          completeAfter(third)
+        }
+      }
+
+      "keep a new request waiting when a request that is sent again took the demand" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.requests.request(1)
+          Thread.sleep(100.millis.dilated.toMillis) // let the stage see the demand first
+          first.managed.report(PersistentConnection.Refused(1, sent(1).attributes))
+          first.requests.expectNext().attribute(idKey) shouldBe Some(Id(1))
+          send(2)
+          takeAndRemember(first, 2)
+          respondTo(first, 1)
+          respondTo(first, 2)
+          expectResponse(1, StatusCodes.Accepted)
+          responsesIn.request(1)
+          expectResponse(2, StatusCodes.Accepted)
+          completeAfter(first)
+        }
+      }
+
+      "report the stream id of each request that it gives up" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          send(2)
+          takeAndRemember(first, 2)
+          first.goAway(0)
+          first.responses.sendComplete()
+          (1 to 3).foreach { _ =>
+            val connection = establish()
+            takeAndRemember(connection, 1)
+            takeAndRemember(connection, 2)
+            connection.goAway(0)
+            connection.responses.sendComplete()
+          }
+          responsesIn.expectNext().attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe 1
+          responsesIn.request(1)
+          responsesIn.expectNext().attribute(AttributeKeys.peerClosedStream).get.streamId shouldBe 3
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "wait for an old connection when the request stream completes while connecting" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionRequestTimeout(500.millis)) {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          send(2)
+          takeAndRemember(first, 2)
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.goAway(1)
+          val second = expectConnection()
+          responsesIn.request(1)
+          expectResponse(2, StatusCodes.GatewayTimeout)
+          requestsOut.sendComplete()
+          responsesIn.request(1)
+          responsesIn.expectNoMessage(100.millis)
+          second.connected.success(established)
+          first.responses.sendComplete()
+          second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "complete after the old connection when it gives up and the request stream has completed" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(1)) {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          send(2)
+          requestsOut.sendComplete()
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            expectConnection().connected.failure(new RuntimeException("refused"))
+            expectResponse(2, StatusCodes.ServiceUnavailable)
+          }
+
+          responsesIn.request(2)
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          responsesIn.expectNoMessage(100.millis)
+          first.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "cancel the entity of a waiting request when it gives up" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(1)) {
+          responsesIn.request(1)
+          val entity = sendStreamed(this)
+          val first = establish()
+          first.requests.requestNext()
+          first.goAway(0)
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            expectConnection().connected.failure(new RuntimeException("refused"))
+            entity.expectSubscription().expectCancellation()
+          }
+          responsesIn.expectNext().status shouldBe StatusCodes.ServiceUnavailable
+          first.responses.sendComplete()
+          responsesIn.expectError()
+        }
+      }
+
+      "cancel the entity of a waiting request when the response stream is cancelled" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          val entity = sendStreamed(this)
+          val first = establish()
+          first.requests.requestNext()
+          first.goAway(0)
+          val second = expectConnection()
+          responsesIn.cancel()
+          entity.expectSubscription().expectCancellation()
+          second.connected.success(established)
+        }
+      }
+
+      "complete once a waiting request has timed out, without waiting for the backoff" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionRequestTimeout(500.millis)
+          .withBaseConnectionBackoff(10.seconds).withMaxConnectionBackoff(30.seconds)) {
+          responsesIn.request(1)
+          val entity = sendStreamed(this)
+          val first = establish()
+          first.requests.requestNext()
+          requestsOut.sendComplete()
+          first.goAway(0)
+          first.responses.sendComplete()
+          expectConnection().connected.failure(new RuntimeException("refused"))
+          expectResponse(1, StatusCodes.GatewayTimeout)
+          entity.expectSubscription().expectCancellation()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "complete the request side when a waiting request times out and the connection takes none" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionRequestTimeout(500.millis)) {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          requestsOut.sendComplete()
+          first.goAway(0)
+          first.responses.sendComplete()
+          val second = establish() // never asks for a request
+          second.requests.expectSubscription()
+          expectResponse(1, StatusCodes.GatewayTimeout)
+          second.requests.expectComplete()
+          second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer a request refused after it gave up, and take no more requests" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(1)) {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          send(2)
+          takeAndRemember(first, 2)
+          first.goAway(2)
+          send(3)
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            expectConnection().connected.failure(new RuntimeException("refused"))
+            expectResponse(3, StatusCodes.ServiceUnavailable)
+          }
+          requestsOut.expectCancellation()
+
+          first.managed.report(PersistentConnection.Refused(3, sent(2).attributes))
+          responsesIn.request(1)
+          expectResponse(2, StatusCodes.BadGateway)
+
+          responsesIn.request(1)
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          responsesIn.request(1)
+          responsesIn.expectError()
+        }
+      }
+
+      "complete the request side of an old connection when the request stream completes" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          Thread.sleep(100.millis.dilated.toMillis) // let the stage see the GOAWAY first
+          requestsOut.sendComplete()
+          first.requests.expectComplete()
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "complete the request side of a connection that drains after the request stream completed" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          send(2)
+          val second = establish()
+          takeAndRemember(second, 2)
+          requestsOut.sendComplete()
+          second.goAway(1)
+          second.requests.expectComplete()
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+          responsesIn.request(1)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      def expectCompletedOnceOldIsDone(oldIsDone: (Setup, Connection) => Unit): Unit =
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          send(2)
+          val second = establish()
+          takeAndRemember(second, 2)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+          requestsOut.sendComplete()
+          second.requests.expectNoMessage(100.millis) // the old connection may still refuse a request
+          responsesIn.request(1)
+          oldIsDone(this, first)
+          second.requests.expectComplete()
+          first.responses.sendComplete()
+          second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+
+      "complete the request side once the old connection has delivered its responses" in StreamTestKit.assertAllStagesStopped {
+        expectCompletedOnceOldIsDone { (setup, first) =>
+          setup.respondTo(first, 1)
+          setup.expectResponse(1, StatusCodes.Accepted)
+        }
+      }
+
+      "complete the request side once the old connection has ended" in StreamTestKit.assertAllStagesStopped {
+        expectCompletedOnceOldIsDone { (setup, first) =>
+          first.responses.sendComplete()
+          setup.expectResponse(1, StatusCodes.BadGateway)
+        }
+      }
+
+      def drainingWithRequestInFlight(check: (Setup, Connection) => Unit): Unit =
+        new Setup {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          Thread.sleep(100.millis.dilated.toMillis) // let the stage see the GOAWAY first
+          check(this, first)
+        }
+
+      "fail an old connection when the request stream fails" in StreamTestKit.assertAllStagesStopped {
+        drainingWithRequestInFlight { (setup, first) =>
+          val failure = new RuntimeException("requests failed")
+          setup.requestsOut.sendError(failure)
+          first.requests.expectError(failure)
+          setup.responsesIn.expectError(failure)
+        }
+      }
+
+      "close an old connection when the response stream is cancelled" in StreamTestKit.assertAllStagesStopped {
+        drainingWithRequestInFlight { (setup, first) =>
+          setup.responsesIn.cancel()
+          first.requests.expectComplete()
+          first.responses.expectCancellation()
+        }
+      }
+
+      "not recycle a connection that already got a GOAWAY" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionMaxRequests(1)) {
+          responsesIn.request(1)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.requests.expectNoMessage(100.millis) // its responses may still have entities
+          requestsOut.sendComplete()
+          first.requests.expectComplete()
+          first.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+    }
+
+    "the connection is drained after a GOAWAY without having received a request" should {
+      class Setup(settings: Http2ClientSettings = ClientConnectionSettings(system).http2Settings) {
+        val connections = TestProbe()
+        @volatile var connected: Future[Http.OutgoingConnection] = Future.successful(established)
+        val connectionFlow = Flow.fromMaterializer { (_, attributes) =>
+          Flow.fromSinkAndSourceMat(Sink.asPublisher[HttpRequest](false), TestSource[HttpResponse]()) { (requests, responses) =>
+            connections.ref ! ((requests, responses, attributes.get[PersistentConnection.Managed].get))
+            connected
+          }
+        }.mapMaterializedValue(_.flatten)
+        val requestsOut = TestPublisher.probe[HttpRequest]()
+        val responsesIn = TestSubscriber.probe[HttpResponse]()
+        Source.fromPublisher(requestsOut)
+          .via(PersistentConnection.managedConnection(connectionFlow, settings))
+          .runWith(Sink.fromSubscriber(responsesIn))
+
+        responsesIn.request(1)
+        requestsOut.sendNext(HttpRequest())
+
+        /** The first request on the next connection and the responses of that connection, which `drain` uses */
+        def expectRequest(): (HttpRequest, TestPublisher.Probe[HttpResponse]) = {
+          val (requests, responses, managed) =
+            connections.expectMsgType[(Publisher[HttpRequest], TestPublisher.Probe[HttpResponse], PersistentConnection.Managed)]
+          val received = TestSubscriber.probe[HttpRequest]()
+          requests.subscribe(received)
+          signals += responses -> managed
+          requestsOf += responses -> received
+          (received.requestNext(), responses)
+        }
+        var signals = Map.empty[TestPublisher.Probe[HttpResponse], PersistentConnection.Managed]
+        var requestsOf = Map.empty[TestPublisher.Probe[HttpResponse], TestSubscriber.Probe[HttpRequest]]
+
+        /** A GOAWAY of a server that did not receive any request */
+        def drain(responses: TestPublisher.Probe[HttpResponse]): Unit = {
+          signals(responses).report(PersistentConnection.GoAwayReceived(receivedRequests = 0))
+          responses.sendComplete()
+        }
+      }
+
+      "send it again over a new connection" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          drain(expectRequest()._2)
+
+          val (request, responses) = expectRequest()
+          responses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(request.attributes))
+          responsesIn.expectNext().status shouldBe StatusCodes.Accepted
+
+          requestsOut.sendComplete()
+          responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "send a streamed entity again that the server did not receive" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("ping")))
+          drain(expectRequest()._2) // the first request has a strict entity
+          val (first, firstResponses) = expectRequest()
+          firstResponses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(first.attributes))
+          responsesIn.expectNext()
+
+          responsesIn.request(1)
+          requestsOut.sendNext(HttpRequest(method = HttpMethods.POST, entity = entity))
+          requestsOf(firstResponses).requestNext().entity shouldBe entity // sent on the connection that then drains
+          signals(firstResponses).report(PersistentConnection.GoAwayReceived(receivedRequests = 1))
+
+          val (request, responses) = expectRequest()
+          request.entity shouldBe entity
+          responses.sendNext(HttpResponse(StatusCodes.Accepted).withAttributes(request.attributes))
+          responsesIn.expectNext().status shouldBe StatusCodes.Accepted
+
+          requestsOut.sendComplete()
+          firstResponses.sendComplete()
+          responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer it with a 502 that carries REFUSED_STREAM after it was sent four times" in StreamTestKit.assertAllStagesStopped {
+        new Setup {
+          (1 to 4).foreach(_ => drain(expectRequest()._2))
+
+          val response = responsesIn.expectNext()
+          response.status shouldBe StatusCodes.BadGateway
+          response.attribute(AttributeKeys.peerClosedStream).get.errorCode shouldBe "REFUSED_STREAM"
+          connections.expectNoMessage(100.millis)
+
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer it with a 503 and complete when no connection can be made after the request stream completed" in StreamTestKit.assertAllStagesStopped {
+        new Setup(ClientConnectionSettings(system).http2Settings.withBaseConnectionBackoff(Duration.Zero)) {
+          val (_, responses) = expectRequest()
+          connected = Future.failed(new RuntimeException("refused"))
+          requestsOut.sendComplete()
+
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            drain(responses)
+            responsesIn.expectNext().status shouldBe StatusCodes.ServiceUnavailable
+            responsesIn.expectComplete()
+          }
+          (1 to 5).foreach(_ => connections.expectMsgType[Any])
+          connections.expectNoMessage(100.millis)
         }
       }
     }

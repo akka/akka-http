@@ -14,6 +14,7 @@ import akka.http.scaladsl.model.AttributeKey
 import akka.http.scaladsl.model.HttpRequest
 import akka.http.scaladsl.model.HttpResponse
 import akka.http.scaladsl.model.RequestResponseAssociation
+import akka.http.scaladsl.model.StatusCodes
 import akka.http.scaladsl.model.headers
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.stream.Attributes
@@ -33,6 +34,7 @@ import org.scalatest.concurrent.ScalaFutures
 
 import java.util.UUID
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.util.Failure
 import scala.util.Success
@@ -228,6 +230,48 @@ abstract class TelemetrySpiSpec(useTls: Boolean) extends AkkaSpecWithMaterialize
 
       serverBinding.terminate(3.seconds).futureValue
       telemetryProbe.expectMsg("unbind-seen")
+    }
+
+    "not see the GOAWAY of the server as a response on a managed HTTP/2 client" in {
+      val statuses = TestProbe()
+      TestTelemetryImpl.delegate = Some(new TelemetrySpi {
+        override def client: BidiFlow[HttpRequest, HttpRequest, HttpResponse, HttpResponse, NotUsed] =
+          BidiFlow.fromFlows(
+            Flow[HttpRequest].map(_.addAttribute(requestIdAttr, RequestId("request"))),
+            Flow[HttpResponse].map { response =>
+              statuses.ref ! response.status.intValue
+              response.getAttribute(requestIdAttr).get
+              response
+            })
+        override def serverBinding: Flow[Tcp.IncomingConnection, Tcp.IncomingConnection, NotUsed] = Flow[Tcp.IncomingConnection]
+        override def serverConnection: BidiFlow[HttpResponse, HttpResponse, HttpRequest, HttpRequest, NotUsed] = BidiFlow.identity
+      })
+
+      val requests = TestProbe()
+      val response = Promise[HttpResponse]()
+      val builder = Http().newServerAt("localhost", 0)
+      val serverBinding = (if (useTls) builder.enableHttps(ExampleHttpContexts.exampleServerContext) else builder)
+        .bind { request => requests.ref ! request; response.future }.futureValue
+      val connection = Http().connectionTo("akka.example.org")
+        .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+        .withClientConnectionSettings(ClientConnectionSettings(system).withTransport(ExampleHttpContexts.proxyTransport(serverBinding.localAddress)))
+      val (requestQueue, responses) =
+        Source.queue[HttpRequest](10, OverflowStrategy.fail)
+          .viaMat(if (useTls) connection.managedPersistentHttp2() else connection.managedPersistentHttp2WithPriorKnowledge())(Keep.left)
+          .toMat(Sink.queue[HttpResponse]())(Keep.both)
+          .run()
+      requestQueue.offer(HttpRequest())
+      val responded = responses.pull()
+      requests.expectMsgType[HttpRequest]
+
+      val terminated = serverBinding.terminate(3.seconds)
+      statuses.expectNoMessage(500.millis) // let the client get the GOAWAY
+      response.success(HttpResponse())
+      responded.futureValue.get.status shouldBe StatusCodes.OK
+      statuses.expectMsg(200)
+      statuses.expectNoMessage(100.millis)
+      requestQueue.complete()
+      terminated.futureValue
     }
 
     "fallback if impl class cannot be found" in {
