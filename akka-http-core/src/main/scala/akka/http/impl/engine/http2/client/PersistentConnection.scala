@@ -156,19 +156,18 @@ private[http2] object PersistentConnection {
 
         if (attemptsLeft.contains(0)) {
           log.warning(cause, "HTTP/2 persistent connection failed after {} attempts, giving up", attempts)
+          val message = s"Connection failed after $attempts attempts"
+          // a completed request stream is a normal close, the waiting request learns about the failure from its 503
+          def giveUp(): Unit =
+            if (isClosed(requestIn)) completeStage()
+            else failStage(new RuntimeException(message, cause))
           if (isAvailable(requestIn)) {
-            // fail the triggering request before failing the stream
+            // answer the triggering request with a 503 before ending the stream
             val request = grab(requestIn)
-            val response = HttpResponse(
-              StatusCodes.ServiceUnavailable,
-              entity = s"Connection failed after $attempts attempts")
+            val response = HttpResponse(StatusCodes.ServiceUnavailable, entity = message)
               .withAttributes(request.attributes)
-            emit(responseOut, response, () =>
-              failStage(new RuntimeException(s"Connection failed after $attempts attempts", cause))
-            )
-          } else {
-            failStage(new RuntimeException(s"Connection failed after $attempts attempts", cause))
-          }
+            emit(responseOut, response, () => giveUp())
+          } else giveUp()
         } else {
           become(Unconnected)
           if (baseEmbargo == Duration.Zero) {

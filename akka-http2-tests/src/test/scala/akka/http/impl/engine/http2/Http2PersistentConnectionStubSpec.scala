@@ -380,7 +380,7 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         }
       }
 
-      "give up after five attempts when the request stream has completed and there is no limit" in StreamTestKit.assertAllStagesStopped {
+      "give up after five attempts and complete when the request stream has completed and there is no limit" in StreamTestKit.assertAllStagesStopped {
         new Setup {
           responsesIn.request(1)
           send(1)
@@ -395,7 +395,7 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
             responsesIn.expectNoMessage(100.millis)
             fifth.connected.failure(new RuntimeException("boom"))
             expectResponse(1, StatusCodes.ServiceUnavailable)
-            responsesIn.expectError().getMessage shouldBe "Connection failed after 5 attempts"
+            responsesIn.expectComplete()
           }
           connections.expectNoMessage(100.millis)
         }
@@ -416,7 +416,7 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
             val response = responsesIn.expectNext()
             response.status shouldBe StatusCodes.ServiceUnavailable
             response.entity.asInstanceOf[HttpEntity.Strict].data.utf8String shouldBe "Connection failed after 7 attempts"
-            responsesIn.expectError().getMessage shouldBe "Connection failed after 7 attempts"
+            responsesIn.expectComplete()
           }
           connections.expectNoMessage(100.millis)
         }
@@ -519,6 +519,44 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           respondTo(second, 1)
           expectResponse(1, StatusCodes.Accepted)
           second.responses.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
+      "answer with 503 and complete when the request stream has completed and the attempt limit is used up" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(2)) {
+          responsesIn.request(1)
+          send(1)
+          val first = expectConnection()
+          requestsOut.sendComplete()
+          EventFilter.warning(message = "HTTP/2 persistent connection failed after 2 attempts, giving up", occurrences = 1).intercept {
+            first.connected.failure(new RuntimeException("boom"))
+            establish().responses.sendComplete()
+            expectResponse(1, StatusCodes.ServiceUnavailable)
+            responsesIn.expectComplete()
+          }
+          connections.expectNoMessage(100.millis)
+        }
+      }
+
+      "complete after the 503 when the request stream completes while the 503 waits for demand" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withMaxPersistentAttempts(1)) {
+          responsesIn.request(1)
+          send(1)
+          EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
+            val first = establish()
+            takeAndRemember(first, 1)
+            first.requests.request(1)
+            // the 502 takes the demand, so the 503 has to wait
+            first.responses.sendComplete()
+            expectResponse(1, StatusCodes.BadGateway)
+            send(2)
+            establish().responses.sendComplete()
+            requestsOut.sendComplete()
+            responsesIn.expectNoMessage(100.millis)
+          }
+          responsesIn.request(1)
+          expectResponse(2, StatusCodes.ServiceUnavailable)
           responsesIn.expectComplete()
         }
       }

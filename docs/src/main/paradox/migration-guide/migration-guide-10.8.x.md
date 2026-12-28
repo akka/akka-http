@@ -210,8 +210,9 @@ Before, the managed flow completed without a response for that request.
 
 With the default `max-persistent-attempts = 0`, the client then makes at most five more connection attempts.
 With a limit, it uses the attempts that are left.
-When the attempts are used up, the waiting request gets a `503 Service Unavailable` response and the managed flow fails.
-So `Source.single(request)` through a managed persistent connection to a server that cannot be reached now ends with a failed stream.
+When the attempts are used up, the waiting request gets a `503 Service Unavailable` response and the managed flow completes.
+So `Source.single(request)` through a managed persistent connection to a server that cannot be reached now gets a 503 response, and the stream completes.
+If the connection attempts are used up while the request stream is still open, the managed flow fails after the 503 response, as before.
 A source signals completion only after its last request has been pulled. While a request with more requests behind it waits, the client keeps trying without a limit, as before.
 
 ## Stricter HTTP/1 parsing
