@@ -389,6 +389,28 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       HttpMessageRendering.trailerPairs(Seq("x-ws" -> " v ", "x-tab" -> "\tv\t", "x-in" -> "a b"), NoLogging) shouldEqual
         Seq("x-ws" -> "v", "x-tab" -> "v", "x-in" -> "a b")
     }
+
+    "be trimmed in headers with whitespace on one side only" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader("x-lead", " v"), RawHeader("x-lead-tab", "\tv"), RawHeader("x-trail", "v "), RawHeader("x-trail-tab", "v\t")), builder)
+      val out = builder.result().toMap
+      out("x-lead") shouldEqual "v"
+      out("x-lead-tab") shouldEqual "v"
+      out("x-trail") shouldEqual "v"
+      out("x-trail-tab") shouldEqual "v"
+    }
+
+    "be trimmed in trailers with whitespace on one side only" in {
+      HttpMessageRendering.trailerPairs(Seq("x-lead" -> " v", "x-lead-tab" -> "\tv", "x-trail" -> "v ", "x-trail-tab" -> "v\t"), NoLogging) shouldEqual
+        Seq("x-lead" -> "v", "x-lead-tab" -> "v", "x-trail" -> "v", "x-trail-tab" -> "v")
+    }
+
+    "keep an empty value" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader("x-empty", "")), builder)
+      builder.result().filter(_._1 == "x-empty") shouldEqual Seq("x-empty" -> "")
+      HttpMessageRendering.trailerPairs(Seq("x-empty" -> ""), NoLogging) shouldEqual Seq("x-empty" -> "")
+    }
   }
 
   "The rendered entity content type" should {
@@ -421,6 +443,11 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
 
     "be trimmed when the media type has trailing whitespace" in {
       val ct = ContentType(MediaType.customBinary("application", "x \t", MediaType.Compressible))
+      contentTypeFields(HttpEntity(ct, ByteString("a"))).get.find(_._1 == "content-type").get._2 shouldEqual "application/x"
+    }
+
+    "be trimmed when the media type has leading whitespace" in {
+      val ct = ContentType(MediaType.customBinary(" \tapplication", "x", MediaType.Compressible))
       contentTypeFields(HttpEntity(ct, ByteString("a"))).get.find(_._1 == "content-type").get._2 shouldEqual "application/x"
     }
 
