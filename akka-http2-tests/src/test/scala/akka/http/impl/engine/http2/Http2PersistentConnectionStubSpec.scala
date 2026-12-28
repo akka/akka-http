@@ -483,8 +483,10 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           EventFilter.warning(start = "HTTP/2 persistent connection failed after", occurrences = 1).intercept {
             responsesIn.request(1)
             send(1)
-            establish() // never takes the request, and reaches the max age
-            expectConnection().connected.failure(new RuntimeException("boom"))
+            val first = establish() // never takes the request, and reaches the max age
+            val second = expectConnection()
+            first.responses.sendComplete() // the demux closes a recycled connection
+            second.connected.failure(new RuntimeException("boom"))
             val last = expectConnection()
             responsesIn.expectNoMessage(100.millis)
             last.connected.failure(new RuntimeException("boom"))
@@ -581,8 +583,9 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         new Setup(_.withMaxPersistentAttempts(1).withPersistentConnectionMaxAge(1.second)) {
           responsesIn.request(1)
           send(1)
-          establish()
+          val first = establish()
           val second = establish()
+          first.responses.sendComplete() // the demux closes a recycled connection
           takeAndRemember(second, 1)
           respondTo(second, 1)
           expectResponse(1, StatusCodes.Accepted)
@@ -608,8 +611,8 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           expectResponse(1, StatusCodes.Accepted)
           first.responses.sendComplete()
 
-          second.requests.request(1)
-          second.requests.expectError() // recycled by age
+          second.managed.recycle.future.futureValue // recycled by age
+          second.responses.sendComplete() // the demux closes a recycled connection
           requestsOut.sendComplete()
           responsesIn.expectComplete()
         }
@@ -849,6 +852,7 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
           expectResponse(2, StatusCodes.Accepted)
           respondTo(second, 1)
           expectResponse(1, StatusCodes.Accepted)
+          second.responses.sendComplete() // the demux closes a recycled connection
           val third = establish()
           takeAndRemember(third, 3)
           respondTo(third, 3)

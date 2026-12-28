@@ -246,6 +246,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
       // A managed persistent connection is told about a GOAWAY, so that it can send requests on another connection
       private val managed = inheritedAttributes.get[PersistentConnection.Managed]
+      // Set when the managed connection sends no more requests, so this one closes once its streams have ended
+      private var recycled: Boolean = false
+      private val recycleCallback = getAsyncCallback[Unit] { _ =>
+        recycled = true
+        if (!isClosed(frameOut)) multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString("Connection recycled.")))
+        completeIfDone()
+      }
 
       override protected def logSource: Class[_] = if (isServer) classOf[Http2ServerDemux] else classOf[Http2ClientDemux]
 
@@ -328,6 +335,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
         // both client and server must send a settings frame as first frame
         multiplexer.pushControlFrame(SettingsFrame(initialLocalSettings))
+
+        managed.foreach(_.recycle.future.foreach(recycleCallback.invoke)(ExecutionContext.parasitic))
 
         pingState.tickInterval().foreach(interval =>
           // to limit overhead rather than constantly rescheduling a timer and looking at system time we use a constant timer
@@ -587,7 +596,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
         else completeIfStreamsDone()
 
       private def completeIfStreamsDone(): Unit = {
-        val noMoreOutgoingStreams = (terminating || isClosed(substreamIn)) && activeStreamCount() == 0
+        val noMoreOutgoingStreams = (terminating || recycled || isClosed(substreamIn)) && activeStreamCount() == 0
         // When the client received GOAWAY from the server, skip the data-flush requirement:
         // the server is closing the connection so flushing our pending outgoing data is pointless.
         def allOutgoingDataFlushed = isClosed(frameOut) || multiplexer.hasFlushedAllData || clientReceivedGoAway
@@ -653,20 +662,20 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings, ini
 
         override def onUpstreamFailure(ex: Throwable): Unit =
           if (serverClosed) completeIfDone() // the connection owner is done, response entities may still be read
-          else if (!isServer && terminating) {
+          else if (!isServer && (terminating || recycled)) {
             ex match {
               case _: PersistentConnection.ConnectionBrokenException if activeStreamCount() == 0 =>
                 // PersistentConnection.onDisconnected() signals graceful teardown via this exception.
                 // All streams are done and the stage is already completing — finish cleanly.
-                debug(s"Received expected upstream failure during graceful GOAWAY shutdown: ${ex.getMessage}")
+                debug(s"Received expected upstream failure during graceful shutdown: ${ex.getMessage}")
                 completeStage()
               case _: PersistentConnection.ConnectionBrokenException =>
                 // fail the response entities that are still open, completing would truncate them
-                debug(s"Connection closed with open streams during graceful GOAWAY shutdown: ${ex.getMessage}")
+                debug(s"Connection closed with open streams during graceful shutdown: ${ex.getMessage}")
                 super.onUpstreamFailure(ex)
               case _ =>
                 // Unexpected failure type during termination — propagate rather than hiding it.
-                warning(s"Unexpected upstream failure type during graceful GOAWAY shutdown, propagating: $ex")
+                warning(s"Unexpected upstream failure type during graceful shutdown, propagating: $ex")
                 super.onUpstreamFailure(ex)
             }
           } else

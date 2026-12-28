@@ -55,6 +55,9 @@ private[http2] object PersistentConnection {
    */
   private[http2] final class Managed(wakeUp: Managed => Unit) extends Attributes.Attribute {
     private val signals = new ConcurrentLinkedQueue[GoAwaySignal]
+
+    /** Completed when the connection takes no more requests, its demux then closes it once its streams have ended */
+    val recycle = Promise[Unit]()
     def report(signal: GoAwaySignal): Unit = {
       signals.add(signal)
       wakeUp(this)
@@ -82,6 +85,11 @@ private[http2] object PersistentConnection {
    *  * new requests go to a new connection, the old one delivers its remaining responses until the server is done with it
    *  * refused requests are sent again on the new connection, if their entity can be sent again
    *  * if no new connection can be made, the stream fails once the old ones have delivered their responses
+   *
+   * When a connection reaches its max age or max requests:
+   *  * it takes no more requests, new requests wait until all its requests have their response headers
+   *  * the waiting requests then go to a new connection
+   *  * the old connection is closed when its response entities have ended
    *
    * Error reporting logic when connection breaks while requests are running:
    *  * generate error responses with 502 status code
@@ -147,7 +155,7 @@ private[http2] object PersistentConnection {
       private var currentState: State = _
       // connections attempted since the last fresh start, for the give-up message
       private var attempts = 0
-      // connections that got a GOAWAY and still deliver responses
+      // connections that take no more requests and still deliver responses
       private var retired: Set[Connected] = Set.empty
       private var toResend: Queue[Pending] = Queue.empty
       private var bufferedResponses: Queue[HttpResponse] = Queue.empty
@@ -487,7 +495,7 @@ private[http2] object PersistentConnection {
             while (signal.isDefined) {
               signal.get match {
                 case GoAwayReceived(count) =>
-                  retire()
+                  handleGoAway()
                   // a later GOAWAY also counts requests that did not get a stream after the first one
                   received = received.orElse(Some(count))
                 case Refused(streamId, correlationAttributes) =>
@@ -505,13 +513,17 @@ private[http2] object PersistentConnection {
         }
 
         /** Stops sending requests on this connection. Its request side stays open, completing it limits the time for the responses. */
-        private def retire(): Unit =
+        private def retire(): Unit = {
+          if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
+          retired += this
+          become(Unconnected)
+          if (isClosed(requestIn)) completeRequests()
+        }
+
+        private def handleGoAway(): Unit =
           if (isCurrent) {
             log.debug("HTTP/2 persistent connection got a GOAWAY, using a new connection for further requests")
-            if (maxConnectionAge > Duration.Zero) cancelTimer(ConnectionMaxAgeReached)
-            retired += this
-            become(Unconnected)
-            if (isClosed(requestIn)) completeRequests()
+            retire()
           }
 
         private def resendUnreceived(received: Int): Unit = {
@@ -573,7 +585,7 @@ private[http2] object PersistentConnection {
         /** Sends the next waiting request if the connection asked for one */
         def dispatchNext(): Unit = {
           // While recycling we stop pulling new requests so the current connection can drain
-          // its in-flight requests before being torn down. The next request will arrive on a fresh connection.
+          // its in-flight requests before it is retired. The next request will arrive on a fresh connection.
           if (requestOut.isAvailable && !recycling) {
             if (toResend.nonEmpty) {
               val (pending, rest) = toResend.dequeue
@@ -627,7 +639,9 @@ private[http2] object PersistentConnection {
 
         def recycleNow(): Unit = {
           log.debug("HTTP/2 persistent connection recycling after {} requests", requestsServed)
-          onDisconnected(None)
+          managed.recycle.trySuccess(())
+          retire()
+          sendWaiting()
         }
 
         // the new request stays in the slot if a request that is sent again took the demand or filled the connection

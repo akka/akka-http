@@ -281,6 +281,14 @@ The `persistent-connection-request-timeout` counts from the first time the clien
 The timeout also applies to requests on the old connection.
 When one of them times out, the client closes the old connection, and response entities still open on it fail.
 
+The client also keeps the old connection open after `persistent-connection-max-age` or `persistent-connection-max-requests`.
+Before, it closed the connection while response entities were still streaming, and those entities failed.
+The old and new connections can now be open at the same time.
+A response entity that you neither read nor cancel keeps its old connection open.
+The client `idle-timeout` closes such a connection when it has no traffic.
+With `ping-interval` set, the pings count as traffic, so `idle-timeout` does not close it.
+Once the request stream has completed, `completion-timeout` also cuts response entities that are still open on an old connection.
+
 ### Plain connection flows
 
 A plain connection flow fails with a `PeerClosedStreamException` for `REFUSED_STREAM`, in the same way as for a reset stream.
