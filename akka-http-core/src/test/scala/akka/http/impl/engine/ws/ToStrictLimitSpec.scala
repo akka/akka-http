@@ -41,7 +41,9 @@ class ToStrictLimitSpec extends AnyWordSpec with Matchers {
       an[EntityStreamException] should be thrownBy new ToStrictLimit.TextCollector(5).add("abc").add("def")
     }
     "not count when unbounded" in {
-      new ToStrictLimit.TextCollector(Long.MaxValue).add("\u20ac" * 10).result() should be("\u20ac" * 10)
+      val collector = new ToStrictLimit.TextCollector(Long.MaxValue).add("\u20ac" * 10)
+      collector.result() should be("\u20ac" * 10)
+      collector.remainingBytes should be(Long.MaxValue)
     }
   }
 

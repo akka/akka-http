@@ -29,11 +29,11 @@ import scala.concurrent.Future
     else Utf8Length.of(text) > maxBytes
   }
 
-  /** Collects the parts of a streamed text, fails with [[tooLarge]] if their UTF-8 encoding is longer than `maxBytes`. */
+  /** Collects the parts of a streamed text, fails with [[tooLarge]] if their UTF-8 encoding is longer than `maxBytes`. Materialize only once. */
   def collectText(maxBytes: Long): Sink[String, Future[TextCollector]] =
     Sink.fold[TextCollector, String](new TextCollector(maxBytes))(_ add _).addAttributes(stopOnFailure)
 
-  /** Collects the parts of a streamed binary message, fails with [[tooLarge]] if they are longer than `maxBytes`. */
+  /** Collects the parts of a streamed binary message, fails with [[tooLarge]] if they are longer than `maxBytes`. Materialize only once. */
   def collectBinary(maxBytes: Long): Sink[ByteString, Future[BinaryCollector]] =
     Sink.fold[BinaryCollector, ByteString](new BinaryCollector(maxBytes))(_ add _).addAttributes(stopOnFailure)
 
@@ -55,6 +55,9 @@ import scala.concurrent.Future
     }
 
     def result(): String = builder.toString
+
+    /** For tests: stays at `Long.MaxValue` when unbounded, as the parts are not counted. */
+    private[ws] def remainingBytes: Long = remaining
   }
 
   final class BinaryCollector(maxBytes: Long) {
