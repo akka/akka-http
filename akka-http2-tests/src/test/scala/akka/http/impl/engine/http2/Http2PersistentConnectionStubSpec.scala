@@ -590,6 +590,31 @@ class Http2PersistentConnectionStubSpec extends AkkaSpecWithMaterializer with Sc
         }
       }
 
+      "keep the max age of the new connection when the old one ends" in StreamTestKit.assertAllStagesStopped {
+        new Setup(_.withPersistentConnectionMaxAge(1.second)) {
+          responsesIn.request(2)
+          send(1)
+          val first = establish()
+          takeAndRemember(first, 1)
+          first.goAway(1)
+
+          send(2)
+          val second = establish()
+          takeAndRemember(second, 2)
+          respondTo(second, 2)
+          expectResponse(2, StatusCodes.Accepted)
+
+          respondTo(first, 1)
+          expectResponse(1, StatusCodes.Accepted)
+          first.responses.sendComplete()
+
+          second.requests.request(1)
+          second.requests.expectError() // recycled by age
+          requestsOut.sendComplete()
+          responsesIn.expectComplete()
+        }
+      }
+
       "increase the backoff for connections that close before taking the request" in StreamTestKit.assertAllStagesStopped {
         new Setup(_.withBaseConnectionBackoff(300.millis).withMaxConnectionBackoff(5.seconds)) {
           responsesIn.request(1)
