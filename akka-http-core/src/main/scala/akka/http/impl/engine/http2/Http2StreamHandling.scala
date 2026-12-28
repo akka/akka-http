@@ -30,6 +30,8 @@ import scala.util.control.{ NoStackTrace, NonFatal }
  */
 @InternalApi
 private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper { self =>
+  import Http2StreamHandling.ResponseKind
+
   // required API from demux
   def isServer: Boolean
   def multiplexer: Http2Multiplexer
@@ -164,31 +166,55 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
 
   private def isHeadRequest(stream: Http2SubStream): Boolean =
-    !isServer && stream.initialHeaders.keyValuePairs.exists { case (":method", "HEAD") => true; case _ => false }
+    // request rendering always puts :method first
+    !isServer && stream.initialHeaders.keyValuePairs.headOption.exists(p => p._1 == ":method" && p._2 == "HEAD")
 
   /**
    * The content-length that the received DATA has to add up to (RFC 9113 section 8.1.1), or -1 if it is not checked.
    * Not checked for responses that have no body, where content-length describes the body that would have been sent.
    */
-  private def declaredContentLength(headers: ParsedHeadersFrame, headResponse: Boolean): Long = {
-    val lengths = headers.keyValuePairs.collect { case ("content-length", value: String) => value }
-    def noBody = headResponse || hasNoBodyStatus(headers)
-    if (lengths.size != 1 || (!isServer && noBody)) -1L
-    else lengths.head.toLongOption.filter(_ >= 0).getOrElse(-1L)
-  }
-
-  private def hasNoBodyStatus(headers: ParsedHeadersFrame): Boolean =
-    isInterimResponse(headers) || headers.keyValuePairs.exists {
-      case (":status", status: String) => status == "204" || status == "304"
-      case _                           => false
+  private def declaredContentLength(headers: ParsedHeadersFrame, noBody: Boolean): Long =
+    if (noBody) -1L
+    else {
+      var lengths = 0
+      var length = ""
+      val it = headers.keyValuePairs.iterator
+      while (it.hasNext) {
+        val pair = it.next()
+        if (pair._1 == "content-length") pair._2 match {
+          case value: String =>
+            lengths += 1
+            length = value
+          case _ =>
+        }
+      }
+      if (lengths == 1) length.toLongOption.filter(_ >= 0).getOrElse(-1L)
+      else -1L
     }
 
-  // a repeated :status is not skipped, so that response parsing rejects it
-  private def isInterimResponse(headers: ParsedHeadersFrame): Boolean =
-    headers.keyValuePairs.exists {
-      case (":status", status: String) => status.startsWith("1") // header decompression validated the value
-      case _                           => false
-    } && headers.keyValuePairs.count(_._1 == ":status") == 1
+  /** Looks for `:status` once per message, always `HasContent` on the server. */
+  private def responseKind(headers: ParsedHeadersFrame): ResponseKind =
+    if (isServer) ResponseKind.HasContent
+    else {
+      var statuses = 0
+      var interim, noContent = false
+      val it = headers.keyValuePairs.iterator
+      while (it.hasNext) {
+        val pair = it.next()
+        if (pair._1 == ":status") {
+          statuses += 1
+          pair._2 match {
+            case "204" | "304"  => noContent = true
+            case status: String => if (status.startsWith("1")) interim = true // header decompression validated the value
+            case _              =>
+          }
+        }
+      }
+      // a repeated :status is not skipped, so that response parsing rejects it
+      if (interim && statuses == 1) ResponseKind.Interim
+      else if (noContent) ResponseKind.NoContent
+      else ResponseKind.HasContent
+    }
 
   private def contentLengthException(streamId: Int, message: String): Throwable =
     new Http2Compliance.Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR, message) with NoStackTrace
@@ -574,7 +600,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       headRequest:           Boolean                             = false): StreamState =
       event match {
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
-          val declaredLength = declaredContentLength(frame, headRequest)
+          val kind = responseKind(frame)
+          val declaredLength = declaredContentLength(frame, noBody = headRequest || (kind ne ResponseKind.HasContent))
           if (endStream) {
             if (declaredLength > 0) {
               // the client caller still gets a response, with an entity that fails (not endStream, so that it has an entity)
@@ -585,8 +612,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
               nextStateEmpty
             }
-          } else if (!isServer && isInterimResponse(frame)) this // the final response is still to come (RFC 9113 section 8.1)
-          else if (!isServer && hasNoBodyStatus(frame)) {
+          } else if (kind eq ResponseKind.Interim) this // the final response is still to come (RFC 9113 section 8.1)
+          else if (kind eq ResponseKind.NoContent) {
             dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
             // the server still has to end the stream, any content before that exceeds the length of 0
             val buffer = new IncomingStreamBuffer(streamId, new SubSourceOutlet[Any](s"substream-out-$streamId"), declaredLength = 0)
@@ -1537,6 +1564,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   //case object ReservedRemote extends IncomingStreamState
 }
 private[http2] object Http2StreamHandling {
+  /** What the status of a response says about its content. */
+  sealed trait ResponseKind
+  object ResponseKind {
+    /** 1xx, the final response is still to come. */
+    case object Interim extends ResponseKind
+    /** 204 or 304 */
+    case object NoContent extends ResponseKind
+    case object HasContent extends ResponseKind
+  }
+
   val RequestEntityAbandonedException = new IllegalStateException("The HTTP/2 response was completed before the request entity was fully received") with NoStackTrace
   val WindowOverflowException = new IllegalStateException("The HTTP/2 stream was reset because the peer overflowed the stream-level flow-control window with WINDOW_UPDATE") with NoStackTrace
   val FlowControlViolatedException = new IllegalStateException("The HTTP/2 stream was reset because the peer exceeded the stream-level flow-control window") with NoStackTrace
