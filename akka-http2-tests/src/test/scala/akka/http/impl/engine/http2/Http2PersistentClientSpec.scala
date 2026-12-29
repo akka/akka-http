@@ -143,7 +143,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           pseudoHeaders.toMap.apply(":scheme") shouldBe scheme
           // an empty `authority` means that the field must be absent
           pseudoHeaders.toMap.get(":authority") shouldBe Some(authority).filter(_.nonEmpty)
-          pseudoHeaders.collect { case ("host", value) => value }.foreach(_ shouldBe authority)
+          pseudoHeaders.collect { case ("host", hostField) => hostField }.foreach(_ shouldBe authority)
 
           respondOk(conn, streamId)
           responses.expectNext().status shouldBe StatusCodes.OK
@@ -165,7 +165,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         expectPseudoHeaders("::1", Some(8080), HttpRequest(uri = "/"), "http", "[::1]:8080")
       }
       "use an explicit Host header for a relative URI" inAssertAllStagesStopped {
-        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = headers.Host("other.example.org", 8080) :: Nil), "http", "other.example.org:8080")
+        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = List(RawHeader("x-first", "value"), headers.Host("other.example.org", 8080))), "http", "other.example.org:8080")
       }
       "ignore an empty Host header for a relative URI" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = RawHeader("Host", "") :: Nil), "http", "akka.example.org")

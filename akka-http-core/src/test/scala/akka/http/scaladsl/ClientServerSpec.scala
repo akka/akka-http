@@ -238,6 +238,25 @@ abstract class ClientServerSpecBase(http2: Boolean) extends AkkaSpecWithMaterial
       Await.result(b1.unbind(), 1.second.dilated)
     }
 
+    "leave out the default port in the Host header of an outgoing HTTPS connection" in {
+      val binding = Http().newServerAt("localhost", 0)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .bindSync(r => HttpResponse(entity = r.header[Host].get.value))
+      val b1 = Await.result(binding, 3.seconds.dilated)
+      val transport = ClientTransport.withCustomResolver((_, _) => Future.successful(b1.localAddress))
+
+      val response = Source.single(HttpRequest())
+        .via(Http().connectionTo("akka.example.org")
+          .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+          .withClientConnectionSettings(ClientConnectionSettings(system).withTransport(transport))
+          .https())
+        .runWith(Sink.head)
+
+      val entity = response.flatMap(_.entity.toStrict(3.seconds.dilated))
+      Await.result(entity, 3.seconds.dilated).data.utf8String shouldBe "akka.example.org"
+      Await.result(b1.unbind(), 1.second.dilated)
+    }
+
     "timeouts" should {
       def bindServer(hostname: String, port: Int, serverIdleTimeout: FiniteDuration): (Promise[Long], ServerBinding) = {
         val s = ServerSettings(system)
