@@ -101,6 +101,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends AkkaSpe
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a response with a reason phrase that is not ASCII" in new Test {
+        // the test input is encoded as UTF-8, the reason phrase is not decoded
+        val responses = collectBlocking(rawParse(GET, s"HTTP/1.1 299 caf\u00e9${newLine}Content-Length: 0${newLine}${newLine}"))
+        responses.map(_.map(_.status.reason)) shouldEqual Seq(Right("caf\u00c3\u00a9"))
+      }
+
       "a response with no reason phrase and no trailing space" in new Test {
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD, HttpResponse(NotFound))
         closeAfterResponseCompletion shouldEqual Seq(false)
