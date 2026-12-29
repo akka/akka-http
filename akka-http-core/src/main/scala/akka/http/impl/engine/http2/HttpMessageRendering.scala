@@ -280,6 +280,8 @@ private[http2] object HttpMessageRendering {
       else {
         val value = HttpMessageRendering.renderedFieldValueOrNull(h.value)
         if (value eq null) { invalidFieldDebug(h, invalidValueReason); false }
+        // it would differ from `:authority`
+        else if (!isServer && value.isEmpty && name == "host") { invalidFieldDebug(h, "it is empty"); false }
         else if (HttpMessageRendering.isEngineManagedField(name, value)) {
           // a proxy may forward te, so that one is only logged at debug
           if (name == "te") invalidFieldDebug(h, "its value is not 'trailers'")

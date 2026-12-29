@@ -142,6 +142,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           val (streamId, pseudoHeaders) = conn.expectRequestHeaders()
           pseudoHeaders.toMap.apply(":scheme") shouldBe scheme
           pseudoHeaders.toMap.apply(":authority") shouldBe authority
+          pseudoHeaders.collect { case ("host", value) => value }.foreach(_ shouldBe authority)
 
           respondOk(conn, streamId)
           responses.expectNext().status shouldBe StatusCodes.OK
@@ -153,11 +154,6 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
         }
       }
 
-      "leave out the default port of the scheme" in {
-        import akka.http.impl.engine.rendering.HttpRequestRendererFactory.defaultHostHeader
-        defaultHostHeader("akka.example.org", 443, secure = true) shouldBe headers.Host("akka.example.org")
-        defaultHostHeader("akka.example.org", 80, secure = true) shouldBe headers.Host("akka.example.org", 80)
-      }
       "leave out the default port" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/"), "http", "akka.example.org")
       }
@@ -176,9 +172,33 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       "ignore a Host header that cannot be sent for a relative URI" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = RawHeader("Host", "other.example.org\r\n") :: Nil), "http", "akka.example.org")
       }
+      "trim an explicit Host header for a relative URI" inAssertAllStagesStopped {
+        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = RawHeader("Host", "  other.example.org ") :: Nil), "http", "other.example.org")
+      }
+      "ignore a Host header that is not rendered in requests for a relative URI" inAssertAllStagesStopped {
+        val responseOnlyHost = new headers.CustomHeader {
+          def name = "Host"
+          def value = "other.example.org"
+          def renderInRequests = false
+          def renderInResponses = true
+        }
+        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = responseOnlyHost :: Nil), "http", "akka.example.org")
+      }
+      "send an absolute URI when the connection host is not a valid Host value" inAssertAllStagesStopped {
+        expectPseudoHeaders("akka.example.org:1234", None, HttpRequest(uri = "http://other.example.org/"), "http", "other.example.org")
+      }
+      "leave the authority of a relative URI empty when the connection host is not a valid Host value" inAssertAllStagesStopped {
+        expectPseudoHeaders("akka.example.org:1234", None, HttpRequest(uri = "/"), "http", "")
+      }
       "keep the scheme and authority of an absolute URI" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "https://other.example.org:8443/"), "https", "other.example.org:8443")
       }
+    }
+
+    "be built for a connection host that is not a valid Host value" in {
+      val builder = Http().connectionTo("akka.example.org:1234")
+      noException should be thrownBy builder.http2()
+      noException should be thrownBy builder.http2WithPriorKnowledge()
     }
 
     def reconnectionTests(withBackoff: Boolean): Unit = {

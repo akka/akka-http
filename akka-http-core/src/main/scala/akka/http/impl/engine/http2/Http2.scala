@@ -16,7 +16,7 @@ import akka.http.scaladsl.Http.OutgoingConnection
 import akka.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
 import akka.http.scaladsl.Http.ServerBinding
 import akka.http.scaladsl.model._
-import akka.http.scaladsl.model.headers.{ Connection, RawHeader, Upgrade, UpgradeProtocol }
+import akka.http.scaladsl.model.headers.{ Connection, Host, RawHeader, Upgrade, UpgradeProtocol }
 import akka.http.scaladsl.model.http2.Http2SettingsHeader
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.settings.ServerSettings
@@ -250,6 +250,10 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       tls
   }
 
+  // a custom transport may accept a host that `Host` cannot parse, such as "host:port"
+  private def connectionHostHeader(host: String, port: Int, secure: Boolean): Host =
+    Try(HttpRequestRendererFactory.defaultHostHeader(host, port, secure)).getOrElse(Host.empty)
+
   def outgoingConnection(host: String, port: Int, connectionContext: HttpsConnectionContext, clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
     def createEngine(): SSLEngine = {
       val engine = connectionContext.sslContextData(Some((host, port)))
@@ -258,7 +262,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       engine
     }
 
-    val hostHeader = HttpRequestRendererFactory.defaultHostHeader(host, port, secure = true)
+    val hostHeader = connectionHostHeader(host, port, secure = true)
     val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, Uri.httpScheme(securedConnection = true), hostHeader).addAttributes(prepareClientAttributes(host, port)) atop
       Http2Blueprint.unwrapTls atop
       LogByteStringTools.logTLSBidiBySetting("client-plain-text", clientConnectionSettings.logUnencryptedNetworkBytes) atop
@@ -269,7 +273,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   }
 
   def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val hostHeader = HttpRequestRendererFactory.defaultHostHeader(host, port, secure = false)
+    val hostHeader = connectionHostHeader(host, port, secure = false)
     val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, Uri.httpScheme(securedConnection = false), hostHeader).addAttributes(prepareClientAttributes(host, port)) atop
       Http2Blueprint.unwrapTls atop
       LogByteStringTools.logTLSBidiBySetting("client-plain-text", clientConnectionSettings.logUnencryptedNetworkBytes) atop
