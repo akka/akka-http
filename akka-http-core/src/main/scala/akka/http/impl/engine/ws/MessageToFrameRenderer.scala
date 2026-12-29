@@ -31,7 +31,9 @@ private[http] object MessageToFrameRenderer {
       data.via(inFlight.flow).statefulMap(() => true)((isFirst, data) => {
         val frameOpcode = if (isFirst) opcode else Opcode.Continuation
         (false, FrameEvent.fullFrame(frameOpcode, None, data, fin = false))
-      }, _ => None) ++ Source.single(FrameEvent.emptyLastContinuationFrame)
+      }, _ => None)
+        // a message without any parts still needs a first frame with its opcode
+        .orElse(Source.single(FrameEvent.empty(opcode, fin = false))) ++ Source.single(FrameEvent.emptyLastContinuationFrame)
 
     Flow.fromMaterializer { (mat, _) =>
       val inFlight = KillSwitches.shared("ws-in-flight-message")
