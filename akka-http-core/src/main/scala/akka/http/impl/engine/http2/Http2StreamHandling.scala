@@ -8,7 +8,7 @@ import akka.annotation.InternalApi
 import akka.http.impl.engine.http2.FrameEvent._
 import akka.http.impl.engine.http2.Http2Protocol.ErrorCode
 import akka.http.impl.engine.rendering.DateHeaderRendering
-import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpEntity }
+import akka.http.scaladsl.model.{ AttributeKey, AttributeKeys, HttpEntity, HttpMethod, HttpMethods }
 import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.settings.Http2CommonSettings
 import akka.macros.LogHelper
@@ -168,6 +168,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private def isHeadRequest(stream: Http2SubStream): Boolean =
     // request rendering always puts :method first
     !isServer && stream.initialHeaders.keyValuePairs.headOption.exists(p => p._1 == ":method" && p._2 == "HEAD")
+
+  /**
+   * If END_STREAM was not sent with the request headers but the method does not allow an entity, only the following
+   * frames show whether the request is valid. A CONNECT client waits for the response before it sends anything.
+   */
+  private def mustHaveEmptyEntity(headers: ParsedHeadersFrame): Boolean =
+    isServer && headers.headerParseErrorDetails.isEmpty && headers.keyValuePairs.find(_._1 == ":method").exists {
+      case (_, method: HttpMethod) => !method.isEntityAccepted && method != HttpMethods.CONNECT
+      case _                       => false
+    }
 
   /**
    * The content-length that the received DATA has to add up to (RFC 9113 section 8.1.1), or -1 if it is not checked.
@@ -619,13 +629,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             val buffer = new IncomingStreamBuffer(streamId, new SubSourceOutlet[Any](s"substream-out-$streamId"), declaredLength = 0)
             buffer.expectNoContent()
             nextStateStream(buffer)
-          } else if (settings.minCollectStrictEntitySize > 0) {
+          } else if (settings.minCollectStrictEntitySize > 0 || (declaredLength < 0 && mustHaveEmptyEntity(frame))) {
+            // at least 1, a request that must not have content waits for its first byte or the end of the stream
+            val threshold = math.max(1, settings.minCollectStrictEntitySize)
             // the peer must be able to send the whole threshold, or the request would never be dispatched
             if (collectingStreamWindow > Http2Protocol.InitialWindowSize)
               pushControlFrame(WindowUpdateFrame(streamId, collectingStreamWindow - Http2Protocol.InitialWindowSize))
-            collectingNeeded += settings.minCollectStrictEntitySize
+            collectingNeeded += threshold
             sendConnectionCredit(collectingCredit())
-            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength)
+            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0, declaredLength, threshold)
           } else
             dispatchStream(streamId, frame, ByteString.empty, correlationAttributes, nextStateStream, declaredLength)
 
@@ -710,12 +722,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     collectedData:         ByteString,
     extraInitialWindow:    Int,
     declaredLength:        Long,
+    threshold:             Int,
     uncreditedPadding:     Int                     = 0) extends ReceivingData {
 
     // The peer keeps window - data - uncreditedPadding. Holding back at most window - threshold leaves the threshold - data bytes still needed.
-    private def maxUncreditedPadding: Int = math.max(0, math.min(collectingStreamWindow / 2, collectingStreamWindow - settings.minCollectStrictEntitySize))
+    private def maxUncreditedPadding: Int = math.max(0, math.min(collectingStreamWindow / 2, collectingStreamWindow - threshold))
 
-    private def stillNeeded(collected: Int): Int = math.max(0, settings.minCollectStrictEntitySize - collected)
+    private def stillNeeded(collected: Int): Int = math.max(0, threshold - collected)
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
@@ -731,7 +744,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       } else {
         val padding = uncreditedPadding + dataFrame.padding
         collectingNeeded += stillNeeded(newData.length)
-        if (newData.length >= settings.minCollectStrictEntitySize)
+        if (newData.length >= threshold)
           dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, padding)
         else if (padding > maxUncreditedPadding) {
           pushControlFrame(WindowUpdateFrame(dataFrame.streamId, padding))
@@ -742,11 +755,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
-      // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
-      // (collected data plus uncredited padding stays below the stream window, so no flow-control violation can happen here)
       collectingNeeded -= stillNeeded(collectedData.length)
-      dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, uncreditedPadding)
-        .handle(parsedHeadersFrame)
+      if (parsedHeadersFrame.endStream && collectedData.isEmpty && declaredLength < 0 && mustHaveEmptyEntity(headers)) {
+        // the entity must be empty, so there is no place for the trailers
+        dispatchSubstream(headers, Left(ByteString.empty), correlationAttributes)
+        HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+      } else
+        // the entity can't be strict with trailers, so dispatch what was collected as a stream that then ends
+        // (collected data plus uncredited padding stays below the stream window, so no flow-control violation can happen here)
+        dispatchStream(parsedHeadersFrame.streamId, headers, collectedData, correlationAttributes, OpenReceivingDataFirst(_, extraInitialWindow), declaredLength, collectingStreamWindow, uncreditedPadding)
+          .handle(parsedHeadersFrame)
     }
     override protected def incrementWindow(delta: Int): StreamState =
       // no OutStream exists yet to reject the increment on, so reject here to avoid an overflow later when it is transferred
