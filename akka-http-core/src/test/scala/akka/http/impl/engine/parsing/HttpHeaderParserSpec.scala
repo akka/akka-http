@@ -308,17 +308,26 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends AkkaS
       }
     }
 
-    "keep a UTF-8 lead byte without enough continuation bytes as one character and end the line at the terminator" in new TestSetup() {
+    "keep each byte of an invalid UTF-8 sequence as one character and end the line at the terminator" in new TestSetup() {
       def bytes(s: String) = ByteString.fromArrayUnsafe(s.getBytes("ISO-8859-1"))
-      for (v <- Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b")) {
+      val values = Seq("a\u00C3", "a\u00E2", "a\u00E2\u0082", "a\u00F0\u009F\u0098", "a\u00C3\u00C3x", "a\u00E2\u0082\u00C3x", "a\u00C0", "a\u00C1", "a\u00F5", "a\u00F7", "a\u00E9 b", "a\u00C3 b",
+        // complete, but not valid UTF-8
+        "a\u00C0\u0080", "a\u00E0\u0080\u0080", "a\u00ED\u00A0\u0080", "a\u00F4\u0090\u0080\u0080")
+      for (v <- values) {
         val line = s"X-A: ${v}${newLine}"
         withClue(s"value ${v.map(c => f"${c.toInt}%02x").mkString(" ")}: ") {
           val (ix, header) = parseLineFromBytes(bytes(line + s"X-B: b${newLine}x"))
           ix shouldEqual line.length
           header.name shouldEqual "X-A"
-          header.value.length shouldEqual v.length
+          header.value shouldEqual v
         }
       }
+    }
+
+    "decode valid UTF-8 after a byte that is not valid UTF-8" in new TestSetup() {
+      val line = ByteString("X-A: ") ++ ByteString(0xE9, 0xC3, 0xA9) ++ ByteString(newLine)
+      val (_, header) = parseLineFromBytes(line ++ ByteString(s"X-B: b${newLine}x"))
+      header.value shouldEqual "\u00E9\u00E9"
     }
 
     "still reject DEL after a UTF-8 lead byte" in new TestSetup() {

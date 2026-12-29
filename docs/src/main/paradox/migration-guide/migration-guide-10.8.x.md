@@ -36,6 +36,10 @@ A lead byte followed by a line terminator or any other byte that is not a contin
 A lead byte without enough continuation bytes, such as a single 0xE9 (`é` in Latin-1), is still accepted.
 A byte in the range 0x80 to 0xBF that does not follow a lead byte, or a byte in the range 0xF8 to 0xFF, is still rejected as an illegal character, unless `akka.http.parsing.illegal-response-header-value-processing-mode` is set to `ignore` or `warn`.
 
+The HTTP/1 parser now reads each byte above 0x7F that it does not decode as UTF-8 as the character with the same code, for example U+00E9 for 0xE9. Before, it usually was U+FFE9.
+This applies to bytes in header values that are not valid UTF-8, also in the headers of multipart body parts, and to all such bytes in header names, response reason phrases and chunk extensions.
+A header with such a value, other than `Content-Type`, that is forwarded from HTTP/1 to HTTP/2 is now sent. Before, it was left out, because U+FFE9 cannot be sent over HTTP/2.
+
 The HTTP/2 server answers a request whose header value contains DEL or another control character with `400 Bad Request` for that stream.
 A request header value longer than `akka.http.server.parsing.max-header-value-length` is answered with `431 Request Header Fields Too Large`, as in HTTP/1.
 The HTTP/2 client fails the connection when a response header value contains DEL or another control character, as it already does for other malformed responses. All requests in flight on that connection fail with the cause.
