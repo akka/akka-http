@@ -406,6 +406,17 @@ class MessageSpec extends AkkaSpecWithMaterializer(
           sub.sendComplete()
           expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
         }
+        "for a streamed message that fails before the first part" in new ServerTestSetup {
+          EventFilter[RuntimeException](message = "Oops, message failed!", occurrences = 1).intercept {
+            pushMessage(TextMessage(Source.failed[String](new RuntimeException("Oops, message failed!"))))
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.UnexpectedCondition)
+          }
+        }
+        "and mask input on the client side for a streamed message without any parts" in new ClientTestSetup {
+          pushMessage(TextMessage(Source.empty[String]))
+          expectMaskedFrameOnNetwork(Opcode.Text, ByteString.empty, fin = false)
+          expectMaskedFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+        }
         "and mask input on the client side for empty frame" in new ClientTestSetup {
           pushMessage(TextMessage(""))
           expectMaskedFrameOnNetwork(Opcode.Text, ByteString.empty, fin = true)
