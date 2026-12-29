@@ -183,6 +183,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
       Seq(
         ("non-numeric content-length", Seq(":status" -> "200", "content-length" -> "abc"), "content-length"),
         ("19 digit content-length", Seq(":status" -> "200", "content-length" -> ("9" * 19)), "content-length"),
+        ("repeated content-length", Seq(":status" -> "200", "content-length" -> "5", "content-length" -> "5"), "more than one content-length"),
         ("non-numeric :status", Seq(":status" -> "abc"), "Invalid :status"),
         ("too short :status", Seq(":status" -> "20"), "Invalid :status"),
         ("too long :status", Seq(":status" -> "2000"), "Invalid :status"),
@@ -517,7 +518,9 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
         "10" -> Seq(":status" -> "10"),
         "1000" -> Seq(":status" -> "1000"),
         "103 and 200" -> Seq(":status" -> "103", ":status" -> "200"),
-        "103 twice" -> Seq(":status" -> "103", ":status" -> "103")
+        "103 twice" -> Seq(":status" -> "103", ":status" -> "103"),
+        "103 and 204" -> Seq(":status" -> "103", ":status" -> "204"),
+        "204 twice" -> Seq(":status" -> "204", ":status" -> "204")
       ).foreach {
           case (name, headerPairs) =>
             s"not skip a response with a malformed :status ($name)" inAssertAllStagesStopped new TwoRequestsInFlight(Get("/")) {

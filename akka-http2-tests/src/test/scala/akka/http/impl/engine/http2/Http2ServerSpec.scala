@@ -126,6 +126,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           valid :+ (":unknown" -> "x"),
           valid :+ ("X-Upper" -> "x"),
           valid :+ ("content-length" -> "abc"),
+          valid ++ Seq("content-length" -> "5", "content-length" -> "5"),
           valid :+ ("x-nul" -> "a\u0000b"),
           valid :+ ("x bad" -> "x"),
           valid :+ ("keep-alive" -> "timeout=5")
