@@ -170,6 +170,12 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       "use an explicit Host header for a relative URI" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = headers.Host("other.example.org", 8080) :: Nil), "http", "other.example.org:8080")
       }
+      "ignore an empty Host header for a relative URI" inAssertAllStagesStopped {
+        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = RawHeader("Host", "") :: Nil), "http", "akka.example.org")
+      }
+      "ignore a Host header that cannot be sent for a relative URI" inAssertAllStagesStopped {
+        expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "/", headers = RawHeader("Host", "other.example.org\r\n") :: Nil), "http", "akka.example.org")
+      }
       "keep the scheme and authority of an absolute URI" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org", None, HttpRequest(uri = "https://other.example.org:8443/"), "https", "other.example.org:8443")
       }
