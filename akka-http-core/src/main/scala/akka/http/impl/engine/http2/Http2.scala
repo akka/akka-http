@@ -9,6 +9,7 @@ import akka.annotation.InternalApi
 import akka.event.LoggingAdapter
 import akka.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import akka.http.impl.engine.http2.FrameEvent.Setting
+import akka.http.impl.engine.rendering.HttpRequestRendererFactory
 import akka.http.impl.engine.server.{ GracefulTerminatorStage, MasterServerTerminator, ServerTerminator, UpgradeToOtherProtocolResponseHeader }
 import akka.http.impl.util.LogByteStringTools
 import akka.http.scaladsl.Http.OutgoingConnection
@@ -257,7 +258,8 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       engine
     }
 
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry).addAttributes(prepareClientAttributes(host, port)) atop
+    val hostHeader = HttpRequestRendererFactory.defaultHostHeader(host, port, secure = true)
+    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, Uri.httpScheme(securedConnection = true), hostHeader).addAttributes(prepareClientAttributes(host, port)) atop
       Http2Blueprint.unwrapTls atop
       LogByteStringTools.logTLSBidiBySetting("client-plain-text", clientConnectionSettings.logUnencryptedNetworkBytes) atop
       TLS(createEngine _, closing = TLSClosing.eagerClose)
@@ -267,7 +269,8 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   }
 
   def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry).addAttributes(prepareClientAttributes(host, port)) atop
+    val hostHeader = HttpRequestRendererFactory.defaultHostHeader(host, port, secure = false)
+    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, Uri.httpScheme(securedConnection = false), hostHeader).addAttributes(prepareClientAttributes(host, port)) atop
       Http2Blueprint.unwrapTls atop
       LogByteStringTools.logTLSBidiBySetting("client-plain-text", clientConnectionSettings.logUnencryptedNetworkBytes) atop
       TLSPlacebo()

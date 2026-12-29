@@ -24,7 +24,7 @@ import akka.http.scaladsl.model.HttpMethods.GET
 import akka.http.scaladsl.model._
 import akka.http.scaladsl.model.http2.PeerClosedStreamException
 import akka.http.scaladsl.model.headers.CacheDirectives._
-import akka.http.scaladsl.model.headers.{ RawHeader, `Access-Control-Allow-Origin`, `Cache-Control`, `Content-Length`, `Content-Type` }
+import akka.http.scaladsl.model.headers.{ Host, RawHeader, `Access-Control-Allow-Origin`, `Cache-Control`, `Content-Length`, `Content-Type` }
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.stream.Attributes
 import akka.stream.Attributes.LogLevels
@@ -3146,7 +3146,7 @@ class Http2ClientSpec extends AkkaSpecWithMaterializer("""
     def settings = ClientConnectionSettings(system)
 
     final def theClient: BidiFlow[ByteString, HttpResponse, HttpRequest, ByteString, NotUsed] =
-      modifyClient(Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry))
+      modifyClient(Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry, "https", Host("www.example.com")))
         .atop(LogByteStringTools.logByteStringBidi("network-plain-text").addAttributes(Attributes(LogLevels(Logging.DebugLevel, Logging.DebugLevel, Logging.DebugLevel))))
         .reversed
 
