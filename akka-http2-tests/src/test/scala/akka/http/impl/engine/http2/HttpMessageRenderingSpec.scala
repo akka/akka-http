@@ -138,6 +138,18 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       result shouldEqual Some("fancier client")
     }
 
+    "drop an empty host header from a request, but keep other empty headers" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderClientHeaders(Seq(RawHeader("Host", ""), RawHeader("x-empty", "")), builder)
+      builder.result() shouldBe Seq("x-empty" -> "")
+    }
+
+    "keep an empty host header in a response" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(RawHeader("Host", "")), builder)
+      builder.result() should contain("host" -> "")
+    }
+
     "exclude headers that should not be rendered in requests" in {
       val builder = new VectorBuilder[(String, String)]
       val shouldNotBeRendered = Seq(

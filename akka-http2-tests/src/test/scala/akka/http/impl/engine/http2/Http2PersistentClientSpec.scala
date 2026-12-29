@@ -141,7 +141,8 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
           conn.doHandshake()
           val (streamId, pseudoHeaders) = conn.expectRequestHeaders()
           pseudoHeaders.toMap.apply(":scheme") shouldBe scheme
-          pseudoHeaders.toMap.apply(":authority") shouldBe authority
+          // an empty `authority` means that the field must be absent
+          pseudoHeaders.toMap.get(":authority") shouldBe Some(authority).filter(_.nonEmpty)
           pseudoHeaders.collect { case ("host", value) => value }.foreach(_ shouldBe authority)
 
           respondOk(conn, streamId)
@@ -187,7 +188,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends AkkaSpecWithMater
       "send an absolute URI when the connection host is not a valid Host value" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org:1234", None, HttpRequest(uri = "http://other.example.org/"), "http", "other.example.org")
       }
-      "leave the authority of a relative URI empty when the connection host is not a valid Host value" inAssertAllStagesStopped {
+      "leave out the authority of a relative URI when the connection host is not a valid Host value" inAssertAllStagesStopped {
         expectPseudoHeaders("akka.example.org:1234", None, HttpRequest(uri = "/"), "http", "")
       }
       "keep the scheme and authority of an absolute URI" inAssertAllStagesStopped {

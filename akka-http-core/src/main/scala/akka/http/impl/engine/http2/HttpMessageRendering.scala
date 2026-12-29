@@ -63,7 +63,9 @@ private[http2] class RequestRendering(
     headerPairs += ":method" -> request.method.value
     val uri = request.uri
     headerPairs += ":scheme" -> (if (uri.scheme.isEmpty) connectionScheme else uri.scheme)
-    headerPairs += ":authority" -> (if (uri.authority.isEmpty) authorityOfRelativeUri(request) else uri.authority.toString)
+    val authority = if (uri.authority.isEmpty) authorityOfRelativeUri(request) else uri.authority.toString
+    // RFC 9113 section 8.3.1: without authority information there must be no `:authority`
+    if (authority.nonEmpty) headerPairs += ":authority" -> authority
     headerPairs += ":path" -> uri.toHttpRequestTargetOriginForm.toString
     headerPairs
   }
