@@ -176,8 +176,7 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
           case (method, idx) =>
             val badStream = 1 + idx * 4
             val goodStream = badStream + 2
-            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
-            // no END_STREAM on the HEADERS, so the request carries an entity
+            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/", "content-length" -> "6")
             network.sendHEADERS(badStream, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
             val isHead = method == "HEAD" // answered without content
             network.expectDecodedResponseHEADERSPairs(badStream, endStream = isHead).head should ===(":status" -> "400")
@@ -190,6 +189,103 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
             user.emitResponse(goodStream, HttpResponse())
             network.expectDecodedHEADERS(goodStream).status should ===(StatusCodes.OK)
         }
+      }
+      "respond with 400 to a HEAD or TRACE request with an entity of undeclared length" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        user.requestIn.request(1)
+        Seq("HEAD", "TRACE").zipWithIndex.foreach {
+          case (method, idx) =>
+            val streamId = 1 + idx * 2
+            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+            network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.sendDATA(streamId, endStream = true, ByteString("entity"))
+            if (idx == 0) network.expectWindowUpdate() // the first DATA frame tops up the connection window
+            val isHead = method == "HEAD" // answered without content
+            network.expectDecodedResponseHEADERSPairs(streamId, endStream = isHead).head should ===(":status" -> "400")
+            if (!isHead) network.expectDATAFrame(streamId)
+        }
+      }
+      "reject a HEAD request at the first byte of content without waiting for END_STREAM" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        user.requestIn.request(1)
+        val headerPairs = Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        network.sendDATA(1, endStream = false, ByteString("e"))
+        nextFrameTypeAfterWindowUpdates(network) should ===(FrameType.HEADERS)
+        nextFrameTypeAfterWindowUpdates(network) should ===(FrameType.RST_STREAM)
+      }
+      "respond right away to a CONNECT request, or a request with an invalid header name, without END_STREAM" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        user.requestIn.request(1)
+        Seq(
+          Seq(":method" -> "CONNECT", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/"),
+          Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/", "X-Upper" -> "value")
+        ).zipWithIndex.foreach {
+            case (headerPairs, idx) =>
+              val streamId = 1 + idx * 2
+              network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+              val isHead = headerPairs.head._2 == "HEAD" // answered without content
+              network.expectDecodedResponseHEADERSPairs(streamId, endStream = isHead).head should ===(":status" -> "400")
+              if (!isHead) network.expectDATAFrame(streamId)
+              network.expectRST_STREAM(streamId, ErrorCode.NO_ERROR)
+          }
+      }
+      "accept a HEAD or TRACE request that is ended by an empty DATA frame" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        Seq("HEAD", "TRACE").zipWithIndex.foreach {
+          case (method, idx) =>
+            val streamId = 1 + idx * 2
+            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+            user.requestIn.request(1)
+            network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.sendDATA(streamId, endStream = false, ByteString.empty)
+            if (idx == 0) network.expectWindowUpdate() // the first DATA frame tops up the connection window
+            user.requestIn.expectNoMessage(100.millis)
+            network.sendDATA(streamId, endStream = true, ByteString.empty)
+
+            val request = user.expectRequestRaw()
+            request.method.value should ===(method)
+            request.entity should ===(HttpEntity.Empty)
+            user.emitResponse(streamId, HttpResponse())
+            network.expectDecodedHEADERS(streamId).status should ===(StatusCodes.OK)
+        }
+      }
+      "accept a HEAD or TRACE request without content that is ended by trailers" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        Seq("HEAD", "TRACE").zipWithIndex.foreach {
+          case (method, idx) =>
+            val streamId = 1 + idx * 2
+            val headerPairs = Seq(":method" -> method, ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+            user.requestIn.request(1)
+            network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+            network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq("x-trailer" -> "value")))
+
+            val request = user.expectRequestRaw()
+            request.method.value should ===(method)
+            request.entity should ===(HttpEntity.Empty)
+            user.emitResponse(streamId, HttpResponse())
+            network.expectDecodedHEADERS(streamId).status should ===(StatusCodes.OK)
+        }
+      }
+      "respond with 400 to a HEAD request with content below min-collect-strict-entity-size that is ended by trailers" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
+        user.requestIn.request(1)
+        val headerPairs = Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        network.sendDATA(1, endStream = false, ByteString("abc"))
+        network.expectWindowUpdate() // the first DATA frame tops up the connection window
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq("x-trailer" -> "value")))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = true).head should ===(":status" -> "400")
+      }
+      "reset a HEAD request that is ended by trailers without its declared content" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(10))
+        user.requestIn.request(1)
+        val headerPairs = Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/", "content-length" -> "5")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeHeaderPairs(Seq("x-trailer" -> "value")))
+        nextFrameTypeAfterWindowUpdates(network) should ===(FrameType.RST_STREAM)
+      }
+      "fail the connection if a HEAD request continues with HEADERS without END_STREAM" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
+        user.requestIn.request(1)
+        val headerPairs = Seq(":method" -> "HEAD", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(Seq("x-trailer" -> "value")))
+        nextFrameTypeAfterWindowUpdates(network) should ===(FrameType.GOAWAY)
       }
       "respond without content to a HEAD request with a header error found in decompression" inAssertAllStagesStopped new TestSetup with RequestResponseProbes {
         def head(path: String, extra: (String, String)*) =
@@ -4734,6 +4830,13 @@ class Http2ServerSpec extends AkkaSpecWithMaterializer("""
 
     def handlerFlow: Flow[HttpRequest, HttpResponse, NotUsed] =
       Http2Blueprint.handleWithStreamIdHeader(parallelism)(handler)
+  }
+
+  /** For tests where it is not relevant when window updates are sent */
+  final def nextFrameTypeAfterWindowUpdates(network: Http2FrameProbe): FrameType = {
+    val header = network.expectFrameHeader()
+    network.expectBytes(header.payloadLength)
+    if (header.frameType == FrameType.WINDOW_UPDATE) nextFrameTypeAfterWindowUpdates(network) else header.frameType
   }
 
   def bytes(num: Int, byte: Byte): ByteString = ByteString(Array.fill[Byte](num)(byte))
