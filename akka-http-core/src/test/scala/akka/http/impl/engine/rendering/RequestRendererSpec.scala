@@ -32,6 +32,12 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
   import system.dispatcher
 
   "The request preparation logic should" - {
+    "leave out only the default port of the scheme in the default Host header" in {
+      import HttpRequestRendererFactory.defaultHostHeader
+      defaultHostHeader("test.com", 443, secure = true) shouldEqual Host("test.com")
+      defaultHostHeader("test.com", 80, secure = true) shouldEqual Host("test.com", 80)
+    }
+
     "properly render an unchunked" - {
 
       "GET request without headers and without body" in new TestSetup() {

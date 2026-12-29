@@ -18,6 +18,7 @@ import akka.http.impl.engine.server.{ HttpServerBluePrint, ServerTerminator }
 import akka.http.impl.util.LogByteStringTools.logTLSBidiBySetting
 import akka.http.impl.util.StreamUtils
 import akka.http.scaladsl.model._
+import akka.http.scaladsl.model.headers.Host
 import akka.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ParserSettings, ServerSettings }
 import akka.stream.{ BidiShape, Graph, StreamTcpException }
 import akka.stream.TLSProtocol._
@@ -137,13 +138,14 @@ private[http] object Http2Blueprint {
   // LogByteStringTools.logToStringBidi("framing") atop // enable for debugging
   // format: ON
 
-  def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi): BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
+  /** `scheme` and `hostHeader` describe the connection, for requests that don't specify them */
+  def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi, scheme: String, hostHeader: Host): BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     telemetry.client atop
-      httpLayerClient(masterHttpHeaderParser, settings, log) atop
+      httpLayerClient(masterHttpHeaderParser, settings, log, scheme, hostHeader) atop
       clientDemux(settings.http2Settings, masterHttpHeaderParser, settings.idleTimeout) atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings) atop
@@ -152,9 +154,9 @@ private[http] object Http2Blueprint {
       idleTimeoutIfConfigured(settings.idleTimeout)
   }
 
-  def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter): BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
+  def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter, scheme: String, hostHeader: Host): BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
     BidiFlow.fromFlows(
-      Flow[HttpRequest].statefulMap(() => new RequestRendering(settings, log))((renderer, request) =>
+      Flow[HttpRequest].statefulMap(() => new RequestRendering(settings, log, scheme, hostHeader))((renderer, request) =>
         (renderer, renderer(request)), _ => None),
 
       StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>

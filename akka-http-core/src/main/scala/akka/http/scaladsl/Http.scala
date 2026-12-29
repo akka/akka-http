@@ -14,7 +14,7 @@ import akka.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import akka.http.impl.engine.client._
 import akka.http.impl.engine.http2.Http2
 import akka.http.impl.engine.http2.OutgoingConnectionBuilderImpl
-import akka.http.impl.engine.rendering.DateHeaderRendering
+import akka.http.impl.engine.rendering.{ DateHeaderRendering, HttpRequestRendererFactory }
 import akka.http.impl.engine.server._
 import akka.http.impl.engine.ws.WebSocketClientBlueprint
 import akka.http.impl.settings.{ ConnectionPoolSetup, HostConnectionPoolSetup }
@@ -489,12 +489,7 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     settings:          ClientConnectionSettings,
     connectionContext: ConnectionContext,
     log:               LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val hostHeader = port match {
-      case 0                                 => Host(host)
-      case 80 if !connectionContext.isSecure => Host(host)
-      case 443 if connectionContext.isSecure => Host(host)
-      case _                                 => Host(host, port)
-    }
+    val hostHeader = HttpRequestRendererFactory.defaultHostHeader(host, port, connectionContext.isSecure)
     val layer = clientLayer(hostHeader, settings, log)
     layer.joinMat(_outgoingTlsConnectionLayer(host, port, settings, connectionContext, log))(Keep.right)
       // already added in clientLayer but needed here again to also include transport layer

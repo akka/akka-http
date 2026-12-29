@@ -11,7 +11,7 @@ import akka.event.LoggingAdapter
 import akka.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import akka.http.impl.engine.rendering.DateHeaderRendering
 import akka.http.scaladsl.model._
-import akka.http.scaladsl.model.headers.ModeledHeader
+import akka.http.scaladsl.model.headers.{ Host, ModeledHeader }
 import akka.http.scaladsl.settings.ClientConnectionSettings
 import akka.http.scaladsl.settings.ServerSettings
 import akka.util.OptionVal
@@ -47,7 +47,13 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
 
 /** INTERNAL API */
 @InternalApi
-private[http2] class RequestRendering(settings: ClientConnectionSettings, val log: LoggingAdapter) extends MessageRendering[HttpRequest] {
+private[http2] class RequestRendering(
+  settings:             ClientConnectionSettings,
+  val log:              LoggingAdapter,
+  connectionScheme:     String,
+  connectionHostHeader: Host) extends MessageRendering[HttpRequest] {
+
+  private val connectionAuthority = connectionHostHeader.value
 
   private val streamId = new AtomicInteger(1)
   protected override def nextStreamId(r: HttpRequest): Int = streamId.getAndAdd(2)
@@ -55,11 +61,22 @@ private[http2] class RequestRendering(settings: ClientConnectionSettings, val lo
   protected override def initialHeaderPairs(request: HttpRequest): VectorBuilder[(String, String)] = {
     val headerPairs = new VectorBuilder[(String, String)]()
     headerPairs += ":method" -> request.method.value
-    headerPairs += ":scheme" -> request.uri.scheme
-    headerPairs += ":authority" -> request.uri.authority.toString
-    headerPairs += ":path" -> request.uri.toHttpRequestTargetOriginForm.toString
+    val uri = request.uri
+    headerPairs += ":scheme" -> (if (uri.scheme.isEmpty) connectionScheme else uri.scheme)
+    val authority = if (uri.authority.isEmpty) authorityOfRelativeUri(request) else uri.authority.toString
+    // RFC 9113 section 8.3.1: without authority information there must be no `:authority`
+    if (authority.nonEmpty) headerPairs += ":authority" -> authority
+    headerPairs += ":path" -> uri.toHttpRequestTargetOriginForm.toString
     headerPairs
   }
+
+  // RFC 9113 section 8.3.1: `:authority` must not differ from an explicit `Host` header
+  private def authorityOfRelativeUri(request: HttpRequest): String =
+    request.headers.iterator
+      .filter(h => h.is("host") && h.renderInRequests)
+      .map(h => HttpMessageRendering.renderedFieldValueOrNull(h.value))
+      .find(value => (value ne null) && value.nonEmpty)
+      .getOrElse(connectionAuthority)
 
   override lazy val peerIdHeader: Option[(String, String)] = settings.userAgentHeader.map(h => h.lowercaseName -> h.value)
 
@@ -265,6 +282,8 @@ private[http2] object HttpMessageRendering {
       else {
         val value = HttpMessageRendering.renderedFieldValueOrNull(h.value)
         if (value eq null) { invalidFieldDebug(h, invalidValueReason); false }
+        // it would differ from `:authority`
+        else if (!isServer && value.isEmpty && name == "host") { invalidFieldDebug(h, "it is empty"); false }
         else if (HttpMessageRendering.isEngineManagedField(name, value)) {
           // a proxy may forward te, so that one is only logged at debug
           if (name == "te") invalidFieldDebug(h, "its value is not 'trailers'")

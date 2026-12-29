@@ -165,6 +165,14 @@ private[http] class HttpRequestRendererFactory(
 }
 
 private[http] object HttpRequestRendererFactory {
+  /** The `Host` header for a connection to `host` and `port` */
+  def defaultHostHeader(host: String, port: Int, secure: Boolean): Host =
+    port match {
+      case 80 if !secure => Host(host)
+      case 443 if secure => Host(host)
+      case _             => Host(host, port)
+    }
+
   def renderStrict(ctx: RequestRenderingContext, settings: ClientConnectionSettings, log: LoggingAdapter): ByteString =
     new HttpRequestRendererFactory(settings.userAgentHeader, settings.requestHeaderSizeHint, log).renderStrict(ctx)
 
