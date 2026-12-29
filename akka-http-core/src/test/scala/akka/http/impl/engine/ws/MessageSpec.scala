@@ -280,6 +280,11 @@ class MessageSpec extends AkkaSpecWithMaterializer(
           expectFrameOnNetwork(Opcode.Binary, data, fin = true)
         }
         "for a strict message larger than configured maximum frame size" in pending
+        "for a streamed message without any parts" in new ServerTestSetup {
+          pushMessage(BinaryMessage(Source.empty[ByteString]))
+          expectFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = false)
+          expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+        }
         "for a streamed message" in new ServerTestSetup {
           val data = ByteString("abcdefg", "ASCII")
           val pub = TestPublisher.manualProbe[ByteString]()
@@ -333,6 +338,11 @@ class MessageSpec extends AkkaSpecWithMaterializer(
           expectFrameOnNetwork(Opcode.Text, ByteString(text, "UTF-8"), fin = true)
         }
         "for a strict message larger than configured maximum frame size" in pending
+        "for a streamed message without any parts" in new ServerTestSetup {
+          pushMessage(TextMessage(Source.empty[String]))
+          expectFrameOnNetwork(Opcode.Text, ByteString.empty, fin = false)
+          expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+        }
         "for a streamed message" in new ServerTestSetup {
           val text = "äbcd€fg"
           val pub = TestPublisher.manualProbe[String]()
@@ -395,6 +405,17 @@ class MessageSpec extends AkkaSpecWithMaterializer(
 
           sub.sendComplete()
           expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+        }
+        "for a streamed message that fails before the first part" in new ServerTestSetup {
+          EventFilter[RuntimeException](message = "Oops, message failed!", occurrences = 1).intercept {
+            pushMessage(TextMessage(Source.failed[String](new RuntimeException("Oops, message failed!"))))
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.UnexpectedCondition)
+          }
+        }
+        "and mask input on the client side for a streamed message without any parts" in new ClientTestSetup {
+          pushMessage(TextMessage(Source.empty[String]))
+          expectMaskedFrameOnNetwork(Opcode.Text, ByteString.empty, fin = false)
+          expectMaskedFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
         }
         "and mask input on the client side for empty frame" in new ClientTestSetup {
           pushMessage(TextMessage(""))
