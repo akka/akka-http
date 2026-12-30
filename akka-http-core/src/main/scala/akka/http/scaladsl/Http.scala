@@ -61,6 +61,7 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     "akka-http",
     "akka-http-caching",
     "akka-http-testkit",
+    "akka-http-testkit-munit",
     "akka-http-marshallers-scala",
     "akka-http-marshallers-java",
     "akka-http-spray-json",
