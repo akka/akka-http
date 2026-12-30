@@ -61,6 +61,7 @@ lazy val userProjects: Seq[ProjectReference] = List[ProjectReference](
   http,
   httpCaching,
   httpTestkit,
+  httpTestkitMunit,
   httpMarshallersScala,
   httpMarshallersJava,
   httpSprayJson,
@@ -299,6 +300,15 @@ lazy val httpTestkit = project("akka-http-testkit")
   .enablePlugins(BootstrapGenjavadoc, MultiNodeScalaTest, ScaladocNoVerificationOfDiagrams)
   .enablePlugins(ReproducibleBuildsPlugin)
   .enablePlugins(ArtifactBomPlugin)
+  .disablePlugins(MimaPlugin) // testkit, no bin compat guaranteed
+
+lazy val httpTestkitMunit = project("akka-http-testkit-munit")
+  .settings(commonSettings)
+  .settings(AutomaticModuleName.settings("akka.http.testkit.munit"))
+  .dependsOn(http, httpTestkit)
+  .addAkkaModuleDependency("akka-stream-testkit", "provided")
+  .addAkkaModuleDependency("akka-testkit", "provided")
+  .settings(Dependencies.httpTestkitMunit)
   .disablePlugins(MimaPlugin) // testkit, no bin compat guaranteed
 
 lazy val httpTests = project("akka-http-tests")

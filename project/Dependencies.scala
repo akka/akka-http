@@ -83,6 +83,7 @@ object Dependencies {
           case _ => specs2 % "4.15.0"
         }
       }
+      val munit = "org.scalameta" %% "munit" % "0.7.29"
 
       val scalacheck   = "org.scalacheck" %% "scalacheck"      % scalaCheckVersion % "test" // New BSD
       val junitIntf    = "com.github.sbt"    % "junit-interface" % "0.13.3"            % "test" // MIT
@@ -134,6 +135,8 @@ object Dependencies {
   )
 
   lazy val httpTests = l ++= Seq(Test.junit, Test.scalatest, Test.junitIntf)
+
+  lazy val httpTestkitMunit = l ++= Seq(Test.munit % "provided; test")
 
   lazy val httpXml = Seq(
     versionDependentDeps(scalaXml),
